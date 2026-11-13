@@ -16,6 +16,8 @@
 #include "common/net/winsock_socket.h"
 #include "app/windows_host_platform.h"
 #include "app/windows_view_platform.h"
+#include "app/win_service/agent.h"
+#include "app/win_service/service.h"
 #endif
 
 #ifdef VIVORA_MACOS
@@ -73,9 +75,25 @@ static void print_usage(const char* prog) {
     std::printf("  --relay HP        Relay server \"host:port\"\n");
     std::printf("  --relay-session HEX  64-char hex shared 32-byte session id\n");
     std::printf("  --license PATH    95-byte license token file (Pro relay)\n");
+#ifdef VIVORA_WINDOWS
+    std::printf("\nWindows service (run elevated):\n");
+    std::printf("  %s --install-service [host options]   Host as a service: sign-in\n", prog);
+    std::printf("                    screen, UAC prompts and administrator windows\n");
+    std::printf("  %s --uninstall-service\n", prog);
+#endif
 }
 
 int run_legacy_cli(int argc, char** argv) {
+#ifdef VIVORA_WINDOWS
+    // VIV-150 service verbs.  Checked first: they take the host options that
+    // follow them as-is and hand them on to the agent.
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--install-service") == 0)   return win::install_service(argc, argv);
+        if (std::strcmp(argv[i], "--uninstall-service") == 0) return win::uninstall_service();
+        if (std::strcmp(argv[i], "--service") == 0)           return win::run_service();
+    }
+    bool mode_agent = false;
+#endif
     uint16_t port = 9876;
     const char* host_ip = nullptr;
     bool mode_host = false;
@@ -97,6 +115,11 @@ int run_legacy_cli(int argc, char** argv) {
         const char* v = nullptr;
         if (std::strcmp(argv[i], "--host") == 0) {
             mode_host = true;
+#ifdef VIVORA_WINDOWS
+        } else if (std::strcmp(argv[i], "--agent") == 0) {
+            mode_host = true;
+            mode_agent = true;
+#endif
         } else if ((v = flag_value("--display", argv, argc, i)) != nullptr) {
             display_index = static_cast<uint32_t>(std::atoi(v));
         } else if ((v = flag_value("--bitrate", argv, argc, i)) != nullptr) {
@@ -162,6 +185,10 @@ int run_legacy_cli(int argc, char** argv) {
             vivora::log::error("HOST", "Failed to init Winsock");
             return 1;
         }
+        // Must come before the platform: DXGI duplication only works from
+        // the desktop that currently has input, which at boot is Winlogon.
+        win::AgentContext agent;
+        if (mode_agent && !agent.begin()) return 1;
         WindowsHostPlatform platform;
         if (!platform.init(manual_bitrate_bps, encoder_kind, codec,
                            /*stream_fps=*/60, display_index)) return 1;
@@ -194,6 +221,9 @@ int run_legacy_cli(int argc, char** argv) {
         lcfg.relay_server = relay_server;
         lcfg.relay_session_hex = relay_session_hex;
         lcfg.license_file = license_file;
+#ifdef VIVORA_WINDOWS
+        if (mode_agent) agent.apply(lcfg);
+#endif
         return vivora::run_host_loop(platform, lcfg);
     }
 

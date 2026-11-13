@@ -426,6 +426,10 @@ if(WIN32)
         windows_host_platform.cpp
         windows_view_platform.cpp
         windows_video_pipeline.cpp
+        win_service/agent.cpp
+        win_service/desktop_follower.cpp
+        win_service/machine_store.cpp
+        win_service/service.cpp
     )
     # Host-side sources (Windows DXGI/AMF/NVENC/QSV + SendInput)
     target_sources(vivora PRIVATE
@@ -451,6 +455,7 @@ if(WIN32)
     target_link_libraries(vivora PRIVATE
         d3d11
         dxgi
+        wtsapi32   # WTSGetActiveConsoleSessionId, service session tracking
     )
 endif()
 

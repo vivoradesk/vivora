@@ -107,6 +107,8 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     session.set_screen_origin(platform.input_origin_x(), platform.input_origin_y());
     session.set_configured_codec(platform.actual_codec());
     if (cfg.approval_gate) session.set_approval_gate(cfg.approval_gate);
+    if (!cfg.host_identity_path.empty())
+        session.set_host_identity_path(cfg.host_identity_path);
     if (cfg.stun_server && *cfg.stun_server) {
         net::SocketAddr stun = net::resolve_host_port(cfg.stun_server);
         if (stun.ip == 0) {
@@ -309,6 +311,8 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
         // The loop spins fast between captures, so this clock-gated call spreads
         // a big keyframe over several ms without any sleep.
         session.drain_kf_pacer();
+
+        if (cfg.per_tick) cfg.per_tick();
 
         // GUI cooperative stop.  CLI never sets this and uses Ctrl+C.
         if (cfg.stop_flag && cfg.stop_flag->load(std::memory_order_relaxed)) {

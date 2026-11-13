@@ -57,7 +57,11 @@ int main(int argc, char* argv[]) {
         if (std::strcmp(argv[i], "--host") == 0
          || std::strcmp(argv[i], "--view") == 0
          || std::strcmp(argv[i], "--help") == 0
-         || std::strcmp(argv[i], "-h")     == 0) {
+         || std::strcmp(argv[i], "-h")     == 0
+         || std::strcmp(argv[i], "--agent") == 0
+         || std::strcmp(argv[i], "--service") == 0
+         || std::strcmp(argv[i], "--install-service") == 0
+         || std::strcmp(argv[i], "--uninstall-service") == 0) {
             cli_mode = true;
             break;
         }

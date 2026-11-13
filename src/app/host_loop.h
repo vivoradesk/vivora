@@ -86,6 +86,16 @@ struct HostLoopConfig {
     // the GUI-thread ClipboardSync to apply.  CLI mode leaves this null
     // (no QClipboard without a GUI event loop) → feature off.
     std::shared_ptr<ClipboardBridge> clipboard;
+
+    // Host key file.  Empty = the per-user default.  The Windows service
+    // agent (VIV-150) points this at the machine identity in ProgramData.
+    std::string host_identity_path;
+
+    // Called on the loop thread once per iteration, before polling and
+    // capture.  The service agent uses it to follow the input desktop: that
+    // has to happen on this very thread, because SetThreadDesktop is per
+    // thread and both capture and input injection run here.
+    std::function<void()> per_tick;
 };
 
 // Run the host main loop.  Blocks until the client disconnects.
