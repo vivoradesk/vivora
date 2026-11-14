@@ -57,6 +57,8 @@ struct ViewLoopConfig {
     // forwarded to the host inside PerfReport as a hard controller clamp.
     uint16_t view_fps_cap  = 0;
     uint32_t view_max_kbps = 0;
+    // VIV-153: ask the host for a view-only session (no input, no clipboard).
+    bool view_only = false;
     // VIV-54 auto-reconnect budget in milliseconds (client_reconnect_timeout).
     // 0 = disabled (Connected → Disconnected on host timeout, the legacy CLI
     // behaviour).  The GUI populates this from Settings (default 5 min).
@@ -173,6 +175,8 @@ private:
     // loop on the next iter().  Atomic: the input callback may fire from the
     // platform's event pump while the menu toggles from the UI thread.
     std::atomic<bool> view_only_{false};
+    // What the menu shows for view-only (ViewOnlyState, VIV-153).
+    uint8_t view_only_state(const client::ClientSession& session) const;
     std::atomic<bool> user_disconnect_{false};
 
     // Session uptime for the menu header pill (VIV-74) — stamped once the

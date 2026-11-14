@@ -1035,6 +1035,19 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
                 }
             }
             break;
+        case protocol::PacketType::SessionGrant:
+            // VIV-153: what the host granted this session.  Repeated on every
+            // IdrRequest, so log only a change.
+            if (payload_len >= 1 && payload[0] != grant_bits_) {
+                grant_bits_ = payload[0];
+                log::info("ClientSession",
+                          "Host grant: input=%d clipboard=%d audio=%d file=%d",
+                          (grant_bits_ & protocol::GRANT_BIT_INPUT) ? 1 : 0,
+                          (grant_bits_ & protocol::GRANT_BIT_CLIPBOARD) ? 1 : 0,
+                          (grant_bits_ & protocol::GRANT_BIT_AUDIO) ? 1 : 0,
+                          (grant_bits_ & protocol::GRANT_BIT_FILE) ? 1 : 0);
+            }
+            break;
         case protocol::PacketType::HostStats:
             // Host's current encoder target bitrate (kbps, u32 LE) — for the
             // "encoding (actual)" HUD readout (VIV-82).
@@ -1311,6 +1324,11 @@ void ClientSession::send_hello() {
     inner[inner_len++] = 1;                                   // caps_len
     inner[inner_len++] = decode_caps_;                        // caps[0]
 
+    // VIV-153 flags field: flags_len(1) | flags.  Always sent (zero = ask for
+    // full control) so the layout stays fixed; an older host ignores it.
+    inner[inner_len++] = 1;                                   // flags_len
+    inner[inner_len++] = view_only_request_ ? protocol::HELLO_FLAG_VIEW_ONLY : 0;
+
     uint8_t msg1[256];
     size_t msg1_len = handshake_.write_message(inner, inner_len,
                                                msg1, sizeof(msg1));
@@ -1361,6 +1379,8 @@ VideoCodec ClientSession::request_codec_downgrade() {
 
 void ClientSession::send_input(const protocol::InputEvent& event) {
     if (state_ != SessionState::Connected || !socket_) return;
+    // VIV-153: the host would drop it anyway; don't put it on the wire.
+    if (view_only_request_ || !host_allows_input()) return;
 
     auto payload = event.serialize();
 
@@ -1447,6 +1467,7 @@ void ClientSession::select_monitor(uint8_t index) {
 
 void ClientSession::send_clipboard(const protocol::ClipboardMessage& msg) {
     if (state_ != SessionState::Connected || !socket_) return;
+    if (view_only_request_ || !host_allows_clipboard()) return;   // VIV-153
 
     const auto frags = protocol::fragment_clipboard(msg, ++clip_tx_id_);
     if (frags.empty()) {

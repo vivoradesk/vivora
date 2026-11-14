@@ -111,6 +111,10 @@ struct ClientInfo {
     // "both" so a legacy client that sends no caps is treated as fully capable —
     // preserving the pre-VIV-112 host-dictates behaviour for it.
     uint8_t decode_caps = CODEC_CAP_ALL_KNOWN;
+
+    // The viewer asked to watch only (HELLO_FLAG_VIEW_ONLY, VIV-153).  Caps
+    // the grant: whatever the host user ticks, input and clipboard stay off.
+    bool view_only_requested = false;
 };
 
 class HostSession {
@@ -426,6 +430,9 @@ private:
     // reject and kick paths only; a plain idle timeout stays silent.
     void send_disconnect(ClientInfo& client, protocol::DisconnectReason reason);
     void send_codec(ClientInfo& client);   // one client's share of announce_codec()
+    // Tell the viewer what it was granted (SessionGrant, VIV-153), so it stops
+    // sending input the host would drop and shows why.
+    void send_grant(ClientInfo& client);
     void send_bw_probe(ClientInfo& client);
 
     ClientInfo* find_client(const net::SocketAddr& addr);

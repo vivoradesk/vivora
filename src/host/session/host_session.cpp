@@ -265,6 +265,10 @@ void HostSession::poll() {
             if (s == host::ApprovalState::Approved) {
                 client.approved = true;
                 client.grant = approval_gate_->get_grant(key);   // VIV-60
+                if (client.view_only_requested) {                 // VIV-153
+                    client.grant.input     = false;
+                    client.grant.clipboard = false;
+                }
                 log::info("HostSession",
                     "Client approved (input=%d clipboard=%d audio=%d file=%d)",
                     client.grant.input, client.grant.clipboard,
@@ -290,6 +294,7 @@ void HostSession::poll() {
                         (addr.ip >> 16) & 0xFF, (addr.ip >> 24) & 0xFF,
                         client.audio_port_pending);
                 }
+                send_grant(client);
                 log::info("HostSession", "Client approved — streaming starts");
             } else if (s == host::ApprovalState::Rejected) {
                 log::info("HostSession", "Client rejected — disconnecting");
@@ -710,6 +715,10 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             // Skipped while a negotiated switch is still pending: codec_ is
             // about to change, and announcing it would bounce the viewer.
             if (!codec_change_pending_) send_codec(*client);
+            // Same healing for the grant (VIV-153): every viewer asks for a
+            // keyframe right after it is approved, so a lost SessionGrant
+            // is repeated within one IDR retry.
+            if (client->approved) send_grant(*client);
             break;
         case protocol::PacketType::MonitorListRequest:
             // host_loop owns the capture platform — flag the request and let
@@ -894,6 +903,7 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // VIV-112 appends after the name:  caps_len(1) | caps(caps_len).
     std::string client_name;
     uint8_t client_caps = CODEC_CAP_ALL_KNOWN;  // legacy client (no field) = both
+    uint8_t hello_flags = 0;                    // VIV-153; legacy client = none
     {
         const int name_off = static_cast<int>(sizeof(HELLO_MAGIC)) + 2;
         if (inner_len > name_off) {
@@ -908,6 +918,14 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
                 const int caps_len = inner[caps_off];
                 if (caps_len >= 1 && caps_off + 1 + caps_len <= inner_len) {
                     client_caps = inner[caps_off + 1];   // byte 0 of the bitmask
+                }
+                // VIV-153 flags field right after the caps:
+                //   flags_len(1) | flags(flags_len)
+                const int flags_off = caps_off + 1 + caps_len;
+                if (flags_off < inner_len) {
+                    const int flags_len = inner[flags_off];
+                    if (flags_len >= 1 && flags_off + 1 + flags_len <= inner_len)
+                        hello_flags = inner[flags_off + 1];
                 }
             }
         }
@@ -966,6 +984,18 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     client.probe_pending  = false;
     client.probe_scheduled = false;   // re-arm deferred probe on each HELLO
     client.decode_caps    = client_caps;   // VIV-112
+    // VIV-153: a view-only request only ever narrows.  A re-handshake from the
+    // same, already-approved viewer keeps the narrowed grant even if the new
+    // HELLO drops the flag; anyone else at this address starts from its own.
+    {
+        const bool asked = (hello_flags & protocol::HELLO_FLAG_VIEW_ONLY) != 0;
+        if (!prior_approved) client.grant = host::CapabilityGrant{};
+        client.view_only_requested = asked || (prior_approved && client.view_only_requested);
+        if (client.view_only_requested) {
+            client.grant.input     = false;
+            client.grant.clipboard = false;
+        }
+    }
 
     // VIV-112: flag host_loop to switch the live encoder if the negotiated
     // codec differs from what it's currently producing (codec_ tracks the live
@@ -1035,6 +1065,7 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
         }
         if (approval_gate_) approval_gate_->preapprove(
             host::HostApprovalGate::make_key(sender.ip, sender.port));
+        send_grant(client);   // VIV-153
     } else {
         // Pending — fire the popup.  The viewer's peer code + pubkey
         // fingerprint come from the static key the IK handshake just
@@ -1050,8 +1081,9 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
             (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF, sender.port);
         approval_gate_->notify_pending(
             host::HostApprovalGate::make_key(sender.ip, sender.port),
-            peer_code, pubkey_hex, ip, client_name);
-        log::info("HostSession", "Client %s awaiting approval", ip);
+            peer_code, pubkey_hex, ip, client_name, client.view_only_requested);
+        log::info("HostSession", "Client %s awaiting approval%s", ip,
+                  client.view_only_requested ? " (asks to view only)" : "");
     }
 
     // BW probe is delayed by ~250ms (see poll()).  Sending it here would
@@ -1150,6 +1182,23 @@ void HostSession::send_codec(ClientInfo& client) {
     pkt.header.timestamp   = 0;
     pkt.header.flags       = 0;
     pkt.payload.assign(1, static_cast<uint8_t>(codec_));
+    pkt.header.payload_len = 1;
+    auto wire = pkt.serialize();
+    send_sealed(client, wire);
+}
+
+void HostSession::send_grant(ClientInfo& client) {
+    uint8_t bits = 0;
+    if (client.grant.input)         bits |= protocol::GRANT_BIT_INPUT;
+    if (client.grant.clipboard)     bits |= protocol::GRANT_BIT_CLIPBOARD;
+    if (client.grant.audio)         bits |= protocol::GRANT_BIT_AUDIO;
+    if (client.grant.file_transfer) bits |= protocol::GRANT_BIT_FILE;
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::SessionGrant;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = 0;
+    pkt.header.flags       = 0;
+    pkt.payload.assign(1, bits);
     pkt.header.payload_len = 1;
     auto wire = pkt.serialize();
     send_sealed(client, wire);

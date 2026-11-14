@@ -28,6 +28,7 @@ struct MenuInfo {
     QString  decoder;              // backend, e.g. "MF HW"
     uint32_t session_seconds = 0;   // uptime for the header pill
     bool     connected       = false;
+    uint8_t  view_only       = 0;   // ViewOnlyState (VIV-153)
 };
 
 // In-stream control panel (VIV-74).  Summoned over the live video with a
@@ -93,6 +94,8 @@ private:
     QLabel*      volume_value_   = nullptr;
     QCheckBox*   mute_check_     = nullptr;
     QCheckBox*   viewonly_check_ = nullptr;
+    QLabel*      viewonly_hint_  = nullptr;
+    uint8_t      view_only_state_ = 0;   // last ViewOnlyState shown
     QCheckBox*   aspect_check_   = nullptr;
     QComboBox*   fps_cap_combo_     = nullptr;
     QComboBox*   bitrate_cap_combo_ = nullptr;

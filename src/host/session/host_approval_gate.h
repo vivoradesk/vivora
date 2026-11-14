@@ -51,7 +51,8 @@ public:
         const std::string& peer_code,
         const std::string& pubkey_hex,
         const std::string& ip_port,
-        const std::string& device_name)>;
+        const std::string& device_name,
+        bool view_only_requested)>;
 
     // Address-key helper.  Stable per (ip, port) tuple.
     static uint64_t make_key(uint32_t ip_be, uint16_t port) {
@@ -71,14 +72,16 @@ public:
                         const std::string& peer_code,
                         const std::string& pubkey_hex,
                         const std::string& ip_port,
-                        const std::string& device_name) {
+                        const std::string& device_name,
+                        bool view_only_requested = false) {
         OnPendingCallback cb_copy;
         {
             std::lock_guard<std::mutex> lock(mu_);
             states_[key] = ApprovalState::Pending;
             cb_copy = cb_;
         }
-        if (cb_copy) cb_copy(key, peer_code, pubkey_hex, ip_port, device_name);
+        if (cb_copy) cb_copy(key, peer_code, pubkey_hex, ip_port, device_name,
+                             view_only_requested);
     }
 
     // GUI thread sets the resolution after the popup closes.  No-op if

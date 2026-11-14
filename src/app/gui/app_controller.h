@@ -178,8 +178,11 @@ public:
 public slots:
     void startSharing();
     void stopSharing();
+    // viewOnly (VIV-153) asks the host for a session without input or
+    // clipboard; QML passes it from the "Connect view-only" menu item.
     void connectToPeer(const QString& peerCodeOrHex,
-                       const QString& accountPubkeyHex = QString());
+                       const QString& accountPubkeyHex = QString(),
+                       bool viewOnly = false);
     // VIV-52: connect to one of our own account devices.  Pre-pins the
     // device's known mesh key (when it's a current active member) so the
     // viewer skips the first-connect TOFU dialog, then dials its peer code.
@@ -308,7 +311,8 @@ signals:
                                      QString ipPort,
                                      bool    recognized,
                                      int     seenCount,
-                                     QString deviceName);
+                                     QString deviceName,
+                                     bool    viewOnlyRequested);
     // VIV-23: outgoing connect paused on a TOFU trust question.  QML shows
     // TrustPromptDialog; mismatch=false is the friendly first-connect
     // variant, mismatch=true is the red key-changed (possible MITM) one.
@@ -366,6 +370,7 @@ private:
     QString trustDial_;
     QString trustCode_;
     QString trustNewHex_;
+    bool    trustViewOnly_ = false;   // VIV-153: re-dial view-only too
 
     // VIV-29 license status (verified offline).
     bool    licenseValid_ = false;

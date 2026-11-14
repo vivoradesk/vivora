@@ -72,14 +72,16 @@ ApplicationWindow {
             settingsLoader.active = true
         }
         function onConnectionApprovalRequested(key, peerCode, pubkeyHex, ipPort,
-                                               recognized, seenCount, deviceName) {
+                                               recognized, seenCount, deviceName,
+                                               viewOnlyRequested) {
             // Queue the request and surface the window.  Concurrent
             // pending peers are handled one at a time via the FIFO in
             // approvalLoader — the dialog shows a "N more waiting" badge.
             approvalLoader.enqueue({ key: key, peerCode: peerCode,
                                      pubkeyHex: pubkeyHex, ipPort: ipPort,
                                      recognized: recognized, seenCount: seenCount,
-                                     deviceName: deviceName })
+                                     deviceName: deviceName,
+                                     viewOnlyRequested: viewOnlyRequested })
             window.show()
             window.raise()
             window.requestActivate()
@@ -192,7 +194,8 @@ ApplicationWindow {
         // one at a time rather than the latest clobbering the rest.
         property var queue: []
         property var current: ({ key: "", peerCode: "", pubkeyHex: "", ipPort: "",
-                                 recognized: false, seenCount: 0, deviceName: "" })
+                                 recognized: false, seenCount: 0, deviceName: "",
+                                 viewOnlyRequested: false })
 
         function enqueue(item) {
             var q = queue.slice()
@@ -223,6 +226,7 @@ ApplicationWindow {
             recognized:  approvalLoader.current.recognized
             seenCount:   approvalLoader.current.seenCount
             deviceName:  approvalLoader.current.deviceName
+            viewOnlyRequested: !!approvalLoader.current.viewOnlyRequested
             morePending: approvalLoader.queue.length
             // Seed the Audio toggle from the global default (VIV-65).
             audioDefaultOn: App.settings.audioGrantDefault
@@ -1017,6 +1021,9 @@ ApplicationWindow {
                     interactive: height < contentHeight
                     onPeerActivated: (alias, pubkey, code) => {
                         App.connectToPeer(pubkey.length > 0 ? pubkey : code)
+                    }
+                    onPeerActivatedViewOnly: (alias, pubkey, code) => {
+                        App.connectToPeer(pubkey.length > 0 ? pubkey : code, "", true)
                     }
                     ScrollBar.vertical: ScrollBar {
                         id: recentScroll

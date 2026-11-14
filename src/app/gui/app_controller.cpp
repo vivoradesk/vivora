@@ -145,13 +145,14 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                                        const std::string& peer_code,
                                        const std::string& pubkey_hex,
                                        const std::string& ip_port,
-                                       const std::string& device_name) {
+                                       const std::string& device_name,
+                                       bool view_only) {
         QString k        = QString::number(key);
         QString code     = QString::fromStdString(peer_code);
         QString pubkey   = QString::fromStdString(pubkey_hex);
         QString ip       = QString::fromStdString(ip_port);
         QString name     = QString::fromStdString(device_name);
-        QMetaObject::invokeMethod(this, [this, k, code, pubkey, ip, name] {
+        QMetaObject::invokeMethod(this, [this, k, code, pubkey, ip, name, view_only] {
             // Apply the approval policy here (GUI thread) so HostSession
             // stays dumb — it just reports Pending, we decide.
             //   0 = always_prompt        → show dialog
@@ -208,7 +209,8 @@ AppController::AppController(QObject* parent) : QObject(parent) {
             if (tray_) tray_->notify("Vivora — incoming connection",
                 QString("A peer (%1) wants to view your desktop.").arg(ip));
             emit connectionApprovalRequested(k, code, pubkey, ip,
-                                             recognized, seenCount, name);
+                                             recognized, seenCount, name,
+                                             view_only);
         }, Qt::QueuedConnection);
     });
     connect(hostWorker_.get(), &HostWorker::stopped, this, [this] {
@@ -362,7 +364,8 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                 "424242", "civic-panda-4644",
                 "6d2e0c4a7f3b9e1182a4c5d6e7f8091a2b3c4d5e6f70812233445566778899aa",
                 "198.51.100.24:62378", /*recognized=*/false, /*seenCount=*/0,
-                "John's MacBook Pro");
+                "John's MacBook Pro",
+                qEnvironmentVariableIsSet("VIVORA_FAKE_APPROVAL_VIEW_ONLY"));
         });
     }
 }
@@ -479,9 +482,10 @@ void AppController::stopSharing() {
 }
 
 void AppController::connectToPeer(const QString& peerCodeOrHex,
-                                 const QString& accountPubkeyHex) {
-    log::info("AppController", "Connect requested: %s",
-              peerCodeOrHex.toUtf8().constData());
+                                 const QString& accountPubkeyHex,
+                                 bool viewOnly) {
+    log::info("AppController", "Connect requested: %s%s",
+              peerCodeOrHex.toUtf8().constData(), viewOnly ? " (view-only)" : "");
 #if defined(VIVORA_WINDOWS) || defined(VIVORA_MACOS) || defined(VIVORA_LINUX)
     // Whether this dial skipped the Vivora relay because there is no Pro
     // licence.  Captured into the finished() handler below so a failure can
@@ -510,6 +514,7 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
     vc.license_file       = settings_->licenseFile().toStdString();
     vc.view_fps_cap       = settings_->viewFpsCap();
     vc.view_max_kbps      = settings_->viewMaxKbps();
+    vc.view_only          = viewOnly;   // VIV-153
     // VIV-54: keep the stream window open and auto-reconnect for up to the
     // configured budget when the host drops (minutes → ms; 0 = disabled).
     vc.reconnect_timeout_ms = static_cast<uint32_t>(
@@ -518,7 +523,7 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
     auto vs = std::make_unique<ViewSession>(this);
     ViewSession* vs_ptr = vs.get();
     connect(vs_ptr, &ViewSession::finished, this,
-            [this, vs_ptr, dial = peerCodeOrHex, relayGatedThisDial] {
+            [this, vs_ptr, dial = peerCodeOrHex, relayGatedThisDial, viewOnly] {
         // VIV-54: capture a pending TOFU trust question (host key changed during
         // an auto-reconnect) BEFORE the session is destroyed by erase().
         const bool trustBroken = vs_ptr->trustPromptPending();
@@ -573,6 +578,7 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
         // consent resolveTrustPrompt() re-pins and re-dials `dial`.
         if (trustBroken) {
             trustDial_   = dial;
+            trustViewOnly_ = viewOnly;
             trustCode_   = code;
             trustNewHex_ = newHex;
             const QString newFp = QString::fromStdString(
@@ -680,6 +686,8 @@ void AppController::resolveTrustPrompt(bool trust) {
     // trustDial_.  Trusting persists the pin (replacing a mismatched one)
     // and simply re-dials — the retry then passes the pin check.
     const QString dial = trustDial_;
+    const bool viewOnly = trustViewOnly_;
+    trustViewOnly_ = false;
     const QString code = trustCode_;
     const QString hex  = trustNewHex_;
     trustDial_.clear();
@@ -705,7 +713,7 @@ void AppController::resolveTrustPrompt(bool trust) {
     }
     log::info("AppController", "Pinned key for '%s' — reconnecting",
               code.toUtf8().constData());
-    connectToPeer(dial);
+    connectToPeer(dial, QString(), viewOnly);
 }
 
 void AppController::copyToClipboard(const QString& text) {

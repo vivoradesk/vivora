@@ -70,6 +70,7 @@ static void print_usage(const char* prog) {
     std::printf("  --host-key HEX    (view) Host's Curve25519 public key, 64 hex chars\n");
     std::printf("  --rendezvous HP   Rendezvous server \"host:port\"\n");
     std::printf("  --peer HEX        (view) Peer host's pubkey / memorable code\n");
+    std::printf("  --view-only       (view) Watch only: send no input or clipboard\n");
     std::printf("  --relay HP        Relay server \"host:port\"\n");
     std::printf("  --relay-session HEX  64-char hex shared 32-byte session id\n");
     std::printf("  --license PATH    95-byte license token file (Pro relay)\n");
@@ -92,6 +93,7 @@ int run_legacy_cli(int argc, char** argv) {
     const char* relay_server = nullptr;
     const char* relay_session_hex = nullptr;
     const char* license_file = nullptr;
+    bool        view_only    = false;   // VIV-153
 
     for (int i = 1; i < argc; ++i) {
         const char* v = nullptr;
@@ -144,6 +146,8 @@ int run_legacy_cli(int argc, char** argv) {
             relay_session_hex = v;
         } else if ((v = flag_value("--license", argv, argc, i)) != nullptr) {
             license_file = v;
+        } else if (std::strcmp(argv[i], "--view-only") == 0) {
+            view_only = true;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -232,6 +236,7 @@ int run_legacy_cli(int argc, char** argv) {
         vcfg.relay_server = relay_server;
         vcfg.relay_session_hex = relay_session_hex;
         vcfg.license_file = license_file;
+        vcfg.view_only = view_only;
         return vivora::run_view_loop(platform, vcfg);
     }
 

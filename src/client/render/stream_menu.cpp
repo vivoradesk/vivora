@@ -225,23 +225,26 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
     // All three checkboxes share one row shape (checkbox [+ hint] + stretch)
     // so their indicators line up at the same x and the row heights — hence
     // the inter-row gaps — are identical across platforms.
-    auto add_check = [&](QCheckBox*& cb, const QString& text, const QString& hint) {
+    auto add_check = [&](QCheckBox*& cb, const QString& text,
+                         const QString& hint) -> QLabel* {
         auto* row = new QHBoxLayout();
         row->setContentsMargins(0, 0, 0, 0);
         row->setSpacing(7);
         cb = new QCheckBox(text, this);
         row->addWidget(cb, 0, Qt::AlignVCenter);
+        QLabel* h = nullptr;
         if (!hint.isEmpty()) {
-            auto* h = new QLabel(hint, this);
+            h = new QLabel(hint, this);
             h->setObjectName("hint");
             row->addWidget(h, 0, Qt::AlignVCenter);
         }
         row->addStretch(1);
         root->addLayout(row);
+        return h;
     };
     add_check(mute_check_, "Mute", QString());
     root->addSpacing(12);
-    add_check(viewonly_check_, "View only", "(don't send my input)");
+    viewonly_hint_ = add_check(viewonly_check_, "View only", "(don't send my input)");
     root->addSpacing(12);
     add_check(aspect_check_, "Keep aspect ratio", QString());
     aspect_check_->setChecked(true);
@@ -444,6 +447,26 @@ void StreamMenu::set_info(const MenuInfo& info) {
         latency_value_->setText("—");
         display_value_->setText("—");
         decoder_value_->setText("—");
+    }
+
+    // VIV-153: a view-only session that was asked for at connect, or one the
+    // host granted without control, can't be switched off from here.
+    if (info.view_only != view_only_state_) {
+        view_only_state_ = info.view_only;
+        const bool fixed = info.view_only == VIEW_ONLY_REQUESTED
+                        || info.view_only == VIEW_ONLY_BY_HOST;
+        suppress_signals_ = true;
+        if (fixed) viewonly_check_->setChecked(true);
+        else       viewonly_check_->setChecked(info.view_only == VIEW_ONLY_LOCAL);
+        suppress_signals_ = false;
+        viewonly_check_->setEnabled(!fixed);
+        if (viewonly_hint_) {
+            viewonly_hint_->setText(
+                info.view_only == VIEW_ONLY_BY_HOST   ? QStringLiteral("(the host didn't allow control)")
+              : info.view_only == VIEW_ONLY_REQUESTED ? QStringLiteral("(you connected view-only)")
+                                                      : QStringLiteral("(don't send my input)"));
+        }
+        adjustSize();
     }
 
     const uint32_t s = info.session_seconds;

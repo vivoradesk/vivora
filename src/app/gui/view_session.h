@@ -42,6 +42,8 @@ struct GuiViewConfig {
     int view_max_kbps = 0;
     // VIV-54 auto-reconnect budget in ms (client_reconnect_timeout; 0 = off).
     uint32_t reconnect_timeout_ms = 0;
+    // VIV-153: ask the host for a view-only session.
+    bool view_only = false;
 };
 
 // One active "Connect to peer" session in the GUI.

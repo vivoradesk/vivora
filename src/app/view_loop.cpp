@@ -94,6 +94,12 @@ void ViewLoopState::teardown() {
 // Per-frame lifecycle tracing (VIV-82): VIVORA_FTRACE=1 logs recv→submit→
 // decode/drop/reject→render + every IDR request, each with the frame seq, to
 // pinpoint where frames are lost under loss.  Off by default (very chatty).
+uint8_t ViewLoopState::view_only_state(const client::ClientSession& session) const {
+    if (session.view_only_requested()) return VIEW_ONLY_REQUESTED;
+    if (!session.host_allows_input())  return VIEW_ONLY_BY_HOST;
+    return view_only_.load(std::memory_order_relaxed) ? VIEW_ONLY_LOCAL : VIEW_ONLY_OFF;
+}
+
 static bool ftrace() {
     static const bool on = [] {
         const char* e = std::getenv("VIVORA_FTRACE");
@@ -586,6 +592,7 @@ bool ViewLoopState::iter_threaded() {
             ? static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
                   now_check - session_start_).count())
             : 0;
+        v.view_only = view_only_state(session);
         std::snprintf(v.decoder, sizeof(v.decoder), "%s",
 #if defined(VIVORA_LINUX)
                       "SW HEVC"
@@ -748,6 +755,9 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     // User-configured viewing caps (Settings → Viewing, 0 = none).
     session_.set_fps_cap(cfg.view_fps_cap);
     session_.set_bitrate_cap_kbps(cfg.view_max_kbps);
+    // VIV-153: a view-only session is asked for in the HELLO.
+    session_.set_view_only_request(cfg.view_only);
+    if (cfg.view_only) log::info("VIEW", "Connecting view-only");
     // VIV-54 auto-reconnect budget (0 = disabled, legacy behaviour).
     session_.set_reconnect_timeout_ms(cfg.reconnect_timeout_ms);
     // Human-readable peer label for the reconnect banner: prefer the caller's
@@ -1194,6 +1204,7 @@ bool ViewLoopState::iter() {
             ? static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
                   now - session_start_).count())
             : 0;
+        v.view_only = view_only_state(session);
         std::snprintf(v.decoder, sizeof(v.decoder), "%s",
 #if defined(VIVORA_LINUX)
                       "SW HEVC"
