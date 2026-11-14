@@ -315,6 +315,13 @@ void HostSession::poll() {
             client.last_ping_time = now;
         }
 
+        // VIV-153: resend chat messages this viewer hasn't acked yet.
+        if (client.approved && client.chat.pending() > 0) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            for (const auto& p : client.chat.due(now_ms)) send_chat_payload(client, p);
+        }
+
         // Feed RTT to sender for proactive K lowering (use worst RTT).
         if (sender_ && client.rtt_ms != client.last_rtt_sent) {
             // RTT feed uses worst-case — handled in rtt_ms() aggregate.
@@ -725,6 +732,31 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             // it enumerate + reply on its next tick (VIV-50).
             monitor_list_requested_ = true;
             break;
+        case protocol::PacketType::Chat: {
+            // VIV-153: only an approved viewer may talk to the host user.
+            if (!client->approved) break;
+            std::vector<uint8_t> reply;
+            std::string text;
+            const bool fresh = client->chat.receive(payload, payload_len, reply, text);
+            if (!reply.empty()) send_chat_payload(*client, reply);
+            if (fresh) {
+                IncomingChat in;
+                if (!client->device_name.empty()) {
+                    in.from = client->device_name;
+                } else {
+                    char ip[32];
+                    std::snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
+                        (sender.ip >> 0) & 0xFF, (sender.ip >> 8) & 0xFF,
+                        (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF);
+                    in.from = ip;
+                }
+                in.text = std::move(text);
+                log::info("HostSession", "Chat from %s (%zu bytes)",
+                          in.from.c_str(), in.text.size());
+                if (chat_inbox_.size() < 256) chat_inbox_.push_back(std::move(in));
+            }
+            break;
+        }
         case protocol::PacketType::SelectMonitor: {
             protocol::SelectMonitorMessage m;
             if (protocol::SelectMonitorMessage::deserialize(payload, payload_len, m)) {
@@ -984,6 +1016,7 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     client.probe_pending  = false;
     client.probe_scheduled = false;   // re-arm deferred probe on each HELLO
     client.decode_caps    = client_caps;   // VIV-112
+    client.device_name    = client_name;   // VIV-153 chat label
     // VIV-153: a view-only request only ever narrows.  A re-handshake from the
     // same, already-approved viewer keeps the narrowed grant even if the new
     // HELLO drops the flag; anyone else at this address starts from its own.
@@ -1185,6 +1218,39 @@ void HostSession::send_codec(ClientInfo& client) {
     pkt.header.payload_len = 1;
     auto wire = pkt.serialize();
     send_sealed(client, wire);
+}
+
+void HostSession::send_chat_payload(ClientInfo& client,
+                                    const std::vector<uint8_t>& payload) {
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::Chat;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = 0;
+    pkt.header.flags       = 0;
+    pkt.payload            = payload;
+    pkt.header.payload_len = static_cast<uint16_t>(payload.size());
+    auto wire = pkt.serialize();
+    send_sealed(client, wire);
+}
+
+void HostSession::send_chat(const std::string& text) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+    size_t n = 0;
+    for (auto& [addr, client] : clients_) {
+        if (!client.handshake_complete || !client.approved) continue;
+        const auto payload = client.chat.send(text, now_ms);
+        if (payload.empty()) continue;
+        send_chat_payload(client, payload);
+        ++n;
+    }
+    log::info("HostSession", "Chat sent to %zu viewer(s) (%zu bytes)", n, text.size());
+}
+
+std::vector<IncomingChat> HostSession::take_chat() {
+    std::vector<IncomingChat> out;
+    out.swap(chat_inbox_);
+    return out;
 }
 
 void HostSession::send_grant(ClientInfo& client) {

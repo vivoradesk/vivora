@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
 #include "app/gui/address_book.h"
 #include "app/gui/announcements_client.h"
@@ -212,6 +213,10 @@ public slots:
                                        bool fileTransfer = false);
     Q_INVOKABLE void rejectConnection(const QString& key);
 
+    // VIV-153 text chat with connected viewers.  Goes to every approved
+    // viewer; returns false when nobody is connected to receive it.
+    Q_INVOKABLE bool sendHostChat(const QString& text);
+
     // Force an immediate rendezvous re-registration.  QML calls this
     // from the Refresh button in the sharing card.
     Q_INVOKABLE void refreshRendezvous();
@@ -273,6 +278,8 @@ signals:
     void proRelayWouldHelp(const QString& peer);
     void sharingChanged();
     void clientCountChanged();
+    // VIV-153: a viewer sent a chat message.  `from` is its device name.
+    void hostChatReceived(const QString& from, const QString& text);
     void identityChanged();
     void activeViewsChanged();
     // Open the settings dialog.  Connected to QML which loads
@@ -341,6 +348,8 @@ private:
     // lives on the GUI thread and owns the QClipboard wiring.  Both exist
     // only while sharing_ is true.
     std::shared_ptr<vivora::ClipboardBridge> hostClipboardBridge_;
+    // VIV-153 chat with viewers while sharing; drained by pollTimer_.
+    std::shared_ptr<vivora::ChatBridge>      hostChatBridge_;
     std::unique_ptr<ClipboardSync>           hostClipboardSync_;
     // Pending approval prompts: key -> (pubkeyHex, peerCode).  Lets
     // approveConnection() record/pin the viewer in the address book once

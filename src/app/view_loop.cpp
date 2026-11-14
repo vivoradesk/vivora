@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "app/view_loop.h"
+#include "client/render/chat_panel.h"
 #include "common/crypto/host_identity.h"
 #include "common/net/socket.h"
 #include "common/protocol/cursor_message.h"
@@ -82,6 +83,7 @@ bool ViewLoopState::handle_reconnect_ui() {
 void ViewLoopState::teardown() {
     if (torn_down_) return;
     torn_down_ = true;
+    chat_panel_.reset();   // a Qt window: drop it before the platform goes
     // Stop the decode thread before the session/platform (and the pipeline it
     // drives) are torn down (VIV-81).
     if (decode_running_.exchange(false)) {
@@ -94,6 +96,31 @@ void ViewLoopState::teardown() {
 // Per-frame lifecycle tracing (VIV-82): VIVORA_FTRACE=1 logs recv→submit→
 // decode/drop/reject→render + every IDR request, each with the frame seq, to
 // pinpoint where frames are lost under loss.  Off by default (very chatty).
+void ViewLoopState::open_chat(bool activate) {
+    if (!chat_panel_) {
+        chat_panel_ = std::make_unique<ChatPanel>();
+        chat_panel_->set_peer(QString::fromStdString(peer_label_));
+        QObject::connect(chat_panel_.get(), &ChatPanel::sendRequested,
+                         [this](const QString& text) {
+            if (session_.send_chat(text.toStdString()))
+                chat_panel_->add_message(true, text);
+            else
+                chat_panel_->add_note("Not connected. The message was not sent.");
+        });
+    }
+    chat_panel_->show_near(platform_ ? platform_->overlay_anchor() : nullptr, activate);
+}
+
+void ViewLoopState::pump_chat(client::ClientSession& session) {
+    auto msgs = session.take_chat();
+    if (msgs.empty()) return;
+    // Pop the panel up without taking the keyboard from the stream: the
+    // viewer may be mid-typing on the remote machine.
+    open_chat(/*activate=*/false);
+    for (const auto& m : msgs)
+        chat_panel_->add_message(false, QString::fromStdString(m));
+}
+
 uint8_t ViewLoopState::view_only_state(const client::ClientSession& session) const {
     if (session.view_only_requested()) return VIEW_ONLY_REQUESTED;
     if (!session.host_allows_input())  return VIEW_ONLY_BY_HOST;
@@ -262,6 +289,7 @@ bool ViewLoopState::iter_threaded() {
     }
     if (!platform.pump_events()) return false;
     session.poll();
+    pump_chat(session);   // VIV-153
 
     // VIV-54: while reconnecting, show the banner and hold the window open,
     // skipping normal frame handling.  Also fires the resume IDR on success.
@@ -847,6 +875,7 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     // thumbnail/number-key → switch.  Both run on this loop thread (the menu
     // callbacks fire from Qt's event pump inside pump_events()).
     actions.request_monitors = [this]() { session_.request_monitor_list(); };
+    actions.open_chat        = [this]() { open_chat(/*activate=*/true); };   // VIV-153
     actions.select_monitor   = [this](uint32_t idx) {
         session_.select_monitor(static_cast<uint8_t>(idx));
     };
@@ -895,6 +924,7 @@ bool ViewLoopState::iter() {
     if (!platform.pump_events()) return false;
 
     session.poll();
+    pump_chat(session);   // VIV-153
 
     // VIV-54: while reconnecting, show the banner and hold the window open,
     // skipping normal frame handling.  Also fires the resume IDR on success.

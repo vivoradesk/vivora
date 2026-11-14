@@ -59,6 +59,9 @@ enum class PacketType : uint8_t {
                                 // never sends it and the client then assumes
                                 // everything is allowed; an older client
                                 // ignores it.
+    Chat               = 0x1E,  // Both ways: one ChatChannel payload, a text
+                                // message or its ack (VIV-153).  Only
+                                // between approved sessions.
 };
 
 // Bits of the SessionGrant payload byte.

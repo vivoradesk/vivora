@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
 #include "app/host_platform.h"
 #include "host/encode/video_encoder.h"
@@ -86,6 +87,9 @@ struct HostLoopConfig {
     // the GUI-thread ClipboardSync to apply.  CLI mode leaves this null
     // (no QClipboard without a GUI event loop) → feature off.
     std::shared_ptr<ClipboardBridge> clipboard;
+
+    // VIV-153 text chat with viewers (GUI mode only; null in the CLI).
+    std::shared_ptr<ChatBridge> chat;
 };
 
 // Run the host main loop.  Blocks until the client disconnects.

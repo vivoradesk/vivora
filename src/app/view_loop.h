@@ -19,6 +19,8 @@
 
 namespace vivora {
 
+class ChatPanel;
+
 struct ViewLoopConfig {
     const char* host_ip = nullptr;
     uint16_t    port    = 9876;
@@ -177,6 +179,12 @@ private:
     std::atomic<bool> view_only_{false};
     // What the menu shows for view-only (ViewOnlyState, VIV-153).
     uint8_t view_only_state(const client::ClientSession& session) const;
+
+    // VIV-153 text chat.  The panel is created on first use, on this (the
+    // Qt) thread; pump_chat() hands it what the host sent, once per iter.
+    std::unique_ptr<ChatPanel> chat_panel_;
+    void open_chat(bool activate);
+    void pump_chat(client::ClientSession& session);
     std::atomic<bool> user_disconnect_{false};
 
     // Session uptime for the menu header pill (VIV-74) — stamped once the

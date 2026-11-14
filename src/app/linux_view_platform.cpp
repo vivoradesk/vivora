@@ -157,6 +157,8 @@ void LinuxViewPlatform::set_status(const char* text) {
     if (view_) view_->set_status(QString::fromUtf8(text ? text : ""));
 }
 
+QWidget* LinuxViewPlatform::overlay_anchor() { return window_.get(); }
+
 void LinuxViewPlatform::set_menu_actions(const vivora::MenuActions& actions) {
     if (view_) view_->set_menu_actions(actions);
 }

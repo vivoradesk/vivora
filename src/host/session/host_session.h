@@ -6,6 +6,7 @@
 #include "common/codec/video_codec.h"
 #include "common/crypto/noise_nk.h"
 #include "common/net/socket.h"
+#include "common/protocol/chat_channel.h"
 #include "common/protocol/clipboard_message.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/monitor_info.h"
@@ -115,6 +116,17 @@ struct ClientInfo {
     // The viewer asked to watch only (HELLO_FLAG_VIEW_ONLY, VIV-153).  Caps
     // the grant: whatever the host user ticks, input and clipboard stay off.
     bool view_only_requested = false;
+
+    // VIV-153 text chat with this viewer, and the name it gave in its HELLO
+    // (labels its messages for the person at the host).
+    protocol::ChatChannel chat;
+    std::string           device_name;
+};
+
+// A chat message from a viewer, handed to the GUI (VIV-153).
+struct IncomingChat {
+    std::string from;   // the viewer's device name, or its address
+    std::string text;
 };
 
 class HostSession {
@@ -387,6 +399,11 @@ public:
     // viewer since the last call (latest wins).  Returns false if none.
     bool take_new_clipboard(protocol::ClipboardMessage& out);
 
+    // VIV-153 text chat.  send_chat() goes to every approved viewer;
+    // take_chat() pops what viewers sent since the last call.
+    void send_chat(const std::string& text);
+    std::vector<IncomingChat> take_chat();
+
     // True when a new client just connected since last check.
     // True when at least one connected client is NOT on this machine.  A
     // loopback-only session must not have its cursor teleported by the
@@ -538,6 +555,10 @@ private:
 
     protocol::ClipboardMessage pending_clipboard_{};
     bool                       pending_clipboard_valid_ = false;
+
+    // VIV-153: chat from viewers, waiting for take_chat().
+    std::vector<IncomingChat> chat_inbox_;
+    void send_chat_payload(ClientInfo& client, const std::vector<uint8_t>& payload);
 
     // STUN discovery: target server (zeroed = disabled) and the result
     // captured at start() for external signaling to pick up.

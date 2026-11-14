@@ -888,6 +888,13 @@ void ClientSession::poll() {
             }
         }
 
+        // VIV-153: resend chat messages the host hasn't acked yet.
+        if (chat_.pending() > 0) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            for (const auto& p : chat_.due(now_ms)) send_chat_payload(p);
+        }
+
         // VIV-22: one delayed clipboard re-send for UDP-loss resilience.
         // The host dedups by clip_id, so the repeat is idempotent.
         if (clip_resend_pending_) {
@@ -1035,6 +1042,18 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
                 }
             }
             break;
+        case protocol::PacketType::Chat: {
+            // VIV-153: a message from the person at the host, or an ack.
+            std::vector<uint8_t> reply;
+            std::string text;
+            const bool fresh = chat_.receive(payload, payload_len, reply, text);
+            if (!reply.empty()) send_chat_payload(reply);
+            if (fresh) {
+                log::info("ClientSession", "Chat from host (%zu bytes)", text.size());
+                if (chat_inbox_.size() < 256) chat_inbox_.push_back(std::move(text));
+            }
+            break;
+        }
         case protocol::PacketType::SessionGrant:
             // VIV-153: what the host granted this session.  Repeated on every
             // IdrRequest, so log only a change.
@@ -1463,6 +1482,35 @@ void ClientSession::select_monitor(uint8_t index) {
     auto wire = pkt.serialize();
     send_sealed(wire);
     log::info("ClientSession", "Requested host display switch -> %u", index);
+}
+
+void ClientSession::send_chat_payload(const std::vector<uint8_t>& payload) {
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::Chat;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = 0;
+    pkt.header.flags       = 0;
+    pkt.payload            = payload;
+    pkt.header.payload_len = static_cast<uint16_t>(payload.size());
+    auto wire = pkt.serialize();
+    send_sealed(wire);
+}
+
+bool ClientSession::send_chat(const std::string& text) {
+    if (state_ != SessionState::Connected || !socket_) return false;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+    const auto payload = chat_.send(text, now_ms);
+    if (payload.empty()) return false;
+    send_chat_payload(payload);
+    log::info("ClientSession", "Chat sent (%zu bytes)", text.size());
+    return true;
+}
+
+std::vector<std::string> ClientSession::take_chat() {
+    std::vector<std::string> out;
+    out.swap(chat_inbox_);
+    return out;
 }
 
 void ClientSession::send_clipboard(const protocol::ClipboardMessage& msg) {

@@ -18,6 +18,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QPen>
 #include <QPixmap>
@@ -65,6 +66,12 @@ QPixmap draw_icon(int kind, QColor c, int sz = 16) {
     } else if (kind == 2) {                // power
         p.drawArc(QRectF(3, 3.5, s - 6, s - 6), 70 * 16, 320 * 16);
         p.drawLine(QPointF(s / 2, 2.2), QPointF(s / 2, s / 2));
+    } else if (kind == 3) {                // chat bubble
+        QPainterPath path;
+        path.addRoundedRect(QRectF(2, 2.5, s - 4, s - 6.5), 3, 3);
+        p.drawPath(path);
+        p.drawLine(QPointF(5, s - 4), QPointF(4.5, s - 1.2));
+        p.drawLine(QPointF(4.5, s - 1.2), QPointF(8, s - 4));
     }
     p.end();
     return pm;
@@ -131,6 +138,8 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
         "QCheckBox::indicator { width: 16px; height: 16px; border-radius: 5px;"
         "  border: 1px solid rgba(255,255,255,0.28); background: rgba(255,255,255,0.04); }"
         "QCheckBox::indicator:checked { background: #4a8cff; border-color: #4a8cff; }"
+        "QCheckBox:disabled { color: #9aa0aa; }"
+        "QCheckBox::indicator:checked:disabled { background: #34507f; border-color: #34507f; }"
         "QPushButton { background: rgba(255,255,255,0.06); border: none;"
         "  border-radius: 9px; }"
         "QPushButton:hover { background: rgba(255,255,255,0.11); }"
@@ -318,6 +327,12 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
                                QColor("#e6e8ec"), nullptr, /*with_soon=*/false);
     root->addWidget(monitor_btn_);
 
+    // VIV-153: text chat with the person at the host.
+    root->addSpacing(10);
+    chat_btn_ = make_button(3, "Chat with host…", kIconLight,
+                            QColor("#e6e8ec"), nullptr, false);
+    root->addWidget(chat_btn_);
+
     root->addSpacing(10);
     fullscreen_btn_ = make_button(1, "Toggle fullscreen (F11)", kIconLight,
                                   QColor("#e6e8ec"), nullptr, false);
@@ -387,6 +402,10 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
     });
     connect(monitor_btn_, &QPushButton::clicked, this,
             [this]() { emit monitorClicked(); });
+    connect(chat_btn_, &QPushButton::clicked, this, [this]() {
+        close_menu();
+        if (actions_.open_chat) actions_.open_chat();
+    });
     connect(fullscreen_btn_, &QPushButton::clicked, this,
             [this]() { emit fullscreenToggled(); });
     connect(disconnect_btn_, &QPushButton::clicked, this, [this]() {

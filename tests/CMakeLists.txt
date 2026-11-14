@@ -37,6 +37,12 @@ target_link_libraries(disconnect_test PRIVATE vivora_common)
 target_include_directories(disconnect_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME disconnect_test COMMAND disconnect_test)
 
+# Text chat channel: ack, resend, dedup (VIV-153).
+add_executable(chat_channel_test chat_channel_test.cpp)
+target_link_libraries(chat_channel_test PRIVATE vivora_common)
+target_include_directories(chat_channel_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME chat_channel_test COMMAND chat_channel_test)
+
 # Monitor-selection wire messages (VIV-50) — header-only protocol structs.
 add_executable(monitor_info_test monitor_info_test.cpp)
 target_link_libraries(monitor_info_test PRIVATE vivora_common)

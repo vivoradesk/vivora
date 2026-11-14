@@ -13,6 +13,8 @@
 #include <functional>
 #include <vector>
 
+class QWidget;
+
 namespace vivora {
 
 class IVideoPipeline;  // app/video_pipeline.h (threaded pipeline, VIV-81)
@@ -82,6 +84,8 @@ struct MenuActions {
     // PerfReport, ~1s) — no stream restart needed.
     std::function<void(uint16_t)>  set_fps_cap;
     std::function<void(uint32_t)>  set_bitrate_cap_kbps;
+    // VIV-153: "Chat with host…" — the view loop opens its chat panel.
+    std::function<void()>          open_chat;
     // Initial control state for the menu combos: the persisted Settings
     // values the session was started with.
     uint16_t initial_fps_cap          = 0;
@@ -151,6 +155,11 @@ struct ViewPlatform {
 
     // Cleanup.
     virtual void shutdown() {}
+
+    // The stream's Qt widget, for placing overlay windows such as the chat
+    // panel (VIV-153).  nullptr when the stream is not a QWidget (macOS
+    // Cocoa view); overlays then centre on the primary screen.
+    virtual QWidget* overlay_anchor() { return nullptr; }
 };
 
 } // namespace vivora

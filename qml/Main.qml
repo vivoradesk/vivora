@@ -67,6 +67,15 @@ ApplicationWindow {
             window.raise()
             window.requestActivate()
         }
+        // VIV-153: a viewer wrote in the chat.  Show the window and the chat;
+        // the C++ side also raises a tray notification.
+        function onHostChatReceived(from, text) {
+            chatMessages.append({ mine: false, from: from, text: text,
+                                  time: Qt.formatTime(new Date(), "HH:mm") })
+            window.show()
+            window.raise()
+            hostChat.open()
+        }
         function onSettingsRequested() {
             settingsLoader.section = -1
             settingsLoader.active = true
@@ -185,6 +194,18 @@ ApplicationWindow {
             onDismissed:    permissionLoader.active = false
         }
     }
+    // VIV-153 chat with viewers.  The history lives here so it survives
+    // closing the dialog; it is cleared when sharing stops.
+    ListModel { id: chatMessages }
+    Connections {
+        target: App
+        function onSharingChanged() { if (!App.sharing) chatMessages.clear() }
+    }
+    HostChatDialog {
+        id: hostChat
+        messages: chatMessages
+    }
+
     Loader {
         id: approvalLoader
         active: false
@@ -700,6 +721,20 @@ ApplicationWindow {
                                 font.pixelSize: 10
                                 font.letterSpacing: 1
                                 font.bold: true
+                            }
+                            // VIV-153: chat with whoever is viewing.
+                            Label {
+                                text: "· CHAT"
+                                color: theme.accent
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: hostChat.open()
+                                }
                             }
                         }
                     }

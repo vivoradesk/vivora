@@ -220,6 +220,7 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         // touches the bridge anymore — safe to drop the clipboard pair.
         hostClipboardSync_.reset();
         hostClipboardBridge_.reset();
+        hostChatBridge_.reset();   // VIV-153
         emit sharingChanged();
         emit clientCountChanged();
         if (tray_) tray_->setSharing(sharing_, clientCount_);
@@ -281,9 +282,19 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         hostWorker_->requestRendezvousRefresh();
     });
 
-    pollTimer_.setInterval(500);
+    // 250 ms: also the delay before a viewer's chat message shows (VIV-153).
+    pollTimer_.setInterval(250);
     connect(&pollTimer_, &QTimer::timeout, this, [this] {
         if (!hostWorker_->running()) return;
+        // VIV-153: chat from viewers.
+        if (hostChatBridge_) {
+            for (auto& line : hostChatBridge_->take_inbound()) {
+                const QString from = QString::fromStdString(line.from);
+                const QString text = QString::fromStdString(line.text);
+                emit hostChatReceived(from, text);
+                if (tray_) tray_->notify(QStringLiteral("Message from %1").arg(from), text);
+            }
+        }
         const int n = hostWorker_->clientCount();
         if (n != clientCount_) {
             clientCount_ = n;
@@ -458,6 +469,8 @@ void AppController::startSharing() {
     // would double-delete in ~AppController).
     hostClipboardSync_   = std::make_unique<ClipboardSync>(hostClipboardBridge_);
     wc.clipboard         = hostClipboardBridge_;
+    hostChatBridge_      = std::make_shared<vivora::ChatBridge>();   // VIV-153
+    wc.chat              = hostChatBridge_;
 
     sharing_     = true;
     clientCount_ = 0;
@@ -643,6 +656,13 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
     (void)peerCodeOrHex;
     log::warn("AppController", "Connect not yet implemented on this platform");
 #endif
+}
+
+bool AppController::sendHostChat(const QString& text) {
+    const QString t = text.trimmed();
+    if (t.isEmpty() || !hostChatBridge_ || !sharing_ || clientCount_ <= 0) return false;
+    hostChatBridge_->push_outbound(t.toStdString());
+    return true;
 }
 
 void AppController::connectToAccountDevice(const QString& peerCode,

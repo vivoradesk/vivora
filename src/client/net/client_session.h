@@ -9,6 +9,7 @@
 #include "client/net/video_receiver.h"
 #include "client/audio/audio_receiver.h"
 #include "common/audio/audio_output.h"
+#include "common/protocol/chat_channel.h"
 #include "common/protocol/clipboard_message.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/input_event.h"
@@ -304,7 +305,14 @@ public:
     // last call (latest wins).  Returns false if none arrived.
     bool take_new_clipboard(protocol::ClipboardMessage& out);
 
+    // VIV-153 text chat with the person at the host.  send_chat() returns
+    // false when there is no live session to send on; take_chat() pops what
+    // the host sent since the last call.  Resends ride poll().
+    bool send_chat(const std::string& text);
+    std::vector<std::string> take_chat();
+
 private:
+    void send_chat_payload(const std::vector<uint8_t>& payload);
     void handle_packet(const uint8_t* data, size_t len);
     // Bring the transport up against the stored peer config: (re)bind/reuse the
     // socket, run the rendezvous lookup / same-NAT / relay path, prime a fresh
@@ -348,6 +356,9 @@ private:
     // VIV-153: what the host granted (SessionGrantBits) and whether we asked
     // to watch only.  All bits set until the host says otherwise.
     uint8_t grant_bits_        = 0xFF;
+    // VIV-153 chat state.
+    protocol::ChatChannel    chat_;
+    std::vector<std::string> chat_inbox_;
     bool    view_only_request_ = false;
     // VIV-112: which codecs this client can decode, advertised to the host in
     // HELLO so it negotiates a codec we can actually play.  Defaults to "both"
