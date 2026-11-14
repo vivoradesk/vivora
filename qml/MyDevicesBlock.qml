@@ -298,6 +298,7 @@ ColumnLayout {
             warned: model.warned
             seen: model.seen
             peerCode: model.peerCode
+            wakeable: !!model.wakeable
 
             onConnectRequested: (id, name) => block.connectRequested(model.peerCode, model.pubkey, name)
             onRenameCommitted:  (id, name) => block.mock.renameMain(id, name)
@@ -310,6 +311,11 @@ ColumnLayout {
                 removeConfirm.open()
             }
             onVerifyRequested:  (id, name) => block.notify("Verifying " + name + "…")
+            // VIV-153: the result comes back as a toast from the C++ side.
+            onWakeRequested:    (id, name) => {
+                if (typeof App !== "undefined" && App.accountLoggedIn) App.wakeDevice(id, name)
+                else block.notify("Waking " + name + "…")
+            }
         }
     }
 

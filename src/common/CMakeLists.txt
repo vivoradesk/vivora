@@ -14,6 +14,7 @@ add_library(vivora_common STATIC
     net/frame_assembler.cpp
     net/fec_codec.cpp
     net/stun_client.cpp
+    net/wake_on_lan.cpp
     net/rendezvous_protocol.cpp
     net/relay_protocol.cpp
     audio/audio_codec.cpp

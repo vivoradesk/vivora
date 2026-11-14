@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "app/gui/app_controller.h"
+#include "app/gui/wake_on_lan.h"
 
 #include <QFontDatabase>
 
@@ -658,6 +659,23 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
 #endif
 }
 
+void AppController::reportWakeInfo(bool force) {
+    if (!settings_ || !cloud_.hasToken()) return;
+    const WakeInfo info = collectWakeInfo();
+    const QString key = info.macs.join(',') + '|' + info.broadcasts.join(',');
+    if (!force && key == lastWakeInfo_) return;
+    lastWakeInfo_ = key;
+    log::info("AppController", "Wake info: %s", key.toUtf8().constData());
+    cloud_.reportWakeInfo(settings_->clientId(), info.macs, info.broadcasts);
+}
+
+void AppController::wakeDevice(const QString& deviceId, const QString& deviceName) {
+    if (deviceId.isEmpty()) return;
+    log::info("AppController", "Wake requested for %s", deviceId.toUtf8().constData());
+    wakeNames_.insert(deviceId, deviceName);
+    cloud_.wakeDevice(deviceId);
+}
+
 bool AppController::sendHostChat(const QString& text) {
     const QString t = text.trimmed();
     if (t.isEmpty() || !hostChatBridge_ || !sharing_ || clientCount_ <= 0) return false;
@@ -1194,6 +1212,29 @@ void AppController::wireDeviceMesh() {
         // and re-fetch so is_current comes back true on the next /devices/me.
         meshRegistered_ = true;
         scheduleRefresh();
+        reportWakeInfo(/*force=*/true);   // VIV-153
+    });
+    // VIV-153 Wake-on-LAN.  A wake for some device of this account: send the
+    // packets if we were picked as a relay (an online device on its network).
+    connect(&cloud_, &CloudClient::wakeRelayRequested, this,
+            [this](const QStringList& macs, const QStringList& broadcasts,
+                   const QStringList& relays) {
+        if (!settings_ || !relays.contains(settings_->clientId())) return;
+        log::info("AppController", "Relaying Wake-on-LAN for %lld MAC(s)",
+                  static_cast<long long>(macs.size()));
+        sendWakePackets(macs, broadcasts);
+    });
+    connect(&cloud_, &CloudClient::wakeResult, this,
+            [this](const QString& deviceId, bool ok, int relays, const QString& message) {
+        const QString name = wakeNames_.take(deviceId);
+        const QString who  = name.isEmpty() ? QStringLiteral("the device") : name;
+        if (ok) {
+            emit toastRequested(relays == 1
+                ? QStringLiteral("Wake-up sent to %1 through another of your devices.").arg(who)
+                : QStringLiteral("Wake-up sent to %1 through %2 of your devices.").arg(who).arg(relays));
+        } else {
+            emit toastRequested(QStringLiteral("Couldn't wake %1: %2").arg(who, message));
+        }
     });
     connect(&cloud_, &CloudClient::deviceDeleted, this,
             [scheduleRefresh](const QString&) { scheduleRefresh(); });
@@ -1211,8 +1252,10 @@ void AppController::wireDeviceMesh() {
     // 60s presence ping while signed in.
     meshHeartbeatTimer_.setInterval(60'000);
     connect(&meshHeartbeatTimer_, &QTimer::timeout, this, [this] {
-        if (cloud_.hasToken())
+        if (cloud_.hasToken()) {
             cloud_.heartbeat(settings_->clientId(), myPeerCode_);
+            reportWakeInfo(/*force=*/false);   // VIV-153: only if it changed
+        }
     });
 
     // deviceMeshTier depends on both the account session and the license tier,

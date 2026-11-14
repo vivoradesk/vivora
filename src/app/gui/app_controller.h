@@ -217,6 +217,11 @@ public slots:
     // viewer; returns false when nobody is connected to receive it.
     Q_INVOKABLE bool sendHostChat(const QString& text);
 
+    // VIV-153 Wake-on-LAN for an offline account device, relayed by another
+    // of the account's devices that is online on its network.  The outcome
+    // arrives as a toast.
+    Q_INVOKABLE void wakeDevice(const QString& deviceId, const QString& deviceName);
+
     // Force an immediate rendezvous re-registration.  QML calls this
     // from the Refresh button in the sharing card.
     Q_INVOKABLE void refreshRendezvous();
@@ -350,6 +355,10 @@ private:
     std::shared_ptr<vivora::ClipboardBridge> hostClipboardBridge_;
     // VIV-153 chat with viewers while sharing; drained by pollTimer_.
     std::shared_ptr<vivora::ChatBridge>      hostChatBridge_;
+    // VIV-153: last wake info sent to the cloud, so it is re-sent only on change.
+    QString lastWakeInfo_;
+    void reportWakeInfo(bool force);
+    QHash<QString, QString> wakeNames_;   // deviceId -> name, for the result toast
     std::unique_ptr<ClipboardSync>           hostClipboardSync_;
     // Pending approval prompts: key -> (pubkeyHex, peerCode).  Lets
     // approveConnection() record/pin the viewer in the address book once

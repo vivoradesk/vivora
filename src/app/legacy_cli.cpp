@@ -5,6 +5,14 @@
 #include "app/host_loop.h"
 #include "app/view_loop.h"
 #include "common/utils/log.h"
+#if defined(VIVORA_WINDOWS) || defined(VIVORA_MACOS) || defined(VIVORA_LINUX)
+#define VIVORA_HAVE_GUI 1
+#endif
+#ifdef VIVORA_HAVE_GUI
+#include "app/gui/wake_on_lan.h"
+#include <QString>
+#include <QStringList>
+#endif
 #include "host/encode/video_encoder.h"
 
 #include <cstdio>
@@ -58,6 +66,11 @@ static void print_usage(const char* prog) {
     std::printf("  %s                             Launch GUI (default)\n", prog);
     std::printf("  %s --host [options]            Headless: start hosting\n", prog);
     std::printf("  %s --view IP [options]         Headless: connect to a host\n", prog);
+#ifdef VIVORA_HAVE_GUI
+    std::printf("  %s --wake MAC[,MAC] [--broadcast IP[,IP]]\n"
+                "                                 Send a Wake-on-LAN packet from this machine\n", prog);
+    std::printf("  %s --wake-info                 Show this machine's wake MACs and LAN broadcasts\n", prog);
+#endif
     std::printf("\nOptions:\n");
     std::printf("  --port PORT       UDP port (default 9876)\n");
     std::printf("  --display N       Display index to capture (host, default 0)\n");
@@ -77,6 +90,37 @@ static void print_usage(const char* prog) {
 }
 
 int run_legacy_cli(int argc, char** argv) {
+#ifdef VIVORA_HAVE_GUI
+    // VIV-153 Wake-on-LAN helpers.  Handled before everything else: neither
+    // needs a session, a key or a display.
+    {
+        const char* wake = nullptr;
+        const char* bcast = nullptr;
+        bool info = false;
+        for (int i = 1; i < argc; ++i) {
+            const char* v = nullptr;
+            if (std::strcmp(argv[i], "--wake-info") == 0) info = true;
+            else if ((v = flag_value("--wake", argv, argc, i)) != nullptr) wake = v;
+            else if ((v = flag_value("--broadcast", argv, argc, i)) != nullptr) bcast = v;
+        }
+        if (info) {
+            const auto wi = gui::collectWakeInfo();
+            std::printf("MACs:       %s\n", wi.macs.join(", ").toUtf8().constData());
+            std::printf("Broadcasts: %s\n", wi.broadcasts.join(", ").toUtf8().constData());
+            return 0;
+        }
+        if (wake) {
+            const QStringList macs = QString::fromUtf8(wake).split(',', Qt::SkipEmptyParts);
+            const QStringList bcs  = bcast ? QString::fromUtf8(bcast).split(',', Qt::SkipEmptyParts)
+                                           : gui::collectWakeInfo().broadcasts;
+            const int sent = gui::sendWakePackets(macs, bcs);
+            std::printf("Sent %d magic packet(s) to %s and 255.255.255.255\n", sent,
+                        bcs.join(", ").toUtf8().constData());
+            return sent > 0 ? 0 : 1;
+        }
+    }
+#endif
+
     uint16_t port = 9876;
     const char* host_ip = nullptr;
     bool mode_host = false;

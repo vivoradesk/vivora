@@ -19,6 +19,10 @@ Popup {
     signal rename()
     signal copyCode()
     signal remove()
+    signal wake()
+    // VIV-153: offer "Wake up" for an offline device that told the cloud how
+    // to wake it.
+    property bool canWake: false
 
     background: Rectangle {
         color: menu.pal.paper
@@ -65,6 +69,11 @@ Popup {
 
     contentItem: Column {
         spacing: 1
+        Row_ {
+            visible: menu.canWake
+            glyph: "connect"; label: "Wake up"
+            onTriggered: { menu.wake(); menu.close() }
+        }
         Row_ {
             glyph: "pencil"; label: "Rename"
             onTriggered: { menu.rename(); menu.close() }

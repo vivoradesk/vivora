@@ -56,6 +56,9 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--host") == 0
          || std::strcmp(argv[i], "--view") == 0
+         || std::strcmp(argv[i], "--wake") == 0        // VIV-153
+         || std::strncmp(argv[i], "--wake=", 7) == 0
+         || std::strcmp(argv[i], "--wake-info") == 0
          || std::strcmp(argv[i], "--help") == 0
          || std::strcmp(argv[i], "-h")     == 0) {
             cli_mode = true;
