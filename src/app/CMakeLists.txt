@@ -210,6 +210,7 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/ProGate.qml
         ${CMAKE_SOURCE_DIR}/qml/RelayProDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RemoveDeviceDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/HostFilesDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/ScreenRecordingPermissionDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDeviceRow.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDialog.qml
@@ -327,6 +328,9 @@ target_sources(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src/client/render/stream_menu.cpp
     # "Switch monitor…" panel (VIV-50) — pure Qt Widgets, same hosting.
     ${CMAKE_SOURCE_DIR}/src/client/render/monitor_panel.cpp
+    # File transfer list + drop target over the stream (VIV-39).
+    ${CMAKE_SOURCE_DIR}/src/client/render/file_transfer_panel.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/render/file_drop_filter.cpp
 )
 target_include_directories(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src

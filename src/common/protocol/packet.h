@@ -51,6 +51,12 @@ enum class PacketType : uint8_t {
                                 // in answer to each IdrRequest so a lost
                                 // announcement heals.  Clients older than this
                                 // ignore the unknown direction.
+    FileTransfer       = 0x1F,  // Both ways: one FileTransferEngine message
+                                // (VIV-39): offer / accept / data / ack / done
+                                // / cancel.  Only between approved sessions;
+                                // the receiving side also needs the
+                                // file-transfer grant.  0x1D/0x1E are taken
+                                // by VIV-153 (SessionGrant, Chat).
 };
 
 // Reason carried in a Disconnect packet's single-byte payload.  Lets the

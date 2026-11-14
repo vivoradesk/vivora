@@ -51,7 +51,7 @@ Dialog {
     property bool   grantInput:     true
     property bool   grantClipboard: true
     property bool   grantAudio:     true
-    property bool   grantFile:      false
+    property bool   grantFile:      true
 
     // Initial state of the Audio toggle when a new peer is prompted, fed by
     // the "Audio on by default" setting (VIV-65).  Defaults ON.
@@ -76,7 +76,7 @@ Dialog {
         dialog.grantClipboard = true
         // Audio defaults from the "Audio on by default" setting (VIV-65).
         dialog.grantAudio = dialog.audioDefaultOn
-        dialog.grantFile = false
+        dialog.grantFile = true
     }
 
     // Transport hint derived from the source IP — LAN for RFC1918 /
@@ -320,7 +320,7 @@ Dialog {
             GrantRow {
                 glyph: "🗀"; label: "File transfer"
                 on: dialog.grantFile
-                interactive: false
+                onToggled: dialog.grantFile = !dialog.grantFile
             }
         }
 

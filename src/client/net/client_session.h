@@ -10,6 +10,7 @@
 #include "client/audio/audio_receiver.h"
 #include "common/audio/audio_output.h"
 #include "common/protocol/clipboard_message.h"
+#include "common/protocol/file_transfer.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/input_event.h"
 #include "common/protocol/monitor_info.h"
@@ -291,6 +292,15 @@ public:
     // last call (latest wins).  Returns false if none arrived.
     bool take_new_clipboard(protocol::ClipboardMessage& out);
 
+    // VIV-39 file transfer with the host.  send_file() returns the transfer
+    // id, or 0 with `error` set.  Files the host sends land in the receive
+    // directory (the user's Downloads unless set).  Progress and results come
+    // out of take_file_events().  All on the poll() thread.
+    uint32_t send_file(const std::string& utf8_path, std::string* error = nullptr);
+    void     cancel_file(uint32_t id, bool incoming);
+    void     set_file_receive_dir(const std::string& utf8_dir);
+    std::vector<protocol::FileTransferEngine::Event> take_file_events();
+
 private:
     void handle_packet(const uint8_t* data, size_t len);
     // Bring the transport up against the stored peer config: (re)bind/reuse the
@@ -465,6 +475,11 @@ private:
     // message.  Outbound: prepared plaintext wires kept for one delayed
     // re-send from poll() (sealed fresh on each send).
     protocol::ClipboardReassembler clipboard_rx_;
+
+    // VIV-39: created on first use (its send callback needs `this`).
+    std::unique_ptr<protocol::FileTransferEngine> files_;
+    std::string                                   file_receive_dir_;
+    protocol::FileTransferEngine& files();
     protocol::ClipboardMessage     pending_clipboard_{};
     bool                           pending_clipboard_valid_ = false;
     uint32_t                       clip_tx_id_ = 0;

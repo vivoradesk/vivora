@@ -37,6 +37,12 @@ target_link_libraries(disconnect_test PRIVATE vivora_common)
 target_include_directories(disconnect_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME disconnect_test COMMAND disconnect_test)
 
+# File transfer engine over a simulated lossy link (VIV-39).
+add_executable(file_transfer_test file_transfer_test.cpp)
+target_link_libraries(file_transfer_test PRIVATE vivora_common)
+target_include_directories(file_transfer_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME file_transfer_test COMMAND file_transfer_test)
+
 # Monitor-selection wire messages (VIV-50) — header-only protocol structs.
 add_executable(monitor_info_test monitor_info_test.cpp)
 target_link_libraries(monitor_info_test PRIVATE vivora_common)

@@ -16,6 +16,7 @@
 #include "common/net/winsock_socket.h"
 #include "app/windows_host_platform.h"
 #include "app/windows_view_platform.h"
+#include <shellapi.h>   // CommandLineToArgvW: UTF-8 argv (VIV-39)
 #endif
 
 #ifdef VIVORA_MACOS
@@ -70,12 +71,39 @@ static void print_usage(const char* prog) {
     std::printf("  --host-key HEX    (view) Host's Curve25519 public key, 64 hex chars\n");
     std::printf("  --rendezvous HP   Rendezvous server \"host:port\"\n");
     std::printf("  --peer HEX        (view) Peer host's pubkey / memorable code\n");
+    std::printf("  --send-file PATH  (view) Send a file to the host once connected (repeatable)\n");
+    std::printf("  --receive-dir DIR (host) Where files from viewers go (default: Downloads)\n");
     std::printf("  --relay HP        Relay server \"host:port\"\n");
     std::printf("  --relay-session HEX  64-char hex shared 32-byte session id\n");
     std::printf("  --license PATH    95-byte license token file (Pro relay)\n");
 }
 
 int run_legacy_cli(int argc, char** argv) {
+#ifdef VIVORA_WINDOWS
+    // The CRT hands us argv in the ANSI code page, which turns a path like
+    // "Отчёт.pdf" into "?????.pdf".  Rebuild it as UTF-8 from the wide
+    // command line; every path we open goes through UTF-8 (std::filesystem
+    // u8path) from here on (VIV-39 --send-file / --receive-dir).
+    std::vector<std::string> utf8_storage;
+    std::vector<char*>       utf8_argv;
+    {
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv && wargc == argc) {
+            utf8_storage.reserve(static_cast<size_t>(wargc));
+            for (int k = 0; k < wargc; ++k) {
+                const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[k], -1, nullptr, 0, nullptr, nullptr);
+                std::string u(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
+                if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[k], -1, u.data(), n, nullptr, nullptr);
+                utf8_storage.push_back(std::move(u));
+            }
+            for (auto& u : utf8_storage) utf8_argv.push_back(u.data());
+            utf8_argv.push_back(nullptr);
+            argv = utf8_argv.data();
+        }
+        if (wargv) LocalFree(wargv);
+    }
+#endif
     uint16_t port = 9876;
     const char* host_ip = nullptr;
     bool mode_host = false;
@@ -92,6 +120,8 @@ int run_legacy_cli(int argc, char** argv) {
     const char* relay_server = nullptr;
     const char* relay_session_hex = nullptr;
     const char* license_file = nullptr;
+    std::vector<std::string> send_files;      // VIV-39 (view)
+    const char* receive_dir  = nullptr;        // VIV-39 (host)
 
     for (int i = 1; i < argc; ++i) {
         const char* v = nullptr;
@@ -144,6 +174,10 @@ int run_legacy_cli(int argc, char** argv) {
             relay_session_hex = v;
         } else if ((v = flag_value("--license", argv, argc, i)) != nullptr) {
             license_file = v;
+        } else if ((v = flag_value("--send-file", argv, argc, i)) != nullptr) {
+            send_files.emplace_back(v);
+        } else if ((v = flag_value("--receive-dir", argv, argc, i)) != nullptr) {
+            receive_dir = v;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -194,6 +228,7 @@ int run_legacy_cli(int argc, char** argv) {
         lcfg.relay_server = relay_server;
         lcfg.relay_session_hex = relay_session_hex;
         lcfg.license_file = license_file;
+        if (receive_dir) lcfg.file_receive_dir = receive_dir;   // VIV-39
         return vivora::run_host_loop(platform, lcfg);
     }
 
@@ -232,6 +267,7 @@ int run_legacy_cli(int argc, char** argv) {
         vcfg.relay_server = relay_server;
         vcfg.relay_session_hex = relay_session_hex;
         vcfg.license_file = license_file;
+        vcfg.send_files = send_files;
         return vivora::run_view_loop(platform, vcfg);
     }
 

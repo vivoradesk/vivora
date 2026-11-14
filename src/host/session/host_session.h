@@ -7,6 +7,7 @@
 #include "common/crypto/noise_nk.h"
 #include "common/net/socket.h"
 #include "common/protocol/clipboard_message.h"
+#include "common/protocol/file_transfer.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/monitor_info.h"
 #include "common/protocol/stream_info.h"
@@ -111,6 +112,18 @@ struct ClientInfo {
     // "both" so a legacy client that sends no caps is treated as fully capable —
     // preserving the pre-VIV-112 host-dictates behaviour for it.
     uint8_t decode_caps = CODEC_CAP_ALL_KNOWN;
+
+    // VIV-39 file transfer with this viewer, created at handshake.  The
+    // viewer's name labels its transfers for the person at the host.
+    std::unique_ptr<protocol::FileTransferEngine> files;
+    std::string device_name;
+};
+
+// A file-transfer event for the GUI, tagged with which viewer (VIV-39).
+struct HostFileEvent {
+    uint64_t                              client_key = 0;   // HostApprovalGate::make_key
+    std::string                           from;             // viewer device name / address
+    protocol::FileTransferEngine::Event   ev;
 };
 
 class HostSession {
@@ -379,6 +392,14 @@ public:
     // enabled; the prepared wires are re-broadcast once ~150ms later from
     // poll() for UDP-loss resilience (receiver dedups by clip_id).
     void send_clipboard(const protocol::ClipboardMessage& msg);
+
+    // VIV-39 file transfer.  Files viewers send land in `dir` (UTF-8),
+    // provided their grant allows it.  send_file() offers a file to every
+    // approved viewer and returns how many it went to.
+    void set_file_receive_dir(const std::string& dir);
+    int  send_file(const std::string& utf8_path);
+    void cancel_file(uint64_t client_key, uint32_t id, bool incoming);
+    std::vector<HostFileEvent> take_file_events();
     // Pop the latest fully-reassembled clipboard received from any approved
     // viewer since the last call (latest wins).  Returns false if none.
     bool take_new_clipboard(protocol::ClipboardMessage& out);
@@ -531,6 +552,13 @@ private:
 
     protocol::ClipboardMessage pending_clipboard_{};
     bool                       pending_clipboard_valid_ = false;
+
+    // VIV-39 file transfer.
+    std::string                file_receive_dir_;
+    std::vector<HostFileEvent> file_events_;
+    void setup_files(ClientInfo& client, const net::SocketAddr& addr);
+    void drain_files(ClientInfo& client, const char* end_reason);
+    static std::string client_label(const ClientInfo& client);
 
     // STUN discovery: target server (zeroed = disabled) and the result
     // captured at start() for external signaling to pick up.

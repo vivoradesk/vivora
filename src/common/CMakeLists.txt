@@ -8,6 +8,7 @@ add_library(vivora_common STATIC
     utils/thread_priority.cpp
     protocol/packet.cpp
     protocol/clipboard_message.cpp
+    protocol/file_transfer.cpp
     net/socket.cpp
     net/frame_fragmenter.cpp
     net/frame_assembler.cpp

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "app/gui/app_controller.h"
+#include <QFileDialog>
 
 #include <QFontDatabase>
 
@@ -188,16 +189,19 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                 || (mode == 1 && recognized);
             if (autoAccept) {
                 // An account device with no address-book row gets FULL
-                // control (input+clipboard+audio ON, file OFF) — the fixed
+                // control (input, clipboard, audio and files) — the fixed
                 // product decision for own-device auto-accept.  If a peer row
                 // already exists, keep reusing its stored grant (VIV-60) so a
                 // view-only trusted peer stays view-only.
+                // VIV-39: a stored grantFile=false predates file transfer (the
+                // toggle could not be switched on), so it is no real choice;
+                // follow the input grant there instead.
                 const bool gi = peer ? peer->grantInput     : true;
                 const bool gc = peer ? peer->grantClipboard : true;
                 const bool ga = peer ? peer->grantAudio     : true;
-                const bool gf = peer ? peer->grantFile      : false;
+                const bool gf = peer ? (peer->grantFile || peer->grantInput) : true;
                 if (accountDevice && !peer)
-                    approveConnection(k, false, true, true, true, false);
+                    approveConnection(k, false, true, true, true, true);
                 else
                     approveConnection(k, false, gi, gc, ga, gf);
                 return;
@@ -218,6 +222,7 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         // touches the bridge anymore — safe to drop the clipboard pair.
         hostClipboardSync_.reset();
         hostClipboardBridge_.reset();
+        hostFileBridge_.reset();   // VIV-39
         emit sharingChanged();
         emit clientCountChanged();
         if (tray_) tray_->setSharing(sharing_, clientCount_);
@@ -282,6 +287,37 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     pollTimer_.setInterval(500);
     connect(&pollTimer_, &QTimer::timeout, this, [this] {
         if (!hostWorker_->running()) return;
+        // VIV-39: file transfers with viewers.
+        if (hostFileBridge_) {
+            using E = vivora::protocol::FileTransferEngine::Event;
+            for (const auto& he : hostFileBridge_->take_events()) {
+                const E& e = he.ev;
+                static const char* const kState[] = {
+                    "offered", "started", "progress", "completed", "failed", "cancelled"};
+                QVariantMap t;
+                t["key"]      = QString::number(he.client_key);
+                t["id"]       = static_cast<int>(e.id);
+                t["incoming"] = e.incoming;
+                t["from"]     = QString::fromStdString(he.from);
+                t["name"]     = QString::fromStdString(e.name);
+                t["size"]     = static_cast<double>(e.size);
+                t["done"]     = static_cast<double>(e.done);
+                t["state"]    = QString(kState[e.type]);
+                t["path"]     = QString::fromStdString(e.path);
+                t["error"]    = QString::fromStdString(e.error);
+                emit hostFileEvent(t);
+                // The person at the host should know a file arrived: it may
+                // have come from a session they didn't start.
+                if (e.incoming && e.type == E::Started)
+                    emit toastRequested(QString("Receiving %1 from %2")
+                                            .arg(t["name"].toString(), t["from"].toString()));
+                if (e.incoming && e.type == E::Completed && tray_)
+                    tray_->notify(QString("File from %1").arg(t["from"].toString()),
+                                  QString("%1 saved to %2").arg(
+                                      t["name"].toString(),
+                                      QFileInfo(t["path"].toString()).absolutePath()));
+            }
+        }
         const int n = hostWorker_->clientCount();
         if (n != clientCount_) {
             clientCount_ = n;
@@ -455,6 +491,9 @@ void AppController::startSharing() {
     // would double-delete in ~AppController).
     hostClipboardSync_   = std::make_unique<ClipboardSync>(hostClipboardBridge_);
     wc.clipboard         = hostClipboardBridge_;
+    hostFileBridge_      = std::make_shared<vivora::FileBridge>();   // VIV-39
+    wc.files             = hostFileBridge_;
+    wc.file_receive_dir  = fileReceiveDir().toStdString();
 
     sharing_     = true;
     clientCount_ = 0;
@@ -637,6 +676,42 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
     (void)peerCodeOrHex;
     log::warn("AppController", "Connect not yet implemented on this platform");
 #endif
+}
+
+QString AppController::fileReceiveDir() const {
+    const QString d = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    return QDir::toNativeSeparators(d.isEmpty() ? QDir::homePath() : d);
+}
+
+void AppController::pickAndSendFiles() {
+    if (!hostFileBridge_ || !sharing_ || clientCount_ <= 0) {
+        emit toastRequested("Nobody is connected to send files to.");
+        return;
+    }
+    const QStringList files = QFileDialog::getOpenFileNames(
+        nullptr, "Send files to the viewers",
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
+    for (const QString& f : files) {
+        vivora::FileBridge::Command c;
+        c.type = vivora::FileBridge::Command::Send;
+        c.path = f.toStdString();
+        hostFileBridge_->push_command(std::move(c));
+    }
+}
+
+void AppController::cancelHostFile(const QString& clientKey, int id, bool incoming) {
+    if (!hostFileBridge_) return;
+    vivora::FileBridge::Command c;
+    c.type       = vivora::FileBridge::Command::Cancel;
+    c.client_key = clientKey.toULongLong();
+    c.id         = static_cast<uint32_t>(id);
+    c.incoming   = incoming;
+    hostFileBridge_->push_command(std::move(c));
+}
+
+void AppController::showFileInFolder(const QString& path) {
+    if (path.isEmpty()) return;
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
 }
 
 void AppController::connectToAccountDevice(const QString& peerCode,

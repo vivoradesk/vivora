@@ -4,6 +4,7 @@
 #pragma once
 
 #include "app/clipboard_bridge.h"
+#include "app/file_bridge.h"
 #include "app/host_platform.h"
 #include "host/encode/video_encoder.h"
 #include "host/session/host_approval_gate.h"
@@ -86,6 +87,12 @@ struct HostLoopConfig {
     // the GUI-thread ClipboardSync to apply.  CLI mode leaves this null
     // (no QClipboard without a GUI event loop) → feature off.
     std::shared_ptr<ClipboardBridge> clipboard;
+
+    // VIV-39 file transfer.  file_receive_dir: where viewers' files go
+    // (UTF-8; empty = the user's Downloads).  files: GUI handoff; without it
+    // (CLI) transfers still run and are only logged.
+    std::string                 file_receive_dir;
+    std::shared_ptr<FileBridge> files;
 };
 
 // Run the host main loop.  Blocks until the client disconnects.

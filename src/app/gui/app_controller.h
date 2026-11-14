@@ -4,6 +4,7 @@
 #pragma once
 
 #include "app/clipboard_bridge.h"
+#include "app/file_bridge.h"
 #include "app/gui/address_book.h"
 #include "app/gui/announcements_client.h"
 #include "app/gui/cloud_client.h"
@@ -209,6 +210,15 @@ public slots:
                                        bool fileTransfer = false);
     Q_INVOKABLE void rejectConnection(const QString& key);
 
+    // VIV-39 file transfer with connected viewers.  pickAndSendFiles() opens
+    // a file picker and offers the files to every approved viewer;
+    // cancelHostFile() stops one transfer; showFileInFolder() opens the
+    // folder a received file landed in.  Progress arrives as hostFileEvent.
+    Q_INVOKABLE void pickAndSendFiles();
+    Q_INVOKABLE void cancelHostFile(const QString& clientKey, int id, bool incoming);
+    Q_INVOKABLE void showFileInFolder(const QString& path);
+    Q_INVOKABLE QString fileReceiveDir() const;
+
     // Force an immediate rendezvous re-registration.  QML calls this
     // from the Refresh button in the sharing card.
     Q_INVOKABLE void refreshRendezvous();
@@ -270,6 +280,10 @@ signals:
     void proRelayWouldHelp(const QString& peer);
     void sharingChanged();
     void clientCountChanged();
+    // VIV-39: one transfer changed.  `t` has key (client key), id, incoming,
+    // from, name, size, done, state ("offered"|"started"|"progress"|
+    // "completed"|"failed"|"cancelled"), path, error.
+    void hostFileEvent(const QVariantMap& t);
     void identityChanged();
     void activeViewsChanged();
     // Open the settings dialog.  Connected to QML which loads
@@ -337,6 +351,8 @@ private:
     // lives on the GUI thread and owns the QClipboard wiring.  Both exist
     // only while sharing_ is true.
     std::shared_ptr<vivora::ClipboardBridge> hostClipboardBridge_;
+    // VIV-39 file transfer while sharing; drained by pollTimer_.
+    std::shared_ptr<vivora::FileBridge>      hostFileBridge_;
     std::unique_ptr<ClipboardSync>           hostClipboardSync_;
     // Pending approval prompts: key -> (pubkeyHex, peerCode).  Lets
     // approveConnection() record/pin the viewer in the address book once

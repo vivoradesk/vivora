@@ -25,14 +25,15 @@ enum class ApprovalState : int {
 //   audio         — stream host audio to this viewer (enforced, VIV-65 —
 //                   when false the viewer's audio destination is never
 //                   registered with AudioSender, so no audio is sent)
-//   file_transfer — accept file-transfer offers (honoured once VIV-39 lands)
-// input/clipboard/audio are enforced today; file_transfer flag is carried +
-// stored so the feature can gate on it when implemented.
+//   file_transfer — accept files this viewer sends (enforced, VIV-39).  On
+//                   by default like input: a viewer with keyboard control
+//                   can already put any file on the machine.
+// All four are enforced.
 struct CapabilityGrant {
     bool input         = true;
     bool clipboard     = true;
     bool audio         = true;
-    bool file_transfer = false;
+    bool file_transfer = true;
 };
 
 // Shared object that gates incoming host connections behind a user

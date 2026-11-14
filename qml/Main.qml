@@ -183,6 +183,28 @@ ApplicationWindow {
             onDismissed:    permissionLoader.active = false
         }
     }
+    // VIV-39 file transfers with viewers.  The list lives here so it survives
+    // closing the dialog; it is cleared when sharing stops.
+    ListModel { id: hostTransfers }
+    Connections {
+        target: App
+        function onSharingChanged() { if (!App.sharing) hostTransfers.clear() }
+        function onHostFileEvent(t) {
+            for (var i = 0; i < hostTransfers.count; ++i) {
+                var r = hostTransfers.get(i)
+                if (r.key === t.key && r.id === t.id && r.incoming === t.incoming) {
+                    hostTransfers.set(i, t)
+                    return
+                }
+            }
+            hostTransfers.insert(0, t)
+        }
+    }
+    HostFilesDialog {
+        id: hostFiles
+        transfers: hostTransfers
+    }
+
     Loader {
         id: approvalLoader
         active: false
@@ -696,6 +718,20 @@ ApplicationWindow {
                                 font.pixelSize: 10
                                 font.letterSpacing: 1
                                 font.bold: true
+                            }
+                            // VIV-39: file transfers with whoever is viewing.
+                            Label {
+                                text: "· FILES"
+                                color: theme.accent
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: hostFiles.open()
+                                }
                             }
                         }
                     }

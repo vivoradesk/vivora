@@ -265,6 +265,7 @@ void HostSession::poll() {
             if (s == host::ApprovalState::Approved) {
                 client.approved = true;
                 client.grant = approval_gate_->get_grant(key);   // VIV-60
+                if (client.files) client.files->set_allow_receive(client.grant.file_transfer);
                 log::info("HostSession",
                     "Client approved (input=%d clipboard=%d audio=%d file=%d)",
                     client.grant.input, client.grant.clipboard,
@@ -308,6 +309,20 @@ void HostSession::poll() {
         if (since_ping > PING_INTERVAL_MS) {
             send_ping(client);
             client.last_ping_time = now;
+        }
+
+        // VIV-39: drive this viewer's file transfers and collect their events.
+        if (client.files && client.approved) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            client.files->tick(now_ms);
+            for (auto& ev : client.files->take_events()) {
+                HostFileEvent he;
+                he.client_key = host::HostApprovalGate::make_key(addr.ip, addr.port);
+                he.from       = client_label(client);
+                he.ev         = std::move(ev);
+                if (file_events_.size() < 4096) file_events_.push_back(std::move(he));
+            }
         }
 
         // Feed RTT to sender for proactive K lowering (use worst RTT).
@@ -366,6 +381,8 @@ void HostSession::poll() {
         if (approval_gate_) {
             approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
         }
+        if (auto it = clients_.find(addr); it != clients_.end())
+            drain_files(it->second, "The viewer disconnected");
         clients_.erase(addr);
     }
 
@@ -716,6 +733,16 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             // it enumerate + reply on its next tick (VIV-50).
             monitor_list_requested_ = true;
             break;
+        case protocol::PacketType::FileTransfer:
+            // VIV-39: only approved viewers.  Whether their files are taken
+            // is the engine's allow_receive (the grant); the host's own
+            // offers to them work either way.
+            if (client->approved && client->files) {
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    Clock::now().time_since_epoch()).count();
+                client->files->on_packet(payload, payload_len, now_ms);
+            }
+            break;
         case protocol::PacketType::SelectMonitor: {
             protocol::SelectMonitorMessage m;
             if (protocol::SelectMonitorMessage::deserialize(payload, payload_len, m)) {
@@ -966,6 +993,8 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     client.probe_pending  = false;
     client.probe_scheduled = false;   // re-arm deferred probe on each HELLO
     client.decode_caps    = client_caps;   // VIV-112
+    client.device_name    = client_name;   // VIV-39 transfer label
+    if (!client.files) setup_files(client, sender);
 
     // VIV-112: flag host_loop to switch the live encoder if the negotiated
     // codec differs from what it's currently producing (codec_ tracks the live
@@ -1019,6 +1048,7 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // keep it approved and skip the popup (VIV-92).
     if (!approval_gate_ || dev_auto || prior_approved) {
         client.approved = true;
+        if (client.files) client.files->set_allow_receive(client.grant.file_transfer);
         // VIV-65: honour the audio grant here too.  For a CLI/dev host with
         // no gate the grant defaults to audio=true; on a prior_approved
         // re-handshake client.grant carries the previously chosen value, so
@@ -1406,6 +1436,96 @@ int64_t HostSession::seconds_since_last_input() const {
         Clock::now() - last_input_time_).count();
 }
 
+// ── VIV-39 file transfer ──────────────────────────────────────────────────────
+
+std::string HostSession::client_label(const ClientInfo& client) {
+    if (!client.device_name.empty()) return client.device_name;
+    char ip[32];
+    std::snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
+        (client.addr.ip >> 0) & 0xFF, (client.addr.ip >> 8) & 0xFF,
+        (client.addr.ip >> 16) & 0xFF, (client.addr.ip >> 24) & 0xFF);
+    return ip;
+}
+
+void HostSession::setup_files(ClientInfo& client, const net::SocketAddr& addr) {
+    // The engine's send callback looks the client up by address on every
+    // call: ClientInfo lives in a std::map, but a later erase must not leave
+    // a dangling pointer behind in a callback.
+    client.files = std::make_unique<protocol::FileTransferEngine>(
+        [this, addr](const std::vector<uint8_t>& payload) {
+            ClientInfo* c = find_client(addr);
+            if (!c || !c->handshake_complete) return;
+            protocol::Packet pkt;
+            pkt.header.type        = protocol::PacketType::FileTransfer;
+            pkt.header.seq_no      = 0;
+            pkt.header.timestamp   = 0;
+            pkt.header.flags       = 0;
+            pkt.payload            = payload;
+            pkt.header.payload_len = static_cast<uint16_t>(payload.size());
+            auto wire = pkt.serialize();
+            send_sealed(*c, wire);
+        });
+    client.files->set_receive_dir(file_receive_dir_.empty()
+        ? protocol::FileTransferEngine::default_download_dir() : file_receive_dir_);
+    client.files->set_allow_receive(false);   // until approved with the grant
+}
+
+void HostSession::drain_files(ClientInfo& client, const char* end_reason) {
+    if (!client.files) return;
+    client.files->cancel_all(end_reason);
+    const uint64_t key = host::HostApprovalGate::make_key(client.addr.ip, client.addr.port);
+    for (auto& ev : client.files->take_events()) {
+        HostFileEvent he;
+        he.client_key = key;
+        he.from       = client_label(client);
+        he.ev         = std::move(ev);
+        file_events_.push_back(std::move(he));
+    }
+}
+
+void HostSession::set_file_receive_dir(const std::string& dir) {
+    file_receive_dir_ = dir;
+    for (auto& kv : clients_)
+        if (kv.second.files) kv.second.files->set_receive_dir(dir);
+}
+
+int HostSession::send_file(const std::string& utf8_path) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+    int n = 0;
+    for (auto& [addr, client] : clients_) {
+        if (!client.handshake_complete || !client.approved || !client.files) continue;
+        std::string err;
+        if (client.files->send_file(utf8_path, now_ms, &err) != 0) {
+            ++n;
+        } else {
+            log::warn("HostSession", "Can't send %s: %s", utf8_path.c_str(), err.c_str());
+            for (auto& ev : client.files->take_events()) {
+                HostFileEvent he{host::HostApprovalGate::make_key(addr.ip, addr.port),
+                                 client_label(client), std::move(ev)};
+                file_events_.push_back(std::move(he));
+            }
+            break;   // the same file fails the same way for everyone
+        }
+    }
+    log::info("HostSession", "Offered a file to %d viewer(s)", n);
+    return n;
+}
+
+void HostSession::cancel_file(uint64_t client_key, uint32_t id, bool incoming) {
+    for (auto& [addr, client] : clients_) {
+        if (host::HostApprovalGate::make_key(addr.ip, addr.port) != client_key) continue;
+        if (client.files) client.files->cancel(id, incoming);
+        return;
+    }
+}
+
+std::vector<HostFileEvent> HostSession::take_file_events() {
+    std::vector<HostFileEvent> out;
+    out.swap(file_events_);
+    return out;
+}
+
 void HostSession::disconnect_all_clients(protocol::DisconnectReason reason) {
     if (clients_.empty()) return;
     log::info("HostSession", "Force-disconnecting %zu client(s), reason %u",
@@ -1413,7 +1533,10 @@ void HostSession::disconnect_all_clients(protocol::DisconnectReason reason) {
     // Tell each viewer why while its cipher state is still live.  Without
     // this they only notice on the recv timeout, report nothing useful, and
     // then reconnect straight back into the same condition.
-    for (auto& kv : clients_) send_disconnect(kv.second, reason);
+    for (auto& kv : clients_) {
+        send_disconnect(kv.second, reason);
+        drain_files(kv.second, "The session ended");
+    }
     clients_.clear();
     state_ = SessionState::Disconnected;
     // Socket stays open — new HELLOs from fresh clients will land in
@@ -1453,6 +1576,7 @@ void HostSession::disconnect_client_by_pubkey(const std::string& pubkey_hex) {
         if (audio_sender_) audio_sender_->remove_destination(client.audio_dest);
         if (approval_gate_)
             approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
+        drain_files(client, "The viewer was removed");
         clients_.erase(it);
 
         if (clients_.empty() && state_ == SessionState::Connected)

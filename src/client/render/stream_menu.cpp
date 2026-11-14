@@ -65,6 +65,13 @@ QPixmap draw_icon(int kind, QColor c, int sz = 16) {
     } else if (kind == 2) {                // power
         p.drawArc(QRectF(3, 3.5, s - 6, s - 6), 70 * 16, 320 * 16);
         p.drawLine(QPointF(s / 2, 2.2), QPointF(s / 2, s / 2));
+    } else if (kind == 4) {                // upload: arrow into a tray
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2, s - 6));
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2 - 3.5, 5.5));
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2 + 3.5, 5.5));
+        p.drawLine(QPointF(2.5, s - 5), QPointF(2.5, s - 2));
+        p.drawLine(QPointF(2.5, s - 2), QPointF(s - 2.5, s - 2));
+        p.drawLine(QPointF(s - 2.5, s - 2), QPointF(s - 2.5, s - 5));
     }
     p.end();
     return pm;
@@ -315,6 +322,12 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
                                QColor("#e6e8ec"), nullptr, /*with_soon=*/false);
     root->addWidget(monitor_btn_);
 
+    // VIV-39: send files to the host (drag-and-drop onto the stream works too).
+    root->addSpacing(10);
+    files_btn_ = make_button(4, "Send files…", kIconLight,
+                             QColor("#e6e8ec"), nullptr, false);
+    root->addWidget(files_btn_);
+
     root->addSpacing(10);
     fullscreen_btn_ = make_button(1, "Toggle fullscreen (F11)", kIconLight,
                                   QColor("#e6e8ec"), nullptr, false);
@@ -384,6 +397,10 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
     });
     connect(monitor_btn_, &QPushButton::clicked, this,
             [this]() { emit monitorClicked(); });
+    connect(files_btn_, &QPushButton::clicked, this, [this]() {
+        close_menu();
+        if (actions_.send_files) actions_.send_files();
+    });
     connect(fullscreen_btn_, &QPushButton::clicked, this,
             [this]() { emit fullscreenToggled(); });
     connect(disconnect_btn_, &QPushButton::clicked, this, [this]() {

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "app/clipboard_bridge.h"
+#include "app/file_bridge.h"
 #include "app/host_platform.h"
 #include "host/encode/video_encoder.h"
 #include "host/session/host_approval_gate.h"
@@ -49,6 +50,9 @@ struct HostWorkerConfig {
     // exchanges clipboard updates with the GUI-thread ClipboardSync
     // through it.
     std::shared_ptr<vivora::ClipboardBridge> clipboard;
+    // VIV-39 file transfer: where viewers' files go, and the GUI handoff.
+    std::string                         file_receive_dir;
+    std::shared_ptr<vivora::FileBridge> files;
 };
 
 // Owns a HostPlatform and runs run_host_loop on its own QThread.  The GUI
