@@ -130,7 +130,7 @@ try {
         Copy-Item (Join-Path $stage "vivora.exe") $symDir
         Write-Host "symbols -> $symDir"
     } else {
-        Write-Warning "no vivora.pdb at $pdb: crash reports from this build will not symbolicate"
+        Write-Warning "no vivora.pdb at ${pdb}: crash reports from this build will not symbolicate"
     }
 
     $zip = Join-Path $DistDir "$base.zip"
