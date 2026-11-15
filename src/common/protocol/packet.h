@@ -51,9 +51,11 @@ enum class PacketType : uint8_t {
                                 // in answer to each IdrRequest so a lost
                                 // announcement heals.  Clients older than this
                                 // ignore the unknown direction.
-    RefInfo            = 0x1D,  // Host → client: long-term-reference info for
+    // 0x1D/0x1E (VIV-153 SessionGrant/Chat) and 0x1F (VIV-39 FileTransfer)
+    // are taken on branches not merged yet.
+    RefInfo            = 0x20,  // Host → client: long-term-reference info for
                                 // one picture (VIV-119, ltr_message.h)
-    FrameAck           = 0x1E,  // Client → host: "decoded that long-term
+    FrameAck           = 0x21,  // Client → host: "decoded that long-term
                                 // reference intact" (VIV-119)
 };
 
