@@ -60,6 +60,9 @@ bool ViewLoopState::handle_reconnect_ui() {
         session_.request_idr();
         last_idr_request_ = Clock::now();
         if (platform_) platform_->flush_decoder();
+        ltr_.reset();
+        ltr_reset_req_.store(true, std::memory_order_release);   // threaded path
+        ltr_can_recover_.store(false, std::memory_order_release);
     }
     prev_state_ = st;
 
@@ -129,6 +132,9 @@ int ViewLoopState::min_idr_interval_ms() {
 void ViewLoopState::decode_thread_proc() {
     pipeline_->on_decode_thread_start();
     bool got_kf = false;
+    client::LtrReceiver ltr;   // VIV-119, see LtrReceiver
+    int watch = -1;            // see RECOVERY_WATCH_FRAMES
+    ltr_can_recover_.store(false, std::memory_order_release);
     CompressedFrame cf;
     // Per-second decode counters — logged only under VIVORA_FTRACE (VIV-82).
     uint64_t d_pop=0, d_sub=0, d_prod=0, d_dropf=0, d_flag=0, d_rej=0, d_poolfull=0;
@@ -152,6 +158,10 @@ void ViewLoopState::decode_thread_proc() {
             continue;
         }
         ++d_pop;
+        if (ltr_reset_req_.exchange(false, std::memory_order_acq_rel)) {
+            ltr.reset();   // the main thread flushed the decoder (reconnect)
+            got_kf = false;
+        }
         // Network loss: a frame delivered right after a dropped one has a broken
         // reference chain — decoding it (and its successors) greys/tears the
         // picture.  The assembler tags it discontinuity; drop from here until the
@@ -173,6 +183,7 @@ void ViewLoopState::decode_thread_proc() {
         //    reject → IDR → a self-sustaining churn.  A fresh context per
         //    keyframe breaks the cycle.  MF/VTB don't have the leak, and for
         //    them a per-keyframe flush would pointlessly drop in-flight frames.
+        const protocol::RefInfoMessage* info = cf.ref.flags ? &cf.ref : nullptr;
         if (cf.keyframe) {
             const bool recovery = !got_kf;
             got_kf = true;
@@ -183,6 +194,14 @@ void ViewLoopState::decode_thread_proc() {
             } else if (ftrace()) {
                 log::info("FTRACE", "KEYFRAME seq=%u (no flush)", cf.seq);
             }
+        } else if (!got_kf && ltr.accepts(info)) {
+            // VIV-119: predicted only from a long-term reference this decoder
+            // holds -- a clean resync point.  No flush: that would throw the
+            // reference away.
+            got_kf = true;
+            watch = 0;
+            log::info("VIEW", "Recovered from long-term reference (seq=%u, %zu bytes)",
+                      cf.seq, cf.data.size());
         } else if (!got_kf) {
             // Keyframe gating: drop P-frames until the first keyframe of a GOP.
             // Keep asking for an IDR while starved — otherwise, after a loss-
@@ -204,9 +223,19 @@ void ViewLoopState::decode_thread_proc() {
             session_.note_decoder_rejected();
             got_kf = false;
             pipeline_->reinit_decoder();
+            ltr.reset();   // a rebuilt decoder holds no references: real IDR
+            ltr_can_recover_.store(false, std::memory_order_release);
             decode_needs_idr_.store(true, std::memory_order_release);
             continue;
         }
+        ltr_last_fed_ts_.store(cf.timestamp, std::memory_order_release);
+        if (ltr.on_decoded(cf.timestamp, cf.keyframe, info)) {
+            std::lock_guard<std::mutex> lk(ltr_ack_mu_);
+            ltr_acks_.push_back(cf.timestamp);
+        }
+        if (cf.keyframe) watch = -1;
+        else if (watch >= 0) ++watch;
+        ltr_can_recover_.store(ltr.can_recover(), std::memory_order_release);
         // An accepted keyframe SATISFIES any pending keyframe request — clear
         // the sticky flag.  Leaving it set let the main loop fire a stale
         // IDR request whose reset_video_stream() marked a discontinuity →
@@ -223,6 +252,7 @@ void ViewLoopState::decode_thread_proc() {
             if (ps == PollStatus::PoolFull) { ++d_poolfull; break; }
             if (ps != PollStatus::Produced) break;     // Empty
             ++d_prod;
+            watch = -1;   // the decoder is producing again
             if (ftrace()) log::info("FTRACE", "decoded seq=%u", h.seq);
             session_.note_decoder_accepted();
             // Q2 full: re-reserve the slot (NOT recycle — recycle would make the
@@ -231,6 +261,18 @@ void ViewLoopState::decode_thread_proc() {
                 if (ftrace()) log::info("FTRACE", "Q2FULL drop decoded seq=%u", h.seq);
                 pipeline_->unreserve(h);
             }
+        }
+        if (watch >= RECOVERY_WATCH_FRAMES) {
+            // VIV-119 safety net, see RECOVERY_WATCH_FRAMES.
+            log::warn("VIEW", "No picture after a long-term-reference recovery "
+                              "(%d fed) — reinit + IDR", watch);
+            watch  = -1;
+            got_kf = false;
+            pipeline_->reinit_decoder();
+            ltr.reset();
+            ltr_can_recover_.store(false, std::memory_order_release);
+            decode_needs_idr_.store(true, std::memory_order_release);
+            continue;
         }
         {
             const double ms = std::chrono::duration<double, std::milli>(
@@ -398,10 +440,12 @@ bool ViewLoopState::iter_threaded() {
                                     "(reset_video_stream + request_idr)",
                                     (unsigned long long)(drops - last_drops_));
             session.reset_video_stream();
-            session.request_idr();
+            const bool ltr_ok = ltr_can_recover_.load(std::memory_order_acquire);
+            session.request_idr(ltr_ok, ltr_last_fed_ts_.load(std::memory_order_acquire));
             last_idr_request_ = now;
-            log::warn("VIEW", "Frame loss (%llu dropped) — requested IDR",
-                      (unsigned long long)(drops - last_drops_));
+            log::warn("VIEW", "Frame loss (%llu dropped) — requested %s",
+                      (unsigned long long)(drops - last_drops_),
+                      ltr_ok ? "recovery" : "IDR");
         } else if (ftrace()) {
             log::info("FTRACE", "loss dropped=%llu but IDR THROTTLED (%lldms<%d) "
                       "— decode thread keeps dropping meanwhile",
@@ -434,6 +478,7 @@ bool ViewLoopState::iter_threaded() {
         cf.keyframe  = nf.keyframe;
         cf.heartbeat = nf.heartbeat;
         cf.discontinuity = nf.discontinuity;  // VIV-82: broken refs → drop, no grey
+        if (!session.ref_info(nf.timestamp, cf.ref)) cf.ref = {};
         if (!q1_->try_push(cf)) {
             // Q1 full — decode thread far behind; force a clean resync.
             if (ftrace()) log::info("FTRACE", "Q1FULL drop recv seq=%u -> IDR", cf.seq);
@@ -455,10 +500,23 @@ bool ViewLoopState::iter_threaded() {
                                     "(reset_video_stream + request_idr)");
             decode_needs_idr_.store(false, std::memory_order_release);
             session.reset_video_stream();
-            session.request_idr();
+            // Starved of a resync point (not a decode error): a recovery
+            // picture will do if the decoder still holds references.
+            const bool ltr_ok = ltr_can_recover_.load(std::memory_order_acquire);
+            session.request_idr(ltr_ok, ltr_last_fed_ts_.load(std::memory_order_acquire));
             last_idr_request_ = now;
-            log::warn("VIEW", "decode-error IDR requested (threaded)");
+            log::warn("VIEW", ltr_ok ? "resync requested, recovery acceptable (threaded)"
+                                     : "decode-error IDR requested (threaded)");
         }
+    }
+    // VIV-119: confirm long-term references the decode thread decoded.
+    {
+        std::vector<uint32_t> acks;
+        {
+            std::lock_guard<std::mutex> lk(ltr_ack_mu_);
+            acks.swap(ltr_acks_);
+        }
+        for (uint32_t ts : acks) session.send_frame_ack(ts);
     }
 
     // Cursor + stream-size sync (same as legacy).
@@ -902,6 +960,7 @@ bool ViewLoopState::iter() {
                   session.host_codec() == VideoCodec::HEVC ? "HEVC" : "H.264");
         decoder_ready_ = false;
         got_keyframe_  = false;
+        ltr_.reset();
         session.request_idr();
         last_idr_request_ = Clock::now();
     }
@@ -1009,12 +1068,21 @@ bool ViewLoopState::iter() {
             now - last_idr_request_).count();
         if (got_keyframe_ && since_idr_req > min_idr_interval_ms()) {
             session.reset_video_stream();
-            session.request_idr();
             last_idr_request_ = now;
             got_keyframe_ = false;
-            platform.flush_decoder();
-            log::warn("VIEW", "Frame loss detected (%llu dropped), dropped buffered + requested IDR + flush",
-                (unsigned long long)(drops - last_drops_));
+            if (ltr_.can_recover()) {
+                // VIV-119: keep the decoder (and the long-term references in
+                // it) and ask for a recovery picture.  Frames are dropped
+                // until one arrives, exactly as while waiting for an IDR.
+                session.request_idr(/*ltr_ok=*/true, last_fed_ts_);
+                log::warn("VIEW", "Frame loss detected (%llu dropped), requested recovery",
+                    (unsigned long long)(drops - last_drops_));
+            } else {
+                session.request_idr();
+                platform.flush_decoder();
+                log::warn("VIEW", "Frame loss detected (%llu dropped), dropped buffered + requested IDR + flush",
+                    (unsigned long long)(drops - last_drops_));
+            }
         }
         last_drops_ = drops;
     }
@@ -1028,9 +1096,10 @@ bool ViewLoopState::iter() {
         auto since_idr_req = std::chrono::duration_cast<std::chrono::milliseconds>(
             now - last_idr_request_).count();
         if (since_idr_req > min_idr_interval_ms()) {
-            session.request_idr();
+            session.request_idr(ltr_.can_recover(), last_fed_ts_);
             last_idr_request_ = now;
-            log::warn("VIEW", "No keyframe yet, requesting IDR");
+            log::warn("VIEW", "No keyframe yet, requesting %s",
+                      ltr_.can_recover() ? "recovery" : "IDR");
         }
     }
 
@@ -1038,11 +1107,32 @@ bool ViewLoopState::iter() {
     int frames_fed = 0;
     net::AssembledFrame net_frame;
     while (session.pop_frame(net_frame)) {
+        protocol::RefInfoMessage ref_msg;
+        const protocol::RefInfoMessage* info =
+            session.ref_info(net_frame.timestamp, ref_msg) ? &ref_msg : nullptr;
+        // A frame right after a gap has a broken reference chain.  The loss
+        // block above normally catches the gap first, but not when it was
+        // throttled; never decode across one (no-artifact rule).
+        if (got_keyframe_ && net_frame.discontinuity && !net_frame.keyframe) {
+            got_keyframe_ = false;
+            log::info("VIEW", "Discontinuity at seq=%u, waiting for a resync point",
+                      net_frame.seq_no);
+        }
         if (!got_keyframe_) {
             if (net_frame.keyframe) {
                 got_keyframe_ = true;
                 platform.flush_decoder();
+                ltr_.reset();
+                ++keyframes_resynced_;
                 log::info("VIEW", "Got keyframe seq=%u (%zu bytes), starting decode",
+                          net_frame.seq_no, net_frame.data.size());
+            } else if (ltr_.accepts(info)) {
+                // VIV-119: predicted only from a long-term reference this
+                // decoder holds.  No flush -- that would drop the reference.
+                got_keyframe_ = true;
+                ++ltr_recoveries_;
+                recovery_watch_ = 0;
+                log::info("VIEW", "Recovered from long-term reference seq=%u (%zu bytes)",
                           net_frame.seq_no, net_frame.data.size());
             } else {
                 log::info("VIEW", "Pre-keyframe: dropping P-frame seq=%u", net_frame.seq_no);
@@ -1064,6 +1154,11 @@ bool ViewLoopState::iter() {
         if (decoded_ok) {
             frames_fed++;
             session.note_decoder_accepted();
+            last_fed_ts_ = net_frame.timestamp;
+            if (ltr_.on_decoded(net_frame.timestamp, net_frame.keyframe, info))
+                session.send_frame_ack(net_frame.timestamp);
+            if (net_frame.keyframe) recovery_watch_ = -1;
+            else if (recovery_watch_ >= 0) ++recovery_watch_;
         } else if (net_frame.heartbeat) {
             // Decoder didn't like a heartbeat: harmless, next one ~18ms
             // later will replace it.  Skip the IDR cycle.
@@ -1074,6 +1169,7 @@ bool ViewLoopState::iter() {
             // any sign of corruption means we drop to clean restart.
             got_keyframe_ = false;
             platform.flush_decoder();
+            ltr_.reset();
             auto now = Clock::now();
             auto since_idr_req = std::chrono::duration_cast<std::chrono::milliseconds>(
                 now - last_idr_request_).count();
@@ -1122,6 +1218,19 @@ bool ViewLoopState::iter() {
 
     const auto ren_start = Clock::now();
     int rendered = platform.render();
+    if (rendered > 0) recovery_watch_ = -1;   // the recovery shows: done watching
+    else if (recovery_watch_ >= RECOVERY_WATCH_FRAMES) {
+        // VIV-119 safety net, see RECOVERY_WATCH_FRAMES.
+        log::warn("VIEW", "No picture after a long-term-reference recovery "
+                          "(%d fed) — flushing and requesting IDR", recovery_watch_);
+        recovery_watch_ = -1;
+        got_keyframe_   = false;
+        platform.flush_decoder();
+        ltr_.reset();
+        session.reset_video_stream();
+        session.request_idr();
+        last_idr_request_ = Clock::now();
+    }
     if (rendered > 0) {
         const double ms = std::chrono::duration<double, std::milli>(
             Clock::now() - ren_start).count();

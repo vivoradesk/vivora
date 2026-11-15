@@ -49,6 +49,12 @@ struct EncodedPacket {
     uint64_t pts = 0;                   // presentation timestamp (microseconds)
     bool keyframe = false;
     bool heartbeat = false;             // emitted by encode_skip (no FEC needed)
+    // Long-term references (VIV-119), as the encoder reports them for THIS
+    // picture -- not as requested, so a backend that ignored a request just
+    // leaves them at their defaults and the host falls back to an IDR.
+    int8_t   ltr_marked = -1;           // slot this picture was stored in, or -1
+    uint32_t ltr_refs   = 0;            // bit i: predicted from LTR slot i only
+                                        // (non-zero only on a recovery picture)
     double encode_time_ms = 0.0;        // how long encoding took
 };
 
@@ -78,6 +84,21 @@ public:
 
     // Request an IDR (keyframe) on the next encode
     virtual void request_idr() = 0;
+
+    // Long-term reference recovery (VIV-119).  Instead of answering a viewer's
+    // loss with a ~100 KB keyframe, the host predicts the next picture only
+    // from an older picture that viewer confirmed it decoded, which costs
+    // about as much as an ordinary inter frame.
+    //
+    // ltr_slots() > 0 means the backend can do it.  mark_ltr(slot) stores the
+    // next encoded picture in that slot (replacing what was there);
+    // recover_from_ltr(slot) makes the next picture reference only that slot
+    // and drops the other slots.  An IDR clears every slot.  A pending IDR
+    // request wins over both.  What actually happened is reported on the
+    // output packet (ltr_marked / ltr_refs).
+    virtual int  ltr_slots() const { return 0; }
+    virtual void mark_ltr(int /*slot*/) {}
+    virtual void recover_from_ltr(int /*slot*/) {}
 
     // Dynamically change bitrate without reinit
     virtual void set_bitrate(uint32_t bitrate_bps) = 0;

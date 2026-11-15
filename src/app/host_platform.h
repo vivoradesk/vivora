@@ -36,6 +36,12 @@ struct HostPlatform {
     virtual void set_bitrate(uint32_t bps) = 0;
     virtual void request_idr() = 0;
 
+    // Long-term-reference loss recovery (VIV-119); see IVideoEncoder.
+    // 0 slots = not supported here, every recovery is an IDR.
+    virtual int  ltr_slots() const { return 0; }
+    virtual void mark_ltr(int /*slot*/) {}
+    virtual void recover_from_ltr(int /*slot*/) {}
+
     // Monitor selection (VIV-50).  list_monitors() enumerates the displays
     // this host can capture (with the currently-streamed one flagged
     // `viewing`); select_monitor() retargets capture to the given index,
@@ -118,6 +124,8 @@ struct HostPlatform {
         uint64_t       pts  = 0;
         bool           keyframe = false;
         bool           heartbeat = false;  // skip-frame from re_encode_last
+        int8_t         ltr_marked = -1;    // VIV-119, see EncodedPacket
+        uint32_t       ltr_refs   = 0;
     };
     virtual bool get_encoded_packet(EncodedPacketView& pkt) = 0;
 

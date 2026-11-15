@@ -34,6 +34,9 @@ public:
 
     void set_bitrate(uint32_t bps) override;
     void request_idr() override;
+    int  ltr_slots() const override;
+    void mark_ltr(int slot) override;
+    void recover_from_ltr(int slot) override;
     vivora::VideoCodec actual_codec() const override;
     bool set_codec(vivora::VideoCodec codec) override;
 

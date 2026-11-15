@@ -51,6 +51,10 @@ enum class PacketType : uint8_t {
                                 // in answer to each IdrRequest so a lost
                                 // announcement heals.  Clients older than this
                                 // ignore the unknown direction.
+    RefInfo            = 0x1D,  // Host → client: long-term-reference info for
+                                // one picture (VIV-119, ltr_message.h)
+    FrameAck           = 0x1E,  // Client → host: "decoded that long-term
+                                // reference intact" (VIV-119)
 };
 
 // Reason carried in a Disconnect packet's single-byte payload.  Lets the
