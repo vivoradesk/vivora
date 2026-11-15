@@ -153,6 +153,10 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         gui/polls_client.cpp
         gui/tray.cpp
         gui/app_icon.cpp
+        # Opt-in crash reporting (VIV-155).  Built either way; without
+        # sentry the reporter is a stub that reports itself unavailable.
+        gui/crash_reporting.cpp
+        gui/crash_reporter.cpp
         # App icon, tray icons and the bundled fonts.  Kept as a .qrc: the
         # module treatment in VIV-121 is about QML registration and has
         # nothing to say about images and fonts.
@@ -176,6 +180,38 @@ target_link_libraries(vivora PRIVATE
     vivora_common
     Qt6::Core Qt6::Widgets
 )
+
+# Crash reporting (VIV-155).  The sentry target exists only when
+# third_party/CMakeLists.txt fetched it.
+if(TARGET sentry::sentry)
+    target_sources(vivora PRIVATE gui/crash_uploader.cpp)
+    target_link_libraries(vivora PRIVATE sentry::sentry)
+    target_compile_definitions(vivora PRIVATE VIVORA_HAVE_SENTRY)
+endif()
+target_compile_definitions(vivora PRIVATE
+    "VIVORA_CRASH_DSN_DEFAULT=\"${VIVORA_CRASH_DSN}\"")
+
+# Debug information for release builds, kept OUT of what ships.  A crash
+# report carries addresses and module ids only; turning those into function
+# names and lines needs the matching symbols, uploaded per release (see
+# docs/crash-reports.md).  MSVC writes them to vivora.pdb beside the exe.
+# /DEBUG switches /OPT:REF and /OPT:ICF off unless they are restated, which
+# would bloat the binary, so they are.
+if(MSVC)
+    # Our own code only (vivora + vivora_common); the static Qt has no debug
+    # info to offer anyway, and its frames still resolve to module+offset.
+    foreach(_t vivora vivora_common)
+        target_compile_options(${_t} PRIVATE $<$<CONFIG:Release>:/Zi>)
+    endforeach()
+    target_link_options(vivora PRIVATE
+        $<$<CONFIG:Release>:/DEBUG:FULL /OPT:REF /OPT:ICF>)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # macOS: dsymutil in the packaging script extracts Vivora.dSYM.  Linux:
+    # the AppImage script splits the debug info off with objcopy.
+    foreach(_t vivora vivora_common)
+        target_compile_options(${_t} PRIVATE $<$<CONFIG:Release>:-g>)
+    endforeach()
+endif()
 if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
     target_link_libraries(vivora PRIVATE
         Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Network
@@ -199,6 +235,7 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/AddPeerDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/AddressBookView.qml
         ${CMAKE_SOURCE_DIR}/qml/ConnectionApprovalDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/CrashConsentDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/DeviceAvatar.qml
         ${CMAKE_SOURCE_DIR}/qml/DeviceMockModel.qml
         ${CMAKE_SOURCE_DIR}/qml/DevicePalette.qml

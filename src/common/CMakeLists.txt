@@ -6,6 +6,7 @@ add_library(vivora_common STATIC
     utils/metrics.cpp
     utils/peer_code.cpp
     utils/thread_priority.cpp
+    utils/crash_tags.cpp
     protocol/packet.cpp
     protocol/clipboard_message.cpp
     net/socket.cpp

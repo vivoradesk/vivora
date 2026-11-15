@@ -7,6 +7,7 @@
 #include "host/encode/vaapi_encoder.h"
 #include "host/encode/nvenc_linux_encoder.h"
 #include "common/utils/log.h"
+#include "common/utils/crash_tags.h"
 
 namespace vivora::host {
 
@@ -14,13 +15,13 @@ namespace {
 
 std::unique_ptr<ILinuxEncoder> try_nvenc(const ILinuxEncoder::Config& cfg) {
     auto e = std::make_unique<NvencLinuxEncoder>();
-    if (e->init(cfg)) return e;
+    if (e->init(cfg)) { crash_tags::set("encoder", "nvenc"); return e; }
     return nullptr;
 }
 
 std::unique_ptr<ILinuxEncoder> try_vaapi(const ILinuxEncoder::Config& cfg) {
     auto e = std::make_unique<VaapiEncoder>();
-    if (e->init(cfg)) return e;
+    if (e->init(cfg)) { crash_tags::set("encoder", "vaapi"); return e; }
     return nullptr;
 }
 

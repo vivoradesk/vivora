@@ -10,6 +10,7 @@
 #include "app/gui/device_mesh_model.h"
 #include "app/gui/polls_client.h"
 #include "app/gui/settings.h"
+#include "app/gui/crash_reporting.h"
 #include "app/gui/update_checker.h"
 #include "host/session/host_approval_gate.h"
 
@@ -72,6 +73,8 @@ class AppController : public QObject {
     Q_PROPERTY(int     activeViews   READ activeViews   NOTIFY activeViewsChanged)
     Q_PROPERTY(vivora::gui::Settings* settings    READ settings    CONSTANT)
     Q_PROPERTY(vivora::gui::AddressBook* peers    READ peers       CONSTANT)
+    // VIV-155 opt-in crash reporting: owned by run_gui, set before QML loads.
+    Q_PROPERTY(vivora::gui::CrashReporting* crash READ crash       CONSTANT)
     // License status (VIV-29) — verified offline against the embedded
     // Vivora public key.  licensePro gates the "Pro" badge + commercial use
     // (managed relay); licenseTier / licenseExpiry drive Settings → About.
@@ -132,6 +135,8 @@ public:
     int     activeViews() const { return activeViews_; }
     Settings*    settings() const { return settings_.get(); }
     AddressBook* peers()    const { return peers_.get(); }
+    CrashReporting* crash() const { return crash_; }
+    void setCrashReporting(CrashReporting* c) { crash_ = c; }
 
     bool    licenseValid() const  { return licenseValid_; }
     bool    licensePro()   const  { return licensePro_; }
@@ -353,6 +358,8 @@ private:
     QTimer  pollTimer_;
 
     bool    trayAvailable_ = true;
+
+    CrashReporting* crash_ = nullptr;   // not owned
     bool    sharing_     = false;
     int     clientCount_ = 0;
     int     activeViews_ = 0;

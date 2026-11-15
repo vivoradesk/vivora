@@ -170,6 +170,18 @@ ApplicationWindow {
             onClosed: relayProLoader.active = false
         }
     }
+    // VIV-155 first-run crash-report question.  Shown once the window is up,
+    // and only while the answer is still missing; answering makes
+    // needsConsent false, which unloads it.
+    Loader {
+        id: crashConsentLoader
+        active: window.visible && App.crash !== null && App.crash.needsConsent
+        sourceComponent: CrashConsentDialog {
+            visible: true
+            endpointHost: App.crash.endpointHost
+            onAnswered: (send) => App.crash.setEnabled(send)
+        }
+    }
     // VIV-111 macOS Screen Recording permission prompt.  One at a time is fine
     // (only fires on a share attempt).
     Loader {

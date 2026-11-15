@@ -5,6 +5,7 @@
 
 #include "host/capture/dxgi_capture.h"
 #include "common/utils/log.h"
+#include "common/utils/crash_tags.h"
 #include "common/utils/metrics.h"
 #include <cstdio>
 #include <cstring>
@@ -134,6 +135,11 @@ bool DxgiCapture::ensure_factory() {
             return false;
         }
         adapter_luid_ = ad.AdapterLuid;
+        // VIV-155: which GPU a crash report came from.
+        char gpu[256] = {};
+        WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, gpu, sizeof(gpu) - 1,
+                            nullptr, nullptr);
+        crash_tags::set("gpu", gpu);
     }
 
     factory_.Reset();

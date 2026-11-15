@@ -75,6 +75,15 @@ rm -rf "$APPDIR"
 # and share/icons/hicolor exactly where an AppDir wants them.
 cmake --install "$BUILD" --component app --prefix "$APPDIR/usr" >/dev/null
 
+# Crash-report symbols (VIV-155): the release build carries -g, so split the
+# debug info off into dist/symbols and ship a stripped binary.  Sentry matches
+# the two by the ELF build id.  Upload with scripts/upload-symbols.sh.
+SYMDIR="$DIST/symbols/$name"
+rm -rf "$SYMDIR"
+mkdir -p "$SYMDIR"
+objcopy --only-keep-debug "$APPDIR/usr/bin/vivora" "$SYMDIR/vivora.debug"
+objcopy --strip-debug --add-gnu-debuglink="$SYMDIR/vivora.debug" "$APPDIR/usr/bin/vivora"
+
 # ------------------------------------------------------------- populate -----
 echo "==> populating AppDir"
 export QMAKE="$QT_PREFIX/bin/qmake6"

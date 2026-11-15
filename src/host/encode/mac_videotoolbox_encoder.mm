@@ -5,6 +5,7 @@
 
 #include "host/encode/mac_videotoolbox_encoder.h"
 #include "common/utils/log.h"
+#include "common/utils/crash_tags.h"
 
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreMedia/CoreMedia.h>
@@ -290,6 +291,7 @@ bool MacVideoToolboxEncoder::init(const MacEncoderConfig& config) {
 
     VTCompressionSessionPrepareToEncodeFrames(impl_->session);
 
+    crash_tags::set("encoder", "videotoolbox");
     log::info(TAG, "Encoder ready: %ux%u @ %u fps, %u bps, %s",
               config.width, config.height, config.fps, config.bitrate_bps,
               is_hevc ? (hdr ? "HEVC HDR10 (Main10)" : "HEVC SDR (Main)")

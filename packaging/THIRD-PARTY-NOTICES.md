@@ -29,6 +29,18 @@ Copyright Loup Vaillant and contributors. See
 **Intel oneVPL / libvpl** — Quick Sync video encoding on Windows. MIT.
 Copyright (c) 2020 Intel Corporation. See `third_party/onevpl/LICENSE`.
 
+**Sentry Native SDK** (sentry-native 0.17.6) — opt-in crash reporting. MIT.
+Copyright (c) 2019 Sentry and individual contributors. Fetched at build time
+from <https://github.com/getsentry/sentry-native>; it bundles:
+
+- **Breakpad** — minidump writer. BSD 3-Clause. Copyright 2006 Google LLC.
+- **MPack** — MessagePack. MIT. Copyright (c) 2015-2018 Nicholas Fraser.
+- **jsmn** — JSON tokenizer. MIT. Copyright (c) 2010 Serge Zaitsev.
+- **stb_sprintf** — formatting. Public domain or MIT, at your option.
+  Sean Barrett and contributors.
+- **libunwind** (Linux builds) — stack unwinding. MIT. Copyright (c) 2002
+  Hewlett-Packard Co.
+
 ## Linked
 
 **Qt 6** — application framework and UI. Used under the **LGPL v3**.

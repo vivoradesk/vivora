@@ -7,6 +7,7 @@
 #include "app/gui/app_controller.h"
 #include "app/gui/app_icon.h"
 #include "app/gui/settings.h"
+#include "app/gui/crash_reporting.h"
 #include "app/gui/tray.h"
 
 #include "common/utils/log.h"
@@ -238,8 +239,17 @@ int run_gui(int argc, char** argv) {
     // portable look + only one plugin set.
     QQuickStyle::setStyle("Basic");
 
+    // Opt-in crash reporting (VIV-155).  Started here, before anything heavy,
+    // and only if the user (or policy) said yes; a first run asks from QML.
+    // Declared before the controller so it outlives it and the crash handler
+    // stays installed until the very end.
+    CrashReporting crash_reporting;
+    crash_reporting.apply();
+    crash_reporting.armTestCrashFromEnv();
+
     AppController controller;
     controller.setTrayAvailable(tray_available);
+    controller.setCrashReporting(&crash_reporting);
     Tray          tray;
     controller.setTray(&tray);
 
