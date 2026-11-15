@@ -868,15 +868,17 @@ Window {
                 }
 
                 // ── 5: Security ──────────────────────────────────────
+                // Locked per field, not per page: the fingerprint's Copy
+                // button stays usable when an administrator locks the rest.
                 ColumnLayout {
                     spacing: 0
-                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Security"
                         subtitle: "Who can connect to your desktop, and how connections are approved."
                     }
                     ManagedNote {}
                     Field {
+                        enabled: !App.settings.locked
                         title: "Approve connections"
                         help: "What happens when someone connects with your code."
                         CreamCombo {
@@ -891,6 +893,7 @@ Window {
                     // shown again or stored: only a key derived from it.
                     Field {
                         id: unattendedField
+                        enabled: !App.settings.locked
                         title: "Unattended access"
                         help: "Anyone with this password can connect and control this "
                               + "computer without you accepting. Leave it off unless "
@@ -1024,6 +1027,7 @@ Window {
                     }
                     Field {
                         visible: App.accessPasswordSet
+                        enabled: !App.settings.locked
                         title: "Remember password devices"
                         help: "A device that connected with the password is trusted "
                               + "from then on and skips it. To revoke, choose "
@@ -1034,6 +1038,7 @@ Window {
                         }
                     }
                     Field {
+                        enabled: !App.settings.locked
                         title: "Audio on by default"
                         help: "Pre-select the Audio grant when approving a new connection."
                         CreamSwitch {
@@ -1042,6 +1047,7 @@ Window {
                         }
                     }
                     Field {
+                        enabled: !App.settings.locked
                         title: "Idle disconnect"
                         help: "Disconnect viewers after this many minutes of no input."
                         CreamSpin {
@@ -1053,6 +1059,7 @@ Window {
                     // VIV-155 opt-in crash reporting.
                     Field {
                         readonly property var cr: App.crash
+                        enabled: !App.settings.locked
                         title: "Crash reports"
                         help: !cr || !cr.available
                               ? "Not available in this build."
