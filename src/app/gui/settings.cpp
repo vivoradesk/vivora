@@ -4,6 +4,8 @@
 #include "app/gui/settings.h"
 
 #include "app/gui/autostart.h"
+#include "common/utils/log.h"
+#include "common/utils/policy.h"
 
 #include <QCoreApplication>
 #include <QUuid>
@@ -92,6 +94,22 @@ Settings::Settings(QObject* parent)
     QCoreApplication::setOrganizationDomain("vivora.dev");
     QCoreApplication::setApplicationName("Vivora");
 
+    // VIV-152: what the administrator decided for this machine.
+    if (auto v = policy::get_string(policy::kRendezvous)) {
+        policy_rendezvous_ = QString::fromStdString(*v);
+        log::info("Settings", "Rendezvous server set by policy (%s): %s",
+                  policy::source_of(policy::kRendezvous).c_str(), v->c_str());
+    }
+    if (auto v = policy::get_string(policy::kRelay)) {
+        policy_relay_ = QString::fromStdString(*v);
+        log::info("Settings", "Relay server set by policy (%s): %s",
+                  policy::source_of(policy::kRelay).c_str(), v->c_str());
+    }
+    locked_       = policy::get_bool(policy::kLockSettings, false);
+    update_check_ = policy::get_bool(policy::kUpdateCheck, true);
+    if (locked_)        log::info("Settings", "Settings locked by policy");
+    if (!update_check_) log::info("Settings", "Update check turned off by policy");
+
     // VIV-18 start-at-login: the OS registration (HKCU Run key on Windows)
     // is the source of truth, not our ini — the user can remove it via Task
     // Manager / regedit while Vivora isn't running.  Reconcile on startup so
@@ -106,14 +124,18 @@ Settings::Settings(QObject* parent)
     }
 }
 
-QString Settings::rendezvous() const          { return q_.value(K_RENDEZVOUS, DEF_RENDEZVOUS).toString(); }
-void Settings::setRendezvous(const QString& v){ if (v != rendezvous()) { q_.setValue(K_RENDEZVOUS, v); emit changed(); } }
+QString Settings::rendezvous() const {
+    return policy_rendezvous_ ? *policy_rendezvous_ : q_.value(K_RENDEZVOUS, DEF_RENDEZVOUS).toString();
+}
+void Settings::setRendezvous(const QString& v){ if (writable() && !policy_rendezvous_ && v != rendezvous()) { q_.setValue(K_RENDEZVOUS, v); emit changed(); } }
 
-QString Settings::relay() const               { return q_.value(K_RELAY, DEF_RELAY).toString(); }
-void Settings::setRelay(const QString& v)     { if (v != relay()) { q_.setValue(K_RELAY, v); emit changed(); } }
+QString Settings::relay() const {
+    return policy_relay_ ? *policy_relay_ : q_.value(K_RELAY, DEF_RELAY).toString();
+}
+void Settings::setRelay(const QString& v)     { if (writable() && !policy_relay_ && v != relay()) { q_.setValue(K_RELAY, v); emit changed(); } }
 
 QString Settings::licenseFile() const         { return q_.value(K_LICENSE, DEF_LICENSE).toString(); }
-void Settings::setLicenseFile(const QString& v){ if (v != licenseFile()) { q_.setValue(K_LICENSE, v); emit changed(); } }
+void Settings::setLicenseFile(const QString& v){ if (writable() && v != licenseFile()) { q_.setValue(K_LICENSE, v); emit changed(); } }
 
 // Account/cloud state — write-through, no changed() (internal, not a UI knob).
 QString Settings::cloudUrl() const             { return q_.value(K_CLOUD_URL, DEF_CLOUD_URL).toString(); }
@@ -128,13 +150,13 @@ QString Settings::accountUserId() const        { return q_.value(K_ACCOUNT_USERI
 void Settings::setAccountUserId(const QString& v){ q_.setValue(K_ACCOUNT_USERID, v); }
 
 QString Settings::stunServer() const          { return q_.value(K_STUN, DEF_STUN).toString(); }
-void Settings::setStunServer(const QString& v){ if (v != stunServer()) { q_.setValue(K_STUN, v); emit changed(); } }
+void Settings::setStunServer(const QString& v){ if (writable() && v != stunServer()) { q_.setValue(K_STUN, v); emit changed(); } }
 
 int Settings::codecIndex() const              { return q_.value(K_CODEC, DEF_CODEC).toInt(); }
-void Settings::setCodecIndex(int v)           { if (v != codecIndex()) { q_.setValue(K_CODEC, v); emit changed(); } }
+void Settings::setCodecIndex(int v)           { if (writable() && v != codecIndex()) { q_.setValue(K_CODEC, v); emit changed(); } }
 
 int Settings::encoderIndex() const            { return q_.value(K_ENCODER, DEF_ENCODER).toInt(); }
-void Settings::setEncoderIndex(int v)         { if (v != encoderIndex()) { q_.setValue(K_ENCODER, v); emit changed(); } }
+void Settings::setEncoderIndex(int v)         { if (writable() && v != encoderIndex()) { q_.setValue(K_ENCODER, v); emit changed(); } }
 
 // Sanitised on read: 0 = auto, manual values clamp to [1, 100] Mbps so a
 // hand-edited ini (or a stale pre-slider value) can't push the encoder
@@ -145,30 +167,30 @@ int Settings::bitrateMbps() const {
     if (v > 100)  return 100;
     return v;
 }
-void Settings::setBitrateMbps(int v)          { if (v != bitrateMbps()) { q_.setValue(K_BITRATE, v); emit changed(); } }
+void Settings::setBitrateMbps(int v)          { if (writable() && v != bitrateMbps()) { q_.setValue(K_BITRATE, v); emit changed(); } }
 
 int Settings::displayIndex() const            { return q_.value(K_DISPLAY, DEF_DISPLAY).toInt(); }
-void Settings::setDisplayIndex(int v)         { if (v != displayIndex()) { q_.setValue(K_DISPLAY, v); emit changed(); } }
+void Settings::setDisplayIndex(int v)         { if (writable() && v != displayIndex()) { q_.setValue(K_DISPLAY, v); emit changed(); } }
 
 int Settings::hostPort() const                { return q_.value(K_HOST_PORT, DEF_HOST_PORT).toInt(); }
-void Settings::setHostPort(int v)             { if (v != hostPort()) { q_.setValue(K_HOST_PORT, v); emit changed(); } }
+void Settings::setHostPort(int v)             { if (writable() && v != hostPort()) { q_.setValue(K_HOST_PORT, v); emit changed(); } }
 
 int Settings::idleTimeoutMin() const          { return q_.value(K_IDLE_TIMEOUT_MIN, DEF_IDLE_TIMEOUT_MIN).toInt(); }
-void Settings::setIdleTimeoutMin(int v)       { if (v != idleTimeoutMin()) { q_.setValue(K_IDLE_TIMEOUT_MIN, v); emit changed(); } }
+void Settings::setIdleTimeoutMin(int v)       { if (writable() && v != idleTimeoutMin()) { q_.setValue(K_IDLE_TIMEOUT_MIN, v); emit changed(); } }
 int Settings::clientReconnectTimeoutMin() const    { return q_.value(K_RECONNECT_TIMEOUT, DEF_RECONNECT_TIMEOUT).toInt(); }
-void Settings::setClientReconnectTimeoutMin(int v) { if (v != clientReconnectTimeoutMin()) { q_.setValue(K_RECONNECT_TIMEOUT, v); emit changed(); } }
+void Settings::setClientReconnectTimeoutMin(int v) { if (writable() && v != clientReconnectTimeoutMin()) { q_.setValue(K_RECONNECT_TIMEOUT, v); emit changed(); } }
 
 int Settings::idleWarningSec() const          { return q_.value(K_IDLE_WARNING_SEC, DEF_IDLE_WARNING_SEC).toInt(); }
-void Settings::setIdleWarningSec(int v)       { if (v != idleWarningSec()) { q_.setValue(K_IDLE_WARNING_SEC, v); emit changed(); } }
+void Settings::setIdleWarningSec(int v)       { if (writable() && v != idleWarningSec()) { q_.setValue(K_IDLE_WARNING_SEC, v); emit changed(); } }
 
 bool Settings::startSharingOnLaunch() const   { return q_.value(K_START_SHARING, DEF_START_SHARING).toBool(); }
-void Settings::setStartSharingOnLaunch(bool v){ if (v != startSharingOnLaunch()) { q_.setValue(K_START_SHARING, v); emit changed(); } }
+void Settings::setStartSharingOnLaunch(bool v){ if (writable() && v != startSharingOnLaunch()) { q_.setValue(K_START_SHARING, v); emit changed(); } }
 
 bool Settings::minimizeToTray() const         { return q_.value(K_MIN_TO_TRAY, DEF_MIN_TO_TRAY).toBool(); }
-void Settings::setMinimizeToTray(bool v)      { if (v != minimizeToTray()) { q_.setValue(K_MIN_TO_TRAY, v); emit changed(); } }
+void Settings::setMinimizeToTray(bool v)      { if (writable() && v != minimizeToTray()) { q_.setValue(K_MIN_TO_TRAY, v); emit changed(); } }
 
 bool Settings::startAtLogin() const           { return q_.value(K_START_AT_LOGIN, DEF_START_AT_LOGIN).toBool(); }
-void Settings::setStartAtLogin(bool v)        { if (v != startAtLogin()) { q_.setValue(K_START_AT_LOGIN, v); Autostart::setEnabled(v); emit changed(); } }
+void Settings::setStartAtLogin(bool v)        { if (writable() && v != startAtLogin()) { q_.setValue(K_START_AT_LOGIN, v); Autostart::setEnabled(v); emit changed(); } }
 bool Settings::startAtLoginSupported() const  { return Autostart::supported(); }
 
 int Settings::approvalMode() const {
@@ -180,21 +202,21 @@ int Settings::approvalMode() const {
     const int v = q_.value(K_APPROVAL_MODE, DEF_APPROVAL_MODE).toInt();
     return v >= 2 ? 1 : (v < 0 ? 0 : v);
 }
-void Settings::setApprovalMode(int v)         { if (v != approvalMode()) { q_.setValue(K_APPROVAL_MODE, v); emit changed(); } }
+void Settings::setApprovalMode(int v)         { if (writable() && v != approvalMode()) { q_.setValue(K_APPROVAL_MODE, v); emit changed(); } }
 
 bool Settings::singleSessionLock() const      { return q_.value(K_SINGLE_SESSION, DEF_SINGLE_SESSION).toBool(); }
-void Settings::setSingleSessionLock(bool v)   { if (v != singleSessionLock()) { q_.setValue(K_SINGLE_SESSION, v); emit changed(); } }
+void Settings::setSingleSessionLock(bool v)   { if (writable() && v != singleSessionLock()) { q_.setValue(K_SINGLE_SESSION, v); emit changed(); } }
 
 bool Settings::audioGrantDefault() const      { return q_.value(K_AUDIO_GRANT_DEFAULT, DEF_AUDIO_GRANT).toBool(); }
-void Settings::setAudioGrantDefault(bool v)   { if (v != audioGrantDefault()) { q_.setValue(K_AUDIO_GRANT_DEFAULT, v); emit changed(); } }
+void Settings::setAudioGrantDefault(bool v)   { if (writable() && v != audioGrantDefault()) { q_.setValue(K_AUDIO_GRANT_DEFAULT, v); emit changed(); } }
 bool Settings::rememberPasswordDevices() const { return q_.value(K_REMEMBER_PW_DEVICES, true).toBool(); }
-void Settings::setRememberPasswordDevices(bool v) { if (v != rememberPasswordDevices()) { q_.setValue(K_REMEMBER_PW_DEVICES, v); emit changed(); } }
+void Settings::setRememberPasswordDevices(bool v) { if (writable() && v != rememberPasswordDevices()) { q_.setValue(K_REMEMBER_PW_DEVICES, v); emit changed(); } }
 
 int Settings::theme() const                   { return q_.value(K_THEME, DEF_THEME).toInt(); }
-void Settings::setTheme(int v)                { if (v != theme()) { q_.setValue(K_THEME, v); emit changed(); } }
+void Settings::setTheme(int v)                { if (writable() && v != theme()) { q_.setValue(K_THEME, v); emit changed(); } }
 
 bool Settings::hdrPassthrough() const         { return q_.value(K_HDR_PASSTHROUGH, DEF_HDR_PASSTHROUGH).toBool(); }
-void Settings::setHdrPassthrough(bool v)      { if (v != hdrPassthrough()) { q_.setValue(K_HDR_PASSTHROUGH, v); emit changed(); } }
+void Settings::setHdrPassthrough(bool v)      { if (writable() && v != hdrPassthrough()) { q_.setValue(K_HDR_PASSTHROUGH, v); emit changed(); } }
 
 // VIV-67 stream framerate cap.  Sanitised on read so a hand-edited ini
 // can't push the host loop into a degenerate cadence (0 fps → div-by-zero,
@@ -205,7 +227,7 @@ int Settings::hostFps() const {
     if (v > 240) return 240;
     return v;
 }
-void Settings::setHostFps(int v)              { if (v != hostFps()) { q_.setValue(K_HOST_FPS, v); emit changed(); } }
+void Settings::setHostFps(int v)              { if (writable() && v != hostFps()) { q_.setValue(K_HOST_FPS, v); emit changed(); } }
 
 // Viewing caps (client side).  0 = no cap.  Sanitised on read like
 // hostFps; nonzero fps caps clamp into [15, 240], bitrate into
@@ -217,7 +239,7 @@ int Settings::viewFpsCap() const {
     if (v > 240) return 240;
     return v;
 }
-void Settings::setViewFpsCap(int v)           { if (v != viewFpsCap()) { q_.setValue(K_VIEW_FPS_CAP, v); emit changed(); } }
+void Settings::setViewFpsCap(int v)           { if (writable() && v != viewFpsCap()) { q_.setValue(K_VIEW_FPS_CAP, v); emit changed(); } }
 int Settings::viewMaxKbps() const {
     int v = q_.value(K_VIEW_MAX_KBPS, 0).toInt();
     if (v <= 0)       return 0;
@@ -225,7 +247,7 @@ int Settings::viewMaxKbps() const {
     if (v > 500'000)  return 500'000;
     return v;
 }
-void Settings::setViewMaxKbps(int v)          { if (v != viewMaxKbps()) { q_.setValue(K_VIEW_MAX_KBPS, v); emit changed(); } }
+void Settings::setViewMaxKbps(int v)          { if (writable() && v != viewMaxKbps()) { q_.setValue(K_VIEW_MAX_KBPS, v); emit changed(); } }
 
 // VIV-70 announcement dedup sets (stored as QStringList).
 QStringList Settings::seenAnnouncements() const { return q_.value("announce/seen").toStringList(); }

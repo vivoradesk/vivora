@@ -8,6 +8,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <optional>
+
 namespace vivora::gui {
 
 // Persistent settings exposed to QML.  Backed by QSettings (writes to a
@@ -71,6 +73,13 @@ class Settings : public QObject {
     // bitrate clamp for streams this client watches.
     Q_PROPERTY(int     viewFpsCap      READ viewFpsCap      WRITE setViewFpsCap      NOTIFY changed)
     Q_PROPERTY(int     viewMaxKbps     READ viewMaxKbps     WRITE setViewMaxKbps     NOTIFY changed)
+    // VIV-152 machine policy (common/utils/policy.h), read once at start.
+    // rendezvousManaged / relayManaged: the administrator set that server;
+    // the getter returns it and the setter is ignored.  locked: LockSettings,
+    // every setter below is ignored and the dialog greys its pages out.
+    Q_PROPERTY(bool    rendezvousManaged READ rendezvousManaged CONSTANT)
+    Q_PROPERTY(bool    relayManaged      READ relayManaged      CONSTANT)
+    Q_PROPERTY(bool    locked            READ locked            CONSTANT)
 
 public:
     explicit Settings(QObject* parent = nullptr);
@@ -100,6 +109,11 @@ public:
     int     hostFps() const;             void setHostFps(int);
     int     viewFpsCap() const;          void setViewFpsCap(int);
     int     viewMaxKbps() const;         void setViewMaxKbps(int);
+    bool    rendezvousManaged() const    { return policy_rendezvous_.has_value(); }
+    bool    relayManaged() const         { return policy_relay_.has_value(); }
+    bool    locked() const               { return locked_; }
+    // VIV-152 UpdateCheck policy: false means never fetch version.json.
+    bool    updateCheckAllowed() const   { return update_check_; }
 
     // VIV-31 account/license cloud.  Persisted but not exposed as Q_PROPERTY
     // (QML talks to AppController's account state); the account setters do not
@@ -125,7 +139,15 @@ signals:
     void changed();
 
 private:
+    // Writes a user setting unless the administrator locked them (VIV-152).
+    // Every Q_PROPERTY setter goes through here.
+    bool writable() const { return !locked_; }
+
     QSettings q_;
+    std::optional<QString> policy_rendezvous_;
+    std::optional<QString> policy_relay_;
+    bool locked_       = false;
+    bool update_check_ = true;
 };
 
 } // namespace vivora::gui

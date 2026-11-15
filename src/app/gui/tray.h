@@ -28,6 +28,10 @@ public:
     // VIV-29: reflect Pro-license status in the tooltip (" · Pro").
     void setPro(bool isPro);
 
+    // VIV-152: the Vivora service hosts this machine.  Hides Pause/Resume
+    // (the app has nothing to pause) and says so in the tooltip.
+    void setMachineMode();
+
     // Toast-style notification (Windows balloon / macOS Notification
     // Center / Linux libnotify, all driven by the same Qt API).
     void notify(const QString& title, const QString& body);
@@ -50,6 +54,7 @@ private:
     // Cached state so setPro() / setSharing() can rebuild the tooltip
     // without the caller re-supplying everything.
     bool             pro_         = false;
+    bool             machine_     = false;
     bool             lastSharing_ = false;
     int              lastClients_ = 0;
 };

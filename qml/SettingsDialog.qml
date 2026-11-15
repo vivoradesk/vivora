@@ -86,6 +86,17 @@ Window {
         }
     }
 
+    // VIV-152: shown at the top of every page an administrator has locked.
+    component ManagedNote: Label {
+        visible: App.settings.locked
+        text: "These settings are managed by your administrator."
+        color: theme.warn
+        font.pixelSize: 12
+        wrapMode: Text.WordWrap
+        Layout.fillWidth: true
+        Layout.bottomMargin: 8
+    }
+
     // A labelled row: title + helper text on the left, control(s) on the
     // right.  Mirrors the mockup's two-column field layout.  Controls
     // injected by the caller land in the inner `ctrl` RowLayout, so they
@@ -98,6 +109,9 @@ Window {
         Layout.fillWidth: true
         Layout.topMargin: 12
         spacing: 16
+        // The cream controls look the same disabled; dim the row so a page
+        // an administrator locked (VIV-152) does not look editable.
+        opacity: enabled ? 1 : 0.55
         ColumnLayout {
             Layout.preferredWidth: 180
             Layout.alignment: Qt.AlignTop
@@ -718,15 +732,21 @@ Window {
                 // ── 3: Network ───────────────────────────────────────
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Network"
                         subtitle: "How Vivora reaches your peers. Defaults are tuned for low-latency LAN; tweak only if you know what you need."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Rendezvous server"
-                        help: "Where peers find each other by code."
+                        help: App.settings.rendezvousManaged
+                              ? "Set by your administrator."
+                              : "Where peers find each other by code."
                         CreamField {
                             Layout.preferredWidth: 220
+                            readOnly: App.settings.rendezvousManaged
+                            opacity: readOnly ? 0.6 : 1
                             placeholderText: "rdv.vivora.dev:7000"
                             text: App.settings.rendezvous
                             onEditingFinished: App.settings.rendezvous = text
@@ -772,10 +792,12 @@ Window {
                 // its screen.  The client-side counterpart is Viewing (9).
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Hosting"
                         subtitle: "Encoding and capture when this device shares its screen. Auto picks the best available hardware encoder."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Codec"
                         help: "HEVC is smaller; H.264 is most compatible."
@@ -848,10 +870,12 @@ Window {
                 // ── 5: Security ──────────────────────────────────────
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Security"
                         subtitle: "Who can connect to your desktop, and how connections are approved."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Approve connections"
                         help: "What happens when someone connects with your code."
@@ -1087,15 +1111,21 @@ Window {
                 // ── 6: Self-hosted relay ─────────────────────────────
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Self-hosted relay"
                         subtitle: "Run your own relay for full sovereignty. Leave blank to use the Vivora-managed relay."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Relay server"
-                        help: "host:port of your relay daemon."
+                        help: App.settings.relayManaged
+                              ? "Set by your administrator."
+                              : "host:port of your relay daemon."
                         CreamField {
                             Layout.preferredWidth: 220
+                            readOnly: App.settings.relayManaged
+                            opacity: readOnly ? 0.6 : 1
                             placeholderText: "relay.vivora.dev:7100"
                             text: App.settings.relay
                             onEditingFinished: App.settings.relay = text
@@ -1225,10 +1255,12 @@ Window {
                 // the stack so the existing panel indices stay stable.
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Startup"
                         subtitle: "How Vivora behaves when you sign in to this computer."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Start at login"
                         help: App.settings.startAtLoginSupported
@@ -1248,10 +1280,12 @@ Window {
                 // panel indices stay stable (same pattern as Startup).
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Viewing"
                         subtitle: "Limits for streams you watch from this device. Also adjustable mid-stream from the in-stream menu (Ctrl+F1)."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Max framerate"
                         help: "Ceiling for the adaptive framerate when viewing. Auto lets it probe up to what this device sustains."

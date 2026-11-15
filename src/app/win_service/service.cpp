@@ -98,6 +98,17 @@ bool is_elevated() {
     return ok;
 }
 
+// VIV-152: the machine MSI owns the service and the binary, and records that
+// under HKLM\SOFTWARE\Vivora\Machine.  The CLI verbs must not rewrite or
+// delete what Windows Installer will later try to repair or remove.
+bool installed_by_msi() {
+    DWORD v = 0, size = sizeof(v);
+    return RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Vivora\\Machine", L"InstalledByMsi",
+                        RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &v, &size)
+               == ERROR_SUCCESS
+        && v != 0;
+}
+
 bool stop_and_wait(SC_HANDLE svc) {
     SERVICE_STATUS st{};
     ControlService(svc, SERVICE_CONTROL_STOP, &st);
@@ -285,6 +296,20 @@ void WINAPI service_main(DWORD, LPWSTR*) {
     g_session = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     report(SERVICE_RUNNING);
     log::info(TAG, "Service running");
+    // VIV-152: restart-on-failure, set here rather than by whoever installed
+    // the service, so the CLI verb and the machine MSI end up the same.
+    if (SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
+        if (SC_HANDLE self = OpenServiceW(scm, kServiceName, SERVICE_CHANGE_CONFIG)) {
+            SC_ACTION actions[3] = {{SC_ACTION_RESTART, 5000},
+                                    {SC_ACTION_RESTART, 5000},
+                                    {SC_ACTION_RESTART, 30000}};
+            SERVICE_FAILURE_ACTIONSW fa{86400, nullptr, nullptr, 3, actions};
+            if (!ChangeServiceConfig2W(self, SERVICE_CONFIG_FAILURE_ACTIONS, &fa))
+                log::warn(TAG, "Could not set failure actions: %lu", GetLastError());
+            CloseServiceHandle(self);
+        }
+        CloseServiceHandle(scm);
+    }
     supervise();
     log::info(TAG, "Service stopped");
     report(SERVICE_STOPPED);
@@ -310,6 +335,12 @@ int run_service() {
 }
 
 int install_service(int argc, char** argv) {
+    if (installed_by_msi()) {
+        std::fprintf(stderr, "The Vivora service on this computer was set up by the Vivora "
+                             "installer.\nChange or remove it through Apps & features (or "
+                             "msiexec) instead.\n");
+        return 1;
+    }
     if (!is_elevated()) {
         std::fprintf(stderr, "Installing the service needs an elevated (administrator) prompt.\n");
         return 1;
@@ -402,6 +433,12 @@ int install_service(int argc, char** argv) {
 }
 
 int uninstall_service() {
+    if (installed_by_msi()) {
+        std::fprintf(stderr, "The Vivora service on this computer was set up by the Vivora "
+                             "installer.\nChange or remove it through Apps & features (or "
+                             "msiexec) instead.\n");
+        return 1;
+    }
     if (!is_elevated()) {
         std::fprintf(stderr, "Removing the service needs an elevated (administrator) prompt.\n");
         return 1;

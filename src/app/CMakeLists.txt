@@ -156,6 +156,7 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         # Opt-in crash reporting (VIV-155).  Built either way; without
         # sentry the reporter is a stub that reports itself unavailable.
         gui/crash_reporting.cpp
+        gui/machine_install.cpp
         gui/crash_reporter.cpp
         # App icon, tray icons and the bundled fonts.  Kept as a .qrc: the
         # module treatment in VIV-121 is about QML registration and has
@@ -467,6 +468,7 @@ if(WIN32)
         win_service/agent.cpp
         win_service/desktop_follower.cpp
         win_service/machine_store.cpp
+        win_service/provisioning.cpp
         win_service/service.cpp
     )
     # Host-side sources (Windows DXGI/AMF/NVENC/QSV + SendInput)
@@ -494,6 +496,7 @@ if(WIN32)
         d3d11
         dxgi
         wtsapi32   # WTSGetActiveConsoleSessionId, service session tracking
+        msi        # VIV-152: retire a per-user install from the machine one
     )
 endif()
 

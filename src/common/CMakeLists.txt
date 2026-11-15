@@ -7,6 +7,7 @@ add_library(vivora_common STATIC
     utils/peer_code.cpp
     utils/thread_priority.cpp
     utils/crash_tags.cpp
+    utils/policy.cpp
     protocol/packet.cpp
     protocol/clipboard_message.cpp
     net/socket.cpp
@@ -38,7 +39,7 @@ if(WIN32)
         audio/wasapi_loopback.cpp
         audio/wasapi_output.cpp
     )
-    target_link_libraries(vivora_common PUBLIC ws2_32 ole32 avrt bcrypt shell32)
+    target_link_libraries(vivora_common PUBLIC ws2_32 ole32 avrt bcrypt shell32 advapi32)
 else()
     target_sources(vivora_common PRIVATE net/posix_socket.cpp)
 endif()

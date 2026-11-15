@@ -66,6 +66,11 @@ class AppController : public QObject {
     Q_PROPERTY(bool    sharing       READ sharing       NOTIFY sharingChanged)
     Q_PROPERTY(int     clientCount   READ clientCount   NOTIFY clientCountChanged)
     Q_PROPERTY(QString myPeerCode    READ myPeerCode    NOTIFY identityChanged)
+    // VIV-152: the Vivora service hosts this machine (machine-wide install),
+    // so this app does not share on its own; machinePeerCode is the code
+    // viewers use to reach it ("" until the service has run once).
+    Q_PROPERTY(bool    machineService  READ machineService  CONSTANT)
+    Q_PROPERTY(QString machinePeerCode READ machinePeerCode NOTIFY machinePeerCodeChanged)
     Q_PROPERTY(QString myPubkeyHex   READ myPubkeyHex   NOTIFY identityChanged)
     // VIV-23: this device's key fingerprint (canonical short form) —
     // read-only, shown in Settings for out-of-band comparison.
@@ -134,6 +139,8 @@ public:
     bool    sharing() const     { return sharing_; }
     int     clientCount() const { return clientCount_; }
     QString myPeerCode() const  { return myPeerCode_; }
+    bool    machineService() const  { return machineService_; }
+    QString machinePeerCode() const { return machinePeerCode_; }
     QString myPubkeyHex() const { return myPubkeyHex_; }
     QString myFingerprint() const { return myFingerprint_; }
     int     activeViews() const { return activeViews_; }
@@ -280,6 +287,7 @@ public slots:
     Q_INVOKABLE void dismissPoll();
 
 signals:
+    void machinePeerCodeChanged();
     // Transient, in-window message.  main.qml turns this into the same toast
     // the copy/rename actions use.  Anything a user needs to READ has to come
     // through here rather than a tray balloon: on Linux the tray may be absent
@@ -351,6 +359,8 @@ private:
     void loadIdentity();        // populates myPeerCode_ + myPubkeyHex_
 
     std::unique_ptr<Settings>    settings_;
+    bool    machineService_ = false;   // VIV-152
+    QString machinePeerCode_;
     std::unique_ptr<AddressBook> peers_;
     std::unique_ptr<HostWorker>  hostWorker_;
     // VIV-57: OS network-change events (reachability / transport / mac

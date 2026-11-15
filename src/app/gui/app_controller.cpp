@@ -7,6 +7,7 @@
 #include <cstring>
 #include <thread>
 #include "app/gui/app_controller.h"
+#include "app/gui/machine_install.h"
 
 #include <QFontDatabase>
 
@@ -139,6 +140,31 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     peers_      = std::make_unique<AddressBook>(this);
     hostWorker_ = std::make_unique<HostWorker>(this);
     myDevices_  = std::make_unique<DeviceMeshModel>(this);   // VIV-52
+
+    // VIV-152 machine-wide install: the service hosts, this app only views.
+    machineService_ = machine_install::service_installed();
+    if (machineService_) {
+        machinePeerCode_ = machine_install::machine_peer_code();
+        log::info("AppController", "Vivora service present (code %s); app sharing disabled",
+                  machinePeerCode_.isEmpty() ? "not yet published"
+                                             : machinePeerCode_.toUtf8().constData());
+        if (machinePeerCode_.isEmpty()) {
+            // A service installed a moment ago publishes its code on its
+            // first start; look again for a while.
+            auto* t = new QTimer(this);
+            t->setInterval(3000);
+            connect(t, &QTimer::timeout, this, [this, t] {
+                const QString c = machine_install::machine_peer_code();
+                if (c.isEmpty()) return;
+                machinePeerCode_ = c;
+                emit machinePeerCodeChanged();
+                t->stop();
+                t->deleteLater();
+            });
+            t->start();
+        }
+    }
+    machine_install::retire_per_user_install();
 
     // VIV-53 approval gate.  Lives here (shared_ptr) and gets handed
     // to the worker via HostWorkerConfig.  The callback runs on the
@@ -408,6 +434,7 @@ void AppController::setTray(Tray* tray) {
     connect(tray_, &Tray::quitRequested,     this, &AppController::quit);
     tray_->setSharing(sharing_, clientCount_);
     tray_->setPro(licensePro_);
+    if (machineService_) tray_->setMachineMode();
 }
 
 void AppController::loadIdentity() {
@@ -494,6 +521,11 @@ void AppController::connectWithPassword(const QString& peerCodeOrHex,
 
 void AppController::startSharing() {
     if (sharing_) return;
+    if (machineService_) {
+        // VIV-152: the service already hosts this machine on the same port.
+        log::info("AppController", "Not sharing from the app: the Vivora service hosts this machine");
+        return;
+    }
 
 #ifdef VIVORA_MACOS
     // VIV-111: preflight the Screen Recording (TCC) grant BEFORE flipping into
@@ -1358,7 +1390,10 @@ void AppController::wireUpdate() {
         emit updateChanged();
         log::info("Update", "banner: %s available", latest.toUtf8().constData());
     });
-    update_.check(QStringLiteral("https://vivora.dev/version.json"));
+    // VIV-152: an administrator can turn the check off for the machine (no
+    // request to vivora.dev at all; updates come through their own tooling).
+    if (settings_->updateCheckAllowed())
+        update_.check(QStringLiteral("https://vivora.dev/version.json"));
 }
 
 void AppController::wireAnnouncements() {

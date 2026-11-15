@@ -25,9 +25,11 @@ ApplicationWindow {
     // and brand mark).  Mapped straight onto the existing host-state
     // sources — no separate state machine.  Blue = waiting/idle, green =
     // live/connected, grey = paused.
-    readonly property color statePillColor: !App.sharing ? theme.inkFaint
+    readonly property color statePillColor: App.machineService ? theme.blue
+            : !App.sharing ? theme.inkFaint
             : (App.clientCount > 0 ? theme.green : theme.blue)
-    readonly property string statePillLabel: !App.sharing ? "PAUSED"
+    readonly property string statePillLabel: App.machineService ? "SERVICE"
+            : !App.sharing ? "PAUSED"
             : (App.clientCount > 0 ? "LIVE" : "WAITING")
     readonly property bool statePulsing: App.sharing
 
@@ -831,8 +833,82 @@ ApplicationWindow {
                 // the Pause button in the sharing card or stopped via tray.
                 // Resume re-registers with rendezvous + spins the host loop
                 // back up using the same identity.
+                // VIV-152 machine-wide install: the Vivora service shares this
+                // computer (sign-in screen included), so there is nothing to
+                // pause or resume here -- just the code to reach it by.
                 Rectangle {
-                    visible: !App.sharing
+                    visible: App.machineService
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: machineCard.implicitHeight + 20
+                    color: theme.hostBg
+                    radius: 10
+                    ColumnLayout {
+                        id: machineCard
+                        anchors.fill: parent
+                        anchors.margins: 10
+                        spacing: 6
+                        Label {
+                            text: "SHARED BY THE VIVORA SERVICE"
+                            color: theme.textMuted
+                            font.pixelSize: 11
+                            font.letterSpacing: 1
+                            font.bold: true
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: machineCodeRow.implicitHeight + 18
+                            color: theme.pillBg
+                            radius: 10
+                            RowLayout {
+                                id: machineCodeRow
+                                anchors.fill: parent
+                                anchors.margins: 9
+                                spacing: 8
+                                Label {
+                                    text: App.machinePeerCode || "Starting…"
+                                    color: theme.pillFg
+                                    font.family: theme.monoFont
+                                    font.pixelSize: 17
+                                    font.bold: true
+                                    wrapMode: Text.WrapAnywhere
+                                    Layout.fillWidth: true
+                                }
+                                Rectangle {
+                                    visible: App.machinePeerCode.length > 0
+                                    Layout.preferredWidth: 30; Layout.preferredHeight: 30
+                                    radius: 6
+                                    color: copyMachineArea.containsMouse ? "#2a2a32" : "transparent"
+                                    Label {
+                                        anchors.centerIn: parent
+                                        text: "⧉"
+                                        color: theme.pillFg
+                                        font.pixelSize: 14
+                                    }
+                                    MouseArea {
+                                        id: copyMachineArea
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            clipboardHelper.copy(App.machinePeerCode)
+                                            window.showToast("Code copied")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Label {
+                            text: "Your administrator set this computer up for remote support. It can be reached even when nobody is signed in."
+                            color: theme.textMuted
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+                    }
+                }
+
+                Rectangle {
+                    visible: !App.sharing && !App.machineService
                     Layout.fillWidth: true
                     Layout.preferredHeight: 64
                     color: theme.hostBg
@@ -855,7 +931,7 @@ ApplicationWindow {
                     }
                 }
                 AppButton {
-                    visible: !App.sharing
+                    visible: !App.sharing && !App.machineService
                     Layout.fillWidth: true
                     label: "▶  Resume sharing"
                     primary: true

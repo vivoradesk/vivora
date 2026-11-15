@@ -6,8 +6,12 @@
 #include "app/win_service/agent.h"
 #include "app/host_loop.h"
 #include "app/win_service/machine_store.h"
+#include "app/win_service/provisioning.h"
 #include "app/win_service/service.h"
+#include "common/crypto/access_password.h"
+#include "common/crypto/host_identity.h"
 #include "common/utils/log.h"
+#include "common/utils/policy.h"
 
 #include <windows.h>
 
@@ -18,6 +22,18 @@ constexpr const char* TAG = "Agent";
 // How often the loop re-checks the input desktop. A UAC prompt or Win+L
 // shows up within this long; the check itself costs microseconds.
 constexpr uint64_t kDesktopPollMs = 100;
+constexpr uint64_t kPskPollMs     = 2000;
+// The same managed endpoints the GUI defaults to (settings.cpp).
+constexpr const char* kDefaultRendezvous = "rdv.vivora.dev:7000";
+constexpr const char* kDefaultRelay      = "relay.vivora.dev:7100";
+
+// Last-write time of `path`, 0 when it does not exist.
+uint64_t file_stamp(const std::string& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fa)) return 0;
+    return (static_cast<uint64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32)
+         | fa.ftLastWriteTime.dwLowDateTime;
+}
 } // namespace
 
 AgentContext::~AgentContext() {
@@ -39,6 +55,22 @@ bool AgentContext::begin() {
                    identity_path_.c_str());
         return false;
     }
+
+    // VIV-152: load (or make) the machine identity now rather than leaving it
+    // to the host loop, so the installer's password can be bound to it and
+    // the peer code published before the first viewer arrives.
+    {
+        crypto::KeyPair id;
+        if (!crypto::load_or_create_host_identity(id, identity_path_)) {
+            log::error(TAG, "Cannot load or create %s", identity_path_.c_str());
+            return false;
+        }
+        psk_path_ = crypto::access_psk_path_for(identity_path_);
+        consume_provisioned_password(id, psk_path_);
+        publish_machine_info(id);
+        id.wipe();
+    }
+    psk_stamp_ = file_stamp(psk_path_);
 
     follower_.sync();
     last_sync_ms_ = GetTickCount64();
@@ -89,8 +121,36 @@ void AgentContext::apply(HostLoopConfig& cfg) {
     cfg.host_identity_path = identity_path_;
     cfg.approval_gate      = gate_;
     cfg.stop_flag          = &stop_;
+    cfg.access_password_reload_flag = &psk_reload_;
+
+    // Servers: machine policy first, then what --install-service was given,
+    // then the managed defaults.  Without a rendezvous the service would only
+    // be reachable by IP on the LAN.
+    if (auto v = policy::get_string(policy::kRendezvous))
+        rendezvous_ = *v;
+    else
+        rendezvous_ = cfg.rendezvous_server ? cfg.rendezvous_server : kDefaultRendezvous;
+    if (auto v = policy::get_string(policy::kRelay))
+        relay_ = *v;
+    else
+        relay_ = cfg.relay_server ? cfg.relay_server : kDefaultRelay;
+    cfg.rendezvous_server = rendezvous_.empty() ? nullptr : rendezvous_.c_str();
+    cfg.relay_server      = relay_.empty() ? nullptr : relay_.c_str();
+    log::info(TAG, "Rendezvous %s, relay %s",
+              rendezvous_.empty() ? "(none)" : rendezvous_.c_str(),
+              relay_.empty() ? "(none)" : relay_.c_str());
+
     cfg.per_tick = [this] {
         const uint64_t now = GetTickCount64();
+        if (now - last_psk_check_ms_ >= kPskPollMs) {
+            last_psk_check_ms_ = now;
+            const uint64_t stamp = file_stamp(psk_path_);
+            if (stamp != psk_stamp_) {
+                psk_stamp_ = stamp;
+                psk_reload_.store(true);
+                log::info(TAG, "access_psk changed; reloading the access password");
+            }
+        }
         if (now - last_sync_ms_ < kDesktopPollMs) return;
         last_sync_ms_ = now;
         // A move drops DXGI's duplication on its own (ACCESS_LOST); the next

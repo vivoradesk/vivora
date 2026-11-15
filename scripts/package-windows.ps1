@@ -130,7 +130,7 @@ try {
         Copy-Item (Join-Path $stage "vivora.exe") $symDir
         Write-Host "symbols -> $symDir"
     } else {
-        Write-Warning "no vivora.pdb at $pdb: crash reports from this build will not symbolicate"
+        Write-Warning "no vivora.pdb at ${pdb}: crash reports from this build will not symbolicate"
     }
 
     $zip = Join-Path $DistDir "$base.zip"
@@ -166,6 +166,25 @@ try {
         Write-Host "wrote $msiPath"
         if ($Sign) { Invoke-Sign $signTool $cert.Thumbprint $msiPath }
         $artefacts += $msiPath
+
+        # VIV-152: the machine-wide MSI (Program Files + the Vivora Host
+        # service + preset policy).  A separate product from the per-user one;
+        # see the header of vivora-machine.wxs.
+        $machineMsi = Join-Path $DistDir "$base-machine.msi"
+        Remove-Item $machineMsi -ErrorAction SilentlyContinue
+        $wixArgs = @(
+            "build", (Join-Path $root "packaging\windows\vivora-machine.wxs"),
+            "-arch", "x64",
+            "-d", "Version=$version",
+            "-b", "stage=$stage",
+            "-b", "icons=$(Join-Path $root 'icons\win')",
+            "-o", $machineMsi
+        )
+        & wix @wixArgs
+        if ($LASTEXITCODE -ne 0) { throw "wix build of the machine MSI failed" }
+        Write-Host "wrote $machineMsi"
+        if ($Sign) { Invoke-Sign $signTool $cert.Thumbprint $machineMsi }
+        $artefacts += $machineMsi
     }
 
     # One checksum file per dist directory, appended to so a Linux artefact

@@ -46,6 +46,15 @@ private:
     std::shared_ptr<host::HostApprovalGate> gate_;
     std::string identity_path_;
     uint64_t last_sync_ms_ = 0;
+    // VIV-152: servers from machine policy (kept here: the loop config only
+    // holds pointers), and the access_psk watch that makes a password changed
+    // with --set-access-password --machine apply without a restart.
+    std::string rendezvous_;
+    std::string relay_;
+    std::string psk_path_;
+    uint64_t psk_stamp_ = 0;
+    uint64_t last_psk_check_ms_ = 0;
+    std::atomic<bool> psk_reload_{false};
 };
 
 } // namespace vivora::win

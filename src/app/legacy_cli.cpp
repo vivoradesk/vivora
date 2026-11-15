@@ -22,6 +22,7 @@
 #include "app/windows_host_platform.h"
 #include "app/windows_view_platform.h"
 #include "app/win_service/agent.h"
+#include "app/win_service/machine_store.h"
 #include "app/win_service/service.h"
 #endif
 
@@ -83,6 +84,10 @@ static void print_usage(const char* prog) {
     std::printf("\nUnattended access (a viewer with the password needs no approval):\n");
     std::printf("  --set-access-password    (host) Read a new password from stdin and save it\n");
     std::printf("  --clear-access-password  (host) Turn password access off\n");
+#ifdef VIVORA_WINDOWS
+    std::printf("  --machine                With either of the two above: the password of\n");
+    std::printf("                           the Vivora service (elevated prompt)\n");
+#endif
     std::printf("  --password-file PATH     (view) Connect with the password in this file\n");
     std::printf("                           (or set VIVORA_ACCESS_PASSWORD)\n");
 #ifdef VIVORA_WINDOWS
@@ -181,6 +186,7 @@ int run_legacy_cli(int argc, char** argv) {
     const char* license_file = nullptr;
     const char* password_file = nullptr;
     int access_action = 0;   // 1 = set, 2 = clear
+    bool access_machine = false;   // VIV-152: the service's password, not this user's
 
     for (int i = 1; i < argc; ++i) {
         const char* v = nullptr;
@@ -244,6 +250,8 @@ int run_legacy_cli(int argc, char** argv) {
             access_action = 1;
         } else if (std::strcmp(argv[i], "--clear-access-password") == 0) {
             access_action = 2;
+        } else if (std::strcmp(argv[i], "--machine") == 0) {
+            access_machine = true;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -254,7 +262,29 @@ int run_legacy_cli(int argc, char** argv) {
         std::fprintf(stderr, "Error: cannot use --host and --view together\n");
         return 1;
     }
-    if (access_action) return manage_access_password(access_action == 1, {});
+    if (access_action) {
+        std::string key_path;   // empty = this user's host key
+#ifdef VIVORA_WINDOWS
+        if (access_machine) {
+            // The service's key lives in the locked-down machine directory;
+            // re-asserting its ACL needs an elevated prompt, which is exactly
+            // the check wanted here.  A running service picks the change up
+            // within a couple of seconds.
+            if (!win::ensure_machine_dir()) {
+                std::fprintf(stderr, "Error: the machine password needs an elevated "
+                                     "(administrator) prompt\n");
+                return 1;
+            }
+            key_path = win::machine_path("host_key");
+        }
+#else
+        if (access_machine) {
+            std::fprintf(stderr, "Error: --machine is for the Windows service\n");
+            return 1;
+        }
+#endif
+        return manage_access_password(access_action == 1, key_path);
+    }
 
     if (mode_host) {
 #ifdef VIVORA_WINDOWS

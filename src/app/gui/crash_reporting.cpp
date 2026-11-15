@@ -5,9 +5,9 @@
 
 #include "app/gui/crash_reporter.h"
 #include "common/utils/log.h"
+#include "common/utils/policy.h"
 
 #include <QDir>
-#include <QFileInfo>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
@@ -22,21 +22,7 @@ namespace vivora::gui {
 namespace {
 constexpr const char* TAG = "CRASH";
 constexpr const char* K_USER_CHOICE = "privacy/crashReports";
-constexpr const char* P_ENABLED     = "CrashReports";
-constexpr const char* P_DSN         = "CrashReportsDsn";
 
-QString policy_file_path() {
-    const QString over = qEnvironmentVariable("VIVORA_POLICY_FILE");
-    if (!over.isEmpty()) return over;
-#if defined(VIVORA_WINDOWS)
-    const QString pd = qEnvironmentVariable("ProgramData");
-    return pd.isEmpty() ? QString() : pd + "/Vivora/policy.ini";
-#elif defined(VIVORA_MACOS)
-    return "/Library/Application Support/Vivora/policy.ini";
-#else
-    return "/etc/vivora/policy.ini";
-#endif
-}
 } // namespace
 
 CrashReporting::CrashReporting(QObject* parent) : QObject(parent) {
@@ -51,35 +37,21 @@ CrashReporting::~CrashReporting() {
 }
 
 void CrashReporting::read_policy() {
-    bool    has_dsn = false;
-    QString dsn;
-    auto take = [&](QSettings& s, const QString& where) {
-        if (s.contains(P_ENABLED)) {
-            policy_has_enabled_ = true;
-            policy_enabled_     = s.value(P_ENABLED).toInt() != 0;
-            log::info(TAG, "policy (%s) turns crash reports %s",
-                      where.toUtf8().constData(), policy_enabled_ ? "on" : "off");
-        }
-        if (s.contains(P_DSN)) {
-            has_dsn = true;
-            dsn     = s.value(P_DSN).toString().trimmed();
-            log::info(TAG, "policy (%s) sets the crash-report endpoint%s",
-                      where.toUtf8().constData(), dsn.isEmpty() ? " to none" : "");
-        }
-    };
-
-    // The file first, so that Group Policy, read second, wins.
-    const QString file = policy_file_path();
-    if (!file.isEmpty() && QFileInfo::exists(file)) {
-        QSettings s(file, QSettings::IniFormat);
-        take(s, file);
+    // Registry (Group Policy) over the file; see common/utils/policy.h.
+    if (const auto on = policy::get_int(policy::kCrashReports)) {
+        policy_has_enabled_ = true;
+        policy_enabled_     = *on != 0;
+        log::info(TAG, "policy (%s) turns crash reports %s",
+                  policy::source_of(policy::kCrashReports).c_str(),
+                  policy_enabled_ ? "on" : "off");
     }
-#if defined(VIVORA_WINDOWS)
-    {
-        QSettings s("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Vivora", QSettings::NativeFormat);
-        take(s, "Group Policy");
-    }
-#endif
+    const auto policy_dsn = policy::get_string(policy::kCrashReportsDsn);
+    const bool has_dsn = policy_dsn.has_value();
+    const QString dsn  = QString::fromStdString(policy_dsn.value_or(std::string()));
+    if (has_dsn)
+        log::info(TAG, "policy (%s) sets the crash-report endpoint%s",
+                  policy::source_of(policy::kCrashReportsDsn).c_str(),
+                  dsn.isEmpty() ? " to none" : "");
 
     if (!crash_reporter::compiled_in())
         dsn_.clear();

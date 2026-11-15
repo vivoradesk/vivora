@@ -1,0 +1,224 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Vivora machine-wide installer (VIV-152): one install for every user of the
+  computer, plus the Vivora Host service, for administrators rolling Vivora
+  out through Group Policy, Intune, PDQ or by hand.
+
+  Built by scripts/package-windows.ps1 with the -Msi switch, next to the
+  per-user vivora.wxs.  Silent install:
+
+      msiexec /i Vivora-<ver>-windows-x64-machine.msi /qn RENDEZVOUS=rdv.example.com:7000
+
+  Every property is optional; docs/deploying.md lists them.  The ones that
+  become machine policy (HKLM\SOFTWARE\Policies\Vivora) are remembered on
+  upgrade, so a later msiexec without them keeps what the first one set.
+  ACCESSPASSWORD is not: the service turns it into a key on its first start
+  and deletes it, so only a new value needs passing again.
+
+  This is a separate product from the per-user MSI, with its own
+  UpgradeCode, on purpose: a single dual-purpose package (ALLUSERS=2 with
+  MSIINSTALLPERUSER) has to keep every component valid in both scopes, and
+  the service cannot be.  The app retires a per-user copy of itself the
+  first time it runs from here (src/app/gui/machine_install.h).
+
+  XML comments cannot contain two consecutive hyphens, so command-line
+  flags are spelled out in prose here.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Vivora (all users)"
+           Manufacturer="Vivora Contributors"
+           Version="$(Version)"
+           UpgradeCode="F2B56292-C2CD-4B7C-AC3E-6599A045B1FD"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <!-- DO NOT CHANGE THE UpgradeCode ABOVE (see vivora.wxs for why), and do
+         not reuse the per-user one: they are two products. -->
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Vivora is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="VivoraIcon" SourceFile="!(bindpath.icons)\vivora.ico" />
+    <Property Id="ARPPRODUCTICON"  Value="VivoraIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://vivora.dev" />
+    <Property Id="ARPHELPLINK"     Value="https://github.com/vivoradesk/vivora/issues" />
+    <Property Id="ARPNOREPAIR"     Value="1" />
+    <!-- Changing settings means msiexec with new properties, not the
+         Programs and Features "Change" button. -->
+    <Property Id="ARPNOMODIFY"     Value="1" />
+
+    <!-- ── Remembered policy properties ─────────────────────────────────
+         The "remember property" pattern: keep what the command line said
+         (the SetProperty before AppSearch), let AppSearch fill in what the
+         previous install stored, then put the command-line value back on
+         top.  Without it an upgrade that does not repeat every property
+         would quietly drop the administrator's settings. -->
+    <Property Id="RENDEZVOUS" Secure="yes">
+      <RegistrySearch Id="SearchRendezvous" Root="HKLM" Key="SOFTWARE\Policies\Vivora"
+                      Name="RendezvousServer" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="RELAY" Secure="yes">
+      <RegistrySearch Id="SearchRelay" Root="HKLM" Key="SOFTWARE\Policies\Vivora"
+                      Name="RelayServer" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="UPDATECHECK" Secure="yes">
+      <RegistrySearch Id="SearchUpdateCheck" Root="HKLM" Key="SOFTWARE\Policies\Vivora"
+                      Name="UpdateCheck" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="LOCKSETTINGS" Secure="yes">
+      <RegistrySearch Id="SearchLockSettings" Root="HKLM" Key="SOFTWARE\Policies\Vivora"
+                      Name="LockSettings" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="CRASHREPORTS" Secure="yes">
+      <RegistrySearch Id="SearchCrashReports" Root="HKLM" Key="SOFTWARE\Policies\Vivora"
+                      Name="CrashReports" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="STARTATLOGIN" Secure="yes">
+      <RegistrySearch Id="SearchStartAtLogin" Root="HKLM" Key="SOFTWARE\Vivora\Machine"
+                      Name="StartAtLogin" Type="raw" Bitness="always64" />
+    </Property>
+
+    <SetProperty Id="CMD_RENDEZVOUS"   Value="[RENDEZVOUS]"   Before="AppSearch" Sequence="first" />
+    <SetProperty Id="CMD_RELAY"        Value="[RELAY]"        Before="AppSearch" Sequence="first" />
+    <SetProperty Id="CMD_UPDATECHECK"  Value="[UPDATECHECK]"  Before="AppSearch" Sequence="first" />
+    <SetProperty Id="CMD_LOCKSETTINGS" Value="[LOCKSETTINGS]" Before="AppSearch" Sequence="first" />
+    <SetProperty Id="CMD_CRASHREPORTS" Value="[CRASHREPORTS]" Before="AppSearch" Sequence="first" />
+    <SetProperty Id="CMD_STARTATLOGIN" Value="[STARTATLOGIN]" Before="AppSearch" Sequence="first" />
+
+    <SetProperty Id="RENDEZVOUS"   Value="[CMD_RENDEZVOUS]"   After="AppSearch" Sequence="first" Condition="CMD_RENDEZVOUS" />
+    <SetProperty Id="RELAY"        Value="[CMD_RELAY]"        After="AppSearch" Sequence="first" Condition="CMD_RELAY" />
+    <SetProperty Id="UPDATECHECK"  Value="[CMD_UPDATECHECK]"  After="AppSearch" Sequence="first" Condition="CMD_UPDATECHECK" />
+    <SetProperty Id="LOCKSETTINGS" Value="[CMD_LOCKSETTINGS]" After="AppSearch" Sequence="first" Condition="CMD_LOCKSETTINGS" />
+    <SetProperty Id="CRASHREPORTS" Value="[CMD_CRASHREPORTS]" After="AppSearch" Sequence="first" Condition="CMD_CRASHREPORTS" />
+    <SetProperty Id="STARTATLOGIN" Value="[CMD_STARTATLOGIN]" After="AppSearch" Sequence="first" Condition="CMD_STARTATLOGIN" />
+
+    <!-- Hidden keeps the password out of the verbose install log. -->
+    <Property Id="ACCESSPASSWORD" Secure="yes" Hidden="yes" />
+
+    <!-- ── Layout ────────────────────────────────────────────────────── -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <!-- Program Files\Vivora, the same folder the CLI's install-service
+           verb copies to, so either path ends with one copy. -->
+      <Directory Id="INSTALLFOLDER" Name="Vivora" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppShortcutFolder" Name="Vivora" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Vivora" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentGroupRef Id="Policy" />
+      <ComponentRef Id="ProvisionedPassword" />
+      <ComponentRef Id="StartAtLoginEntry" />
+    </Feature>
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="VivoraExe" Bitness="always64">
+        <File Id="vivora.exe" Source="!(bindpath.stage)\vivora.exe" KeyPath="yes" />
+        <!-- The Vivora Host service (VIV-150).  LocalSystem, automatic.
+             Restart-on-failure is set by the service itself at start, so a
+             CLI-installed and an MSI-installed service behave the same. -->
+        <ServiceInstall Id="VivoraHostService"
+                        Name="VivoraHost"
+                        DisplayName="Vivora Host"
+                        Description="Lets Vivora viewers reach this computer at the sign-in screen, in UAC prompts and in administrator windows."
+                        Type="ownProcess"
+                        Start="auto"
+                        ErrorControl="normal"
+                        Account="LocalSystem"
+                        Arguments="--service"
+                        Vital="yes" />
+        <!-- Remove="both" also deletes a service an administrator set up
+             earlier with the install-service verb, which would otherwise make
+             InstallServices fail with "service already exists". -->
+        <ServiceControl Id="VivoraHostControl"
+                        Name="VivoraHost"
+                        Start="install"
+                        Stop="both"
+                        Remove="both"
+                        Wait="yes" />
+      </Component>
+      <Component Bitness="always64">
+        <File Source="!(bindpath.stage)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Bitness="always64">
+        <File Source="!(bindpath.stage)\THIRD-PARTY-NOTICES.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="AppShortcutFolder" Bitness="always64">
+      <Shortcut Id="VivoraShortcut"
+                Name="Vivora"
+                Description="Low-latency open-source remote desktop"
+                Target="[INSTALLFOLDER]vivora.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="VivoraIcon" />
+      <RemoveFolder Id="RemoveAppShortcutFolder" Directory="AppShortcutFolder" On="uninstall" />
+      <!-- Doubles as the marker the CLI service verbs check before touching
+           a service and binary that belong to Windows Installer. -->
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Vivora\Machine"
+                     Name="InstalledByMsi" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- ── Machine policy (common/utils/policy.h) ─────────────────────
+         Written as strings: the reader takes "1" and a REG_DWORD alike, and a
+         string round-trips through the RegistrySearch above unchanged. -->
+    <ComponentGroup Id="Policy" Directory="INSTALLFOLDER">
+      <Component Id="PolicyRendezvous" Condition="RENDEZVOUS" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Vivora" Name="RendezvousServer"
+                       Type="string" Value="[RENDEZVOUS]" KeyPath="yes" />
+      </Component>
+      <Component Id="PolicyRelay" Condition="RELAY" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Vivora" Name="RelayServer"
+                       Type="string" Value="[RELAY]" KeyPath="yes" />
+      </Component>
+      <Component Id="PolicyUpdateCheck" Condition="UPDATECHECK" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Vivora" Name="UpdateCheck"
+                       Type="string" Value="[UPDATECHECK]" KeyPath="yes" />
+      </Component>
+      <Component Id="PolicyLockSettings" Condition="LOCKSETTINGS" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Vivora" Name="LockSettings"
+                       Type="string" Value="[LOCKSETTINGS]" KeyPath="yes" />
+      </Component>
+      <Component Id="PolicyCrashReports" Condition="CRASHREPORTS" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\Vivora" Name="CrashReports"
+                       Type="string" Value="[CRASHREPORTS]" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- ── Unattended-access password ─────────────────────────────────
+         Handed to the service through a key only SYSTEM and Administrators
+         can read (protected DACL; Users get nothing, unlike the rest of
+         HKLM\SOFTWARE).  The service derives the machine's key from it and
+         deletes the AccessPassword value (src/app/win_service/provisioning.h).
+         The key path is a separate marker value, so the value going away
+         does not make Windows Installer think the component is broken. -->
+    <Component Id="ProvisionedPassword" Directory="INSTALLFOLDER"
+               Condition="ACCESSPASSWORD" Bitness="always64">
+      <!-- A lock on a registry row applies to the key that holds it. -->
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Vivora\Provisioning"
+                     Name="Provisioned" Type="integer" Value="1" KeyPath="yes">
+        <PermissionEx Sddl="D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)" />
+      </RegistryValue>
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Vivora\Provisioning"
+                     Name="AccessPassword" Type="string" Value="[ACCESSPASSWORD]">
+        <PermissionEx Sddl="D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)" />
+      </RegistryValue>
+    </Component>
+
+    <!-- ── Tray app at sign-in, for every user ────────────────────────
+         Optional (STARTATLOGIN=1): the service does the hosting either way;
+         the tray app is how the person at the machine sees the code and
+         who is connected. -->
+    <Component Id="StartAtLoginEntry" Directory="INSTALLFOLDER"
+               Condition="STARTATLOGIN = &quot;1&quot;" Bitness="always64">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                     Name="Vivora" Type="string" Value="&quot;[INSTALLFOLDER]vivora.exe&quot;" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Vivora\Machine"
+                     Name="StartAtLogin" Type="string" Value="1" KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

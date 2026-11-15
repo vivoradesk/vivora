@@ -97,7 +97,7 @@ signing setup that keeps permission grants across rebuilds.
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 scripts\package-windows.ps1            # portable zip
-scripts\package-windows.ps1 -Msi       # zip + installer
+scripts\package-windows.ps1 -Msi       # zip + both installers
 ```
 
 Everything is staged through `cmake --install`, never by copying from the
@@ -119,7 +119,12 @@ otherwise every Windows contributor needs an image converter for an asset that
 changes about once a year.  Regenerate it with `scripts/make-ico.ps1` after
 editing the source PNGs.
 
-### What the installer does
+### What the installers do
+
+`-Msi` builds two.  `<base>-machine.msi` is the machine-wide one for
+administrators (Program Files, the Vivora Host service, preset policy):
+[`docs/deploying.md`](../docs/deploying.md) covers it.  The rest of this
+section is about the per-user `<base>.msi`.
 
 Per-user, into `%LOCALAPPDATA%\Programs\Vivora`, so it never raises a UAC
 prompt.  Start menu shortcut, an entry in Settings -> Apps, and a working
