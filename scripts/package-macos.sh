@@ -56,6 +56,17 @@ case "$QT_PREFIX" in
         exit 1 ;;
 esac
 
+# ----------------------------------------------------------- symbols -----
+# Crash-report symbols (VIV-155).  On macOS the debug info stays in the build's
+# object files; dsymutil collects it into a .dSYM, kept beside the dmg and
+# never inside it.  Upload with scripts/upload-symbols.sh.  Taken from the
+# unsigned build output: signing does not change the UUID dsymutil keys on.
+SYMDIR="$DIST/symbols/$BASE"
+rm -rf "$SYMDIR"
+mkdir -p "$SYMDIR"
+echo "==> dsymutil"
+dsymutil "$APP_SRC/Contents/MacOS/Vivora" -o "$SYMDIR/Vivora.dSYM"
+
 # ------------------------------------------------------------- stage -----
 STAGE="$BUILD/stage/$BASE"
 rm -rf "$STAGE"

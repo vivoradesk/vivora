@@ -1026,6 +1026,23 @@ Window {
                             onModified: (v) => App.settings.idleTimeoutMin = v
                         }
                     }
+                    // VIV-155 opt-in crash reporting.
+                    Field {
+                        readonly property var cr: App.crash
+                        title: "Crash reports"
+                        help: !cr || !cr.available
+                              ? "Not available in this build."
+                              : (cr.policyLocked ? "Set by your administrator. " : "")
+                                + "When on, a crash sends the call stack, Vivora version, OS, GPU and "
+                                + "encoder to " + cr.endpointHost + ". Never peer codes, addresses, "
+                                + "keys, clipboard, files or screen contents."
+                        CreamSwitch {
+                            enabled: !!App.crash && App.crash.available && !App.crash.policyLocked
+                            opacity: enabled ? 1 : 0.45
+                            checked: !!App.crash && App.crash.enabled
+                            onToggled: App.crash.setEnabled(checked)
+                        }
+                    }
                     Field {
                         title: "Your key fingerprint"
                         help: "Read it to a peer out-of-band so they can verify it's really you."

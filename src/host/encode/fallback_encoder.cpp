@@ -5,6 +5,7 @@
 
 #include "host/encode/fallback_encoder.h"
 #include "common/utils/log.h"
+#include "common/utils/crash_tags.h"
 
 namespace vivora {
 
@@ -95,6 +96,7 @@ bool FallbackEncoder::try_switch_to_fallback() {
     switched_ = true;
     log::info(TAG, "FallbackEncoder: now using fallback backend (kind=%d)",
               (int)fallback_kind_);
+    crash_tags::set("encoder", "qsv (after nvenc failed)");
     return true;
 }
 

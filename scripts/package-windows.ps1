@@ -115,6 +115,24 @@ try {
     }
 
     New-Item -ItemType Directory -Force $DistDir | Out-Null
+
+    # Crash-report symbols (VIV-155): the exe and its PDB, kept beside the
+    # artefacts but never inside them.  Upload them with
+    # scripts/upload-symbols.ps1 once the release is final; without them a
+    # crash report is a list of addresses.  The PDB must come from this very
+    # build -- signing does not change the debug id, rebuilding does.
+    $pdb = Join-Path $BuildDir "bin\$Config\vivora.pdb"
+    if (Test-Path $pdb) {
+        $symDir = Join-Path (Join-Path $DistDir "symbols") $base
+        Remove-Item -Recurse -Force $symDir -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force $symDir | Out-Null
+        Copy-Item $pdb $symDir
+        Copy-Item (Join-Path $stage "vivora.exe") $symDir
+        Write-Host "symbols -> $symDir"
+    } else {
+        Write-Warning "no vivora.pdb at $pdb: crash reports from this build will not symbolicate"
+    }
+
     $zip = Join-Path $DistDir "$base.zip"
     Remove-Item $zip -ErrorAction SilentlyContinue
     Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal

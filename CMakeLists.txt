@@ -72,6 +72,14 @@ option(VIVORA_BUILD_TESTS "Build tests" ON)
 # vivora_common, so they can be built without Qt, ffmpeg or PipeWire present.
 # CI leans on this: the fast gate needs one apt package instead of a Qt build.
 option(VIVORA_BUILD_APP   "Build the Qt GUI/CLI application" ON)
+# Opt-in crash reporting (VIV-155): sentry-native with the in-process breakpad
+# backend, fetched at configure time (see third_party/CMakeLists.txt).  Off
+# builds compile the same app with every crash hook a no-op.
+option(VIVORA_CRASH_REPORTING "Build opt-in crash reporting (sentry-native)" ON)
+# Where crash reports go by default.  Empty means the build ships with no
+# endpoint: nothing can be sent until a policy file or VIVORA_CRASH_DSN names
+# one.  A Sentry DSN is a public routing key, not a secret.
+set(VIVORA_CRASH_DSN "" CACHE STRING "Default crash-report endpoint (Sentry DSN)")
 
 # Platform detection
 if(WIN32)

@@ -9,6 +9,7 @@
 #include "host/encode/qsv_encoder.h"
 #include "host/encode/fallback_encoder.h"
 #include "common/utils/log.h"
+#include "common/utils/crash_tags.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -29,8 +30,10 @@ bool probe_qsv()   { HMODULE h = LoadLibraryA("libvpl.dll");        if (h) { Fre
 // available (pure NVIDIA desktop) we just return plain NVENC.
 std::unique_ptr<IVideoEncoder> wrap_nvenc_with_fallback() {
     auto nvenc = std::make_unique<NvencEncoder>();
+    crash_tags::set("encoder", "nvenc");
     if (!probe_qsv()) return nvenc;
     log::info("ENCODE", "Wrapping NVENC with QSV fallback (hybrid-GPU safety)");
+    crash_tags::set("encoder", "nvenc+qsv");
     return std::make_unique<FallbackEncoder>(std::move(nvenc), EncoderKind::Qsv);
 }
 
@@ -43,6 +46,7 @@ std::unique_ptr<IVideoEncoder> IVideoEncoder::create(EncoderKind kind) {
         case EncoderKind::Amf:
             if (!probe_amf()) { log::error("ENCODE", "AMF runtime not found"); return nullptr; }
             log::info("ENCODE", "Using AMF encoder (forced)");
+            crash_tags::set("encoder", "amf");
             return std::make_unique<AmfEncoder>();
         case EncoderKind::Nvenc:
             if (!probe_nvenc()) { log::error("ENCODE", "NVENC runtime not found"); return nullptr; }
@@ -51,6 +55,7 @@ std::unique_ptr<IVideoEncoder> IVideoEncoder::create(EncoderKind kind) {
         case EncoderKind::Qsv:
             if (!probe_qsv()) { log::error("ENCODE", "oneVPL (libvpl.dll) not found"); return nullptr; }
             log::info("ENCODE", "Using QSV encoder (forced)");
+            crash_tags::set("encoder", "qsv");
             return std::make_unique<QsvEncoder>();
         case EncoderKind::Auto:
         default:
@@ -59,9 +64,9 @@ std::unique_ptr<IVideoEncoder> IVideoEncoder::create(EncoderKind kind) {
 
     // Auto mode: probe in order AMF → NVENC → QSV. AMF/NVENC are discrete
     // GPUs (almost always faster than iGPU). QSV is the iGPU fallback.
-    if (probe_amf())   { log::info("ENCODE", "AMF runtime found — using AMD encoder");    return std::make_unique<AmfEncoder>();   }
+    if (probe_amf())   { log::info("ENCODE", "AMF runtime found — using AMD encoder");    crash_tags::set("encoder", "amf"); return std::make_unique<AmfEncoder>();   }
     if (probe_nvenc()) { log::info("ENCODE", "NVENC runtime found — using NVIDIA encoder"); return wrap_nvenc_with_fallback(); }
-    if (probe_qsv())   { log::info("ENCODE", "oneVPL runtime found — using Intel QSV");   return std::make_unique<QsvEncoder>();   }
+    if (probe_qsv())   { log::info("ENCODE", "oneVPL runtime found — using Intel QSV");   crash_tags::set("encoder", "qsv"); return std::make_unique<QsvEncoder>();   }
 
     log::error("ENCODE", "No hardware encoder available (AMF / NVENC / QSV)");
     return nullptr;
