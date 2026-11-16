@@ -12,6 +12,7 @@
 #include "common/utils/types.h"
 #include "client/net/client_session.h"
 #include "client/decode/codec_caps.h"
+#include "client/input/touch_input.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -100,6 +101,43 @@ static bool ftrace() {
         return e && e[0] == '1';
     }();
     return on;
+}
+
+void ViewLoopState::send_user_input(const protocol::InputEvent& ev) {
+    if (view_only_.load(std::memory_order_relaxed)) return;
+    if (ev.type == protocol::InputEventType::Text) {
+        // VIV-161: characters go as characters to a host that can type
+        // them; an older host (or a Linux one) gets the US-layout key
+        // presses that type them, which is the best it can do.
+        if (session_.host_features() & protocol::HOST_FEATURE_TEXT_INPUT) {
+            for (const auto& piece : protocol::split_text(ev.text)) {
+                protocol::InputEvent t;
+                t.type = protocol::InputEventType::Text;
+                t.text = piece;
+                session_.send_input(t);
+            }
+        } else {
+            for (const auto& k : client::text_to_key_events(ev.text)) session_.send_input(k);
+        }
+        return;
+    }
+    session_.send_input(ev);
+}
+
+// Test hook (VIV-161): VIVORA_TEST_TEXT="..." types that text on the host
+// once the stream is up, through the same path a phone keyboard uses.
+void ViewLoopState::maybe_send_test_text() {
+    static const char* text = std::getenv("VIVORA_TEST_TEXT");
+    if (!text || !*text || test_text_sent_ || frames_decoded_ == 0) return;
+    if (session_.state() != client::SessionState::Connected) return;
+    test_text_sent_ = true;
+    log::info("VIEW", "VIVORA_TEST_TEXT: sending %zu bytes as %s", std::strlen(text),
+              (session_.host_features() & protocol::HOST_FEATURE_TEXT_INPUT) ? "text"
+                                                                            : "key presses");
+    protocol::InputEvent ev;
+    ev.type = protocol::InputEventType::Text;
+    ev.text = text;
+    send_user_input(ev);
 }
 
 void ViewLoopState::maybe_force_monitor(client::ClientSession& session) {
@@ -325,6 +363,7 @@ bool ViewLoopState::iter_threaded() {
         session.request_monitor_list();
     }
     maybe_force_monitor(session);
+    maybe_send_test_text();
 
     // Status overlay before the first frame (VIV-62).
     if (frames_decoded_ == 0) {
@@ -803,10 +842,7 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
 
     // Wire input: window events → session → host.  Dropped silently while
     // view-only is engaged from the in-stream menu (VIV-74).
-    platform.set_input_callback([this](const protocol::InputEvent& ev) {
-        if (view_only_.load(std::memory_order_relaxed)) return;
-        session_.send_input(ev);
-    });
+    platform.set_input_callback([this](const protocol::InputEvent& ev) { send_user_input(ev); });
 
     // Wire the in-stream menu (VIV-74): volume/mute reach the audio receiver
     // through the session (cached until audio starts); view-only and
@@ -945,6 +981,7 @@ bool ViewLoopState::iter() {
         session.request_monitor_list();
     }
     maybe_force_monitor(session);
+    maybe_send_test_text();
 
     // Status overlay (VIV-62): before the first frame, tell the user what's
     // happening instead of a blank window.  Cleared once frames flow.

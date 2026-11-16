@@ -311,6 +311,10 @@ public:
             sync();
             break;
         }
+        case protocol::InputEventType::Text:
+            // uinput has keys, not characters.  Not advertised
+            // (supports_text() is false), so viewers send key presses instead.
+            break;
         }
     }
 

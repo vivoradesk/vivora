@@ -186,6 +186,11 @@ private:
     int       forced_monitor_ms_   = 5000;
     bool      forced_monitor_sent_ = false;
     // Send the forced switch once the delay has elapsed.  No-op when unset.
+    // Platform input -> session (VIV-161 turns Text into key presses for hosts
+    // that cannot type characters).
+    void send_user_input(const protocol::InputEvent& ev);
+    void maybe_send_test_text();
+    bool test_text_sent_ = false;
     void maybe_force_monitor(client::ClientSession& session);
 
     // Status-overlay driving (VIV-62): "Connecting…" / "Waiting for host to

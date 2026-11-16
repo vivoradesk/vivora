@@ -186,10 +186,49 @@ public:
             SendInput(1, &input, sizeof(INPUT));
             break;
         }
+        case protocol::InputEventType::Text:
+            type_text(event.text);
+            break;
         }
     }
 
+    bool supports_text() const override { return true; }
+
 private:
+    // VIV-161: type characters regardless of the active keyboard layout.
+    // KEYEVENTF_UNICODE sends one UTF-16 code unit per event as VK_PACKET;
+    // characters outside the BMP (emoji) are two events, high then low
+    // surrogate, which is what Windows expects.
+    static void type_text(const std::string& utf8) {
+        if (utf8.empty()) return;
+        const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                                          nullptr, 0);
+        if (n <= 0) return;
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), w.data(), n);
+        std::vector<INPUT> in;
+        in.reserve(w.size() * 2);
+        for (wchar_t ch : w) {
+            // A newline from a phone keyboard means Enter, which apps expect
+            // as a key, not as a U+000A character.
+            const bool enter = ch == L'\n' || ch == L'\r';
+            for (int up = 0; up < 2; ++up) {
+                INPUT k{};
+                k.type = INPUT_KEYBOARD;
+                if (enter) {
+                    k.ki.wVk = VK_RETURN;
+                    k.ki.wScan = 0x1C;
+                } else {
+                    k.ki.wScan = static_cast<WORD>(ch);
+                    k.ki.dwFlags = KEYEVENTF_UNICODE;
+                }
+                if (up) k.ki.dwFlags |= KEYEVENTF_KEYUP;
+                in.push_back(k);
+            }
+        }
+        SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
+    }
+
     // True if the foreground app has restricted the cursor clip rect below
     // primary monitor size (ClipCursor with a tight rect — standard pattern
     // for FPS games that lock the cursor center-screen).

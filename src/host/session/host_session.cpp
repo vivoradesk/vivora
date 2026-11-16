@@ -928,7 +928,11 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     uint8_t ack_inner[32];
     std::memcpy(ack_inner, HELLO_ACK, sizeof(HELLO_ACK));
     ack_inner[sizeof(HELLO_ACK)] = static_cast<uint8_t>(negotiated);
-    const size_t ack_inner_len = sizeof(HELLO_ACK) + 1;
+    // Host-features byte (VIV-161).  Older clients read only up to the codec
+    // byte and ignore the rest.
+    ack_inner[sizeof(HELLO_ACK) + 1] =
+        (input_injector_ && input_injector_->supports_text()) ? protocol::HOST_FEATURE_TEXT_INPUT : 0;
+    const size_t ack_inner_len = sizeof(HELLO_ACK) + 2;
 
     uint8_t msg2_wire[128];
     size_t msg2_len = handshake->write_message(ack_inner, ack_inner_len,

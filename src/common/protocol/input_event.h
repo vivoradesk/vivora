@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace vivora::protocol {
@@ -17,6 +18,7 @@ enum class InputEventType : uint8_t {
     KeyDown           = 0x04,
     KeyUp             = 0x05,
     MouseMoveRelative = 0x06,
+    Text              = 0x07,   // VIV-161: characters, not keys
 };
 
 enum class MouseButton : uint8_t {
@@ -41,6 +43,17 @@ enum class MouseButton : uint8_t {
 //              dy > 0 = scroll up, dy < 0 = scroll down
 //
 // KeyDown/Up:  type(1) | scan_code(2 uint16) | vk_code(2 uint16)        = 5 bytes
+//
+// Text:        type(1) | len(2 uint16 LE) | UTF-8 bytes (len <= MAX_TEXT)
+//              Characters from an IME or a phone's on-screen keyboard (VIV-161).
+//              The host types them as characters, whatever its keyboard layout,
+//              where a KeyDown would mean "this physical key" and come out as
+//              whatever that key produces on the host's layout.  Only sent to
+//              hosts that advertise HOST_FEATURE_TEXT_INPUT; an older host's
+//              deserialize() rejects the unknown type and drops it.
+
+// Bits of the host-features byte that follows the codec byte in HELLO_ACK.
+constexpr uint8_t HOST_FEATURE_TEXT_INPUT = 0x01;
 
 struct InputEvent {
     InputEventType type;
@@ -64,6 +77,11 @@ struct InputEvent {
     // Key
     uint16_t scan_code = 0;
     uint16_t vk_code = 0;
+
+    // Text (UTF-8).  Longer text goes as several events, split on character
+    // boundaries (split_text below), so one fits a datagram comfortably.
+    static constexpr size_t MAX_TEXT = 512;
+    std::string text;
 
     // Serialize to bytes (compact wire format)
     std::vector<uint8_t> serialize() const {
@@ -100,6 +118,14 @@ struct InputEvent {
             buf[3] = static_cast<uint8_t>(vk_code & 0xFF);
             buf[4] = static_cast<uint8_t>((vk_code >> 8) & 0xFF);
             break;
+        case InputEventType::Text: {
+            const size_t n = text.size() < MAX_TEXT ? text.size() : MAX_TEXT;
+            buf.resize(1 + 2 + n);
+            buf[1] = static_cast<uint8_t>(n & 0xFF);
+            buf[2] = static_cast<uint8_t>((n >> 8) & 0xFF);
+            std::memcpy(buf.data() + 3, text.data(), n);
+            break;
+        }
         }
         return buf;
     }
@@ -136,9 +162,35 @@ struct InputEvent {
             out.scan_code = static_cast<uint16_t>(data[1] | (data[2] << 8));
             out.vk_code = static_cast<uint16_t>(data[3] | (data[4] << 8));
             return true;
+        case InputEventType::Text: {
+            if (len < 3) return false;
+            const size_t n = static_cast<size_t>(data[1] | (data[2] << 8));
+            if (n == 0 || n > MAX_TEXT || len < 3 + n) return false;
+            out.text.assign(reinterpret_cast<const char*>(data + 3), n);
+            return true;
+        }
         }
         return false;
     }
 };
+
+// Split UTF-8 text into pieces of at most `max_bytes`, never inside a
+// multi-byte character (VIV-161).
+inline std::vector<std::string> split_text(const std::string& utf8,
+                                           size_t max_bytes = InputEvent::MAX_TEXT) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < utf8.size()) {
+        size_t end = i + max_bytes < utf8.size() ? i + max_bytes : utf8.size();
+        // Back off continuation bytes (10xxxxxx) so the cut lands on a lead byte.
+        while (end < utf8.size() && end > i
+               && (static_cast<unsigned char>(utf8[end]) & 0xC0) == 0x80)
+            --end;
+        if (end == i) end = i + 1;   // malformed run; never loop forever
+        out.push_back(utf8.substr(i, end - i));
+        i = end;
+    }
+    return out;
+}
 
 } // namespace vivora::protocol

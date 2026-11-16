@@ -101,9 +101,42 @@ void test_text() {
           && tap[1].type == InputEventType::KeyUp && tap[1].scan_code == 0x0E);
 }
 
+// VIV-161: the Text input event on the wire, and splitting long text.
+void test_text_event_wire() {
+    protocol::InputEvent t;
+    t.type = InputEventType::Text;
+    t.text = "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xF0\x9F\x91\x8B";   // "Привет 👋"
+    const auto wire = t.serialize();
+    CHECK(wire.size() == 3 + t.text.size());
+    protocol::InputEvent r;
+    CHECK(protocol::InputEvent::deserialize(wire.data(), wire.size(), r));
+    CHECK(r.type == InputEventType::Text && r.text == t.text);
+    CHECK(!protocol::InputEvent::deserialize(wire.data(), wire.size() - 1, r));   // truncated
+    const uint8_t empty[] = {0x07, 0, 0};
+    CHECK(!protocol::InputEvent::deserialize(empty, sizeof(empty), r));            // nothing to type
+    const uint8_t huge[] = {0x07, 0xFF, 0xFF};
+    CHECK(!protocol::InputEvent::deserialize(huge, sizeof(huge), r));              // over MAX_TEXT
+
+    // Splitting never cuts a character: 300 two-byte letters at 512 bytes.
+    std::string cyr;
+    for (int i = 0; i < 300; ++i) cyr += "\xD0\xB6";
+    const auto parts = protocol::split_text(cyr);
+    CHECK(parts.size() == 2);
+    CHECK(parts[0].size() == 512 && parts[1].size() == 88);
+    std::string joined;
+    for (const auto& p : parts) joined += p;
+    CHECK(joined == cyr);
+    // A four-byte emoji straddling the limit moves whole to the next piece.
+    const std::string e = std::string(510, 'a') + "\xF0\x9F\x91\x8B";
+    const auto ep = protocol::split_text(e);
+    CHECK(ep.size() == 2 && ep[0].size() == 510 && ep[1] == "\xF0\x9F\x91\x8B");
+    CHECK(protocol::split_text("").empty());
+}
+
 } // namespace
 
 int main() {
+    test_text_event_wire();
     test_letterbox();
     test_zoom();
     test_scroll();

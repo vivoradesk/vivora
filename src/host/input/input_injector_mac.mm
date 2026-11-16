@@ -190,10 +190,59 @@ public:
             handle_key(event.scan_code, event.vk_code,
                        event.type == protocol::InputEventType::KeyDown);
             break;
+        case protocol::InputEventType::Text:
+            type_text(event.text);
+            break;
         }
     }
 
+    bool supports_text() const override { return true; }
+
 private:
+    // VIV-161: type characters regardless of the active input source.  A
+    // keyboard event carrying a Unicode string is delivered to the focused
+    // app as that text.  Newlines become a Return key press.  Done in chunks
+    // of up to 20 UTF-16 units, the most one event is documented to carry.
+    void type_text(const std::string& utf8) {
+        NSString* s = [[NSString alloc] initWithBytes:utf8.data() length:utf8.size()
+                                             encoding:NSUTF8StringEncoding];
+        if (!s) return;
+        const NSUInteger len = s.length;
+        std::vector<UniChar> units(len);
+        [s getCharacters:units.data() range:NSMakeRange(0, len)];
+        size_t i = 0;
+        while (i < units.size()) {
+            if (units[i] == '\n' || units[i] == '\r') {
+                post_key(0x24, true);    // kVK_Return
+                post_key(0x24, false);
+                ++i;
+                continue;
+            }
+            size_t n = 0;
+            while (i + n < units.size() && n < 20 && units[i + n] != '\n' && units[i + n] != '\r')
+                ++n;
+            // Never split a surrogate pair across two events.
+            if (i + n < units.size() && n > 0 && CFStringIsSurrogateHighCharacter(units[i + n - 1]))
+                --n;
+            if (n == 0) n = 1;
+            for (int up = 0; up < 2; ++up) {
+                CGEventRef e = CGEventCreateKeyboardEvent(nullptr, 0, up == 0);
+                if (!e) return;
+                CGEventKeyboardSetUnicodeString(e, n, units.data() + i);
+                CGEventPost(kCGHIDEventTap, e);
+                CFRelease(e);
+            }
+            i += n;
+        }
+    }
+
+    static void post_key(CGKeyCode code, bool down) {
+        CGEventRef e = CGEventCreateKeyboardEvent(nullptr, code, down);
+        if (!e) return;
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+    }
+
     void handle_mouse_move(float x_norm, float y_norm) {
         last_mouse_x_ = x_norm * static_cast<float>(screen_w_);
         last_mouse_y_ = y_norm * static_cast<float>(screen_h_);

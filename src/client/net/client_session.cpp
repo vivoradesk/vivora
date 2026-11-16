@@ -1106,6 +1106,8 @@ void ClientSession::handle_control(const uint8_t* payload, size_t len) {
     if (inner_len < static_cast<int>(sizeof(HELLO_ACK))) return;
     if (std::memcmp(inner, HELLO_ACK, sizeof(HELLO_ACK)) != 0) return;
 
+    host_features_ = inner_len >= static_cast<int>(sizeof(HELLO_ACK)) + 2
+                         ? inner[sizeof(HELLO_ACK) + 1] : 0;   // VIV-161
     if (inner_len >= static_cast<int>(sizeof(HELLO_ACK)) + 1) {
         uint8_t codec_byte = inner[sizeof(HELLO_ACK)];
         host_codec_ = (codec_byte == static_cast<uint8_t>(VideoCodec::H264))
