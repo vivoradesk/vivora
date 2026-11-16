@@ -10,6 +10,13 @@ cmake_minimum_required(VERSION 3.20)
 # iOS (VIV-37, viewer only): 17 for the same reason -- the layer's
 # sampleBufferRenderer is iOS 17+.  Configure with -DCMAKE_SYSTEM_NAME=iOS
 # (see ios/README.md); everything but the viewer is left out there.
+# Android (VIV-38, viewer only) is configured by Gradle through the NDK
+# toolchain (android/app/build.gradle.kts); only the viewer library is built.
+if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set(VIVORA_ANDROID ON)
+else()
+    set(VIVORA_ANDROID OFF)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(VIVORA_IOS ON)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "17.0" CACHE STRING "Minimum iOS version")
@@ -33,6 +40,8 @@ if(WIN32)
     set(VIVORA_PLATFORM_TAG "windows-x64")
 elseif(VIVORA_IOS)
     set(VIVORA_PLATFORM_TAG "ios")
+elseif(VIVORA_ANDROID)
+    set(VIVORA_PLATFORM_TAG "android")
 elseif(APPLE)
     set(VIVORA_PLATFORM_TAG "macos-universal")
 elseif(UNIX)
@@ -88,6 +97,8 @@ option(VIVORA_BUILD_APP   "Build the Qt GUI/CLI application" ON)
 # Platform detection
 if(WIN32)
     add_compile_definitions(VIVORA_WINDOWS)
+elseif(VIVORA_ANDROID)
+    add_compile_definitions(VIVORA_ANDROID)
 elseif(UNIX AND NOT APPLE)
     add_compile_definitions(VIVORA_LINUX)
 elseif(VIVORA_IOS)
@@ -98,7 +109,7 @@ endif()
 
 # iOS builds the viewer app and nothing else: no Qt GUI, no servers, and
 # the tests are run on the desktop platforms.
-if(VIVORA_IOS)
+if(VIVORA_IOS OR VIVORA_ANDROID)
     set(VIVORA_BUILD_APP OFF CACHE BOOL "" FORCE)
     set(VIVORA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 endif()
@@ -123,8 +134,13 @@ if(VIVORA_BUILD_APP)
 endif()
 
 # Standalone rendezvous + relay servers (no Qt, no media — just signalling).
-if(NOT VIVORA_IOS)
+if(NOT VIVORA_IOS AND NOT VIVORA_ANDROID)
     add_subdirectory(src/relay)
+endif()
+
+# Android viewer library (VIV-38); the app around it is built by Gradle.
+if(VIVORA_ANDROID)
+    add_subdirectory(android/app/src/main/cpp)
 endif()
 
 # iOS viewer app (VIV-37).

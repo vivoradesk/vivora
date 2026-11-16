@@ -593,6 +593,8 @@ bool ViewLoopState::iter_threaded() {
                       "MF HW"
 #elif defined(VIVORA_MACOS) || defined(VIVORA_IOS)
                       "VTB HW"
+#elif defined(VIVORA_ANDROID)
+                      "MediaCodec"
 #else
                       "?"
 #endif
@@ -1201,6 +1203,8 @@ bool ViewLoopState::iter() {
                       "MF HW"
 #elif defined(VIVORA_MACOS) || defined(VIVORA_IOS)
                       "VTB HW"
+#elif defined(VIVORA_ANDROID)
+                      "MediaCodec"
 #else
                       "?"
 #endif

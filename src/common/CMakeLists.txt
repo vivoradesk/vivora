@@ -40,7 +40,11 @@ else()
     target_sources(vivora_common PRIVATE net/posix_socket.cpp)
 endif()
 
-if(UNIX AND NOT APPLE)
+if(VIVORA_ANDROID)
+    # Viewer only: AAudio playback, logcat for the log.
+    target_sources(vivora_common PRIVATE audio/android_audio_output.cpp)
+    target_link_libraries(vivora_common PUBLIC aaudio log)
+elseif(UNIX AND NOT APPLE)
     # Linux audio: PulseAudio output + loopback capture (PipeWire's
     # pulse-shim resolves both transparently on PW-based distros).
     # libpulse-simple: pa_simple playback sink; libpulse: async threaded

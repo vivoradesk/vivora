@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrii Myronov
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-#if defined(VIVORA_MACOS) || defined(VIVORA_LINUX) || defined(VIVORA_IOS)
+#if defined(VIVORA_MACOS) || defined(VIVORA_LINUX) || defined(VIVORA_IOS) || defined(VIVORA_ANDROID)
 
 #include "common/net/posix_socket.h"
 #include "common/utils/log.h"

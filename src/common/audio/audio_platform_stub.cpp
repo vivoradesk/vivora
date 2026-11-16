@@ -19,7 +19,7 @@ std::unique_ptr<AudioCapture> create_default_loopback_capture() {
     return nullptr;
 }
 
-#if !defined(VIVORA_IOS)
+#if !defined(VIVORA_IOS) && !defined(VIVORA_ANDROID)
 std::unique_ptr<AudioOutput> create_default_audio_output() {
     return nullptr;
 }
