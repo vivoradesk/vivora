@@ -79,6 +79,7 @@ public:
     // host_loop knows to drain).  re_encode_last() re-encodes the most
     // recent capture buffer for static-screen heartbeat.
     bool capture_and_encode(uint64_t& pts_us, bool& content_changed, bool force) override;
+    double last_encode_ms() const override { return last_encode_ms_; }
     bool re_encode_last(uint64_t pts_us) override;
     bool get_encoded_packet(EncodedPacketView& out) override;
 
@@ -140,7 +141,9 @@ private:
     struct QueuedPacket {
         vivora::host::ILinuxEncoder::Packet pkt;
         bool heartbeat = false;
+        double encode_ms = -1.0;   // time inside the encoder for this frame (VIV-136)
     };
+    double last_encode_ms_ = -1.0;   // host_loop thread, under enc_mu_
     std::mutex enc_mu_;
     std::queue<QueuedPacket> queued_pkts_;
 

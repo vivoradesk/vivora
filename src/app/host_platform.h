@@ -97,6 +97,13 @@ struct HostPlatform {
     // separately, so they are measured separately.  0 if unmeasured.
     virtual double last_capture_ms() const { return 0.0; }
 
+    // Encode time of the frame the last capture_and_encode() returned, in
+    // milliseconds, for platforms where that call does not do the encode
+    // itself and its wall time would mean something else (VIV-136: on Linux
+    // it only waits on the PipeWire thread's mutex).  Negative = not
+    // measured here; host_loop then uses the call's wall time as before.
+    virtual double last_encode_ms() const { return -1.0; }
+
     virtual bool capture_and_encode(uint64_t& pts_us,
                                     bool& content_changed,
                                     bool force) = 0;
