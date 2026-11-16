@@ -681,6 +681,13 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
         return;
     }
 
+    if (!client->confirmed) {
+        client->confirmed = true;
+        drop_stale_sessions(sender);
+        client = find_client(sender);   // the map changed; re-find to be safe
+        if (!client) return;
+    }
+
     auto h = protocol::PacketHeader::deserialize(opened);
     const uint8_t* payload     = opened + protocol::PacketHeader::WIRE_SIZE;
     const size_t   payload_len = opened_len - protocol::PacketHeader::WIRE_SIZE;
@@ -874,11 +881,19 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // Preserve an existing approval when the SAME viewer (matching static
     // key) re-handshakes (VIV-92) — a dropped-msg2 retry or a replay must not
     // bounce an already-approved, streaming session back to a Pending prompt.
+    // VIV-107: also from another address -- the same viewer reconnecting from
+    // a new UDP port (or NAT rebinding) is authenticated by the same static
+    // key, so it keeps its approval and grant rather than prompting again.
     bool prior_approved = false;
-    if (ClientInfo* existing = find_client(sender)) {
-        if (existing->approved && existing->has_static_pubkey && have_client_pubkey
-            && std::memcmp(existing->static_pubkey, client_pubkey, 32) == 0) {
-            prior_approved = true;
+    CapabilityGrant prior_grant{};
+    if (have_client_pubkey) {
+        for (const auto& [addr, existing] : clients_) {
+            if (existing.approved && existing.has_static_pubkey
+                && std::memcmp(existing.static_pubkey, client_pubkey, 32) == 0) {
+                prior_approved = true;
+                prior_grant = existing.grant;
+                if (addr.ip == sender.ip && addr.port == sender.port) break;   // exact match wins
+            }
         }
     }
 
@@ -1019,6 +1034,7 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // keep it approved and skip the popup (VIV-92).
     if (!approval_gate_ || dev_auto || prior_approved) {
         client.approved = true;
+        if (prior_approved) client.grant = prior_grant;
         // VIV-65: honour the audio grant here too.  For a CLI/dev host with
         // no gate the grant defaults to audio=true; on a prior_approved
         // re-handshake client.grant carries the previously chosen value, so
@@ -1458,6 +1474,52 @@ void HostSession::disconnect_client_by_pubkey(const std::string& pubkey_hex) {
         if (clients_.empty() && state_ == SessionState::Connected)
             state_ = SessionState::Disconnected;
         return;   // static keys are unique per client
+    }
+}
+
+size_t HostSession::viewer_count() const {
+    size_t n = 0;
+    for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+        bool seen = false;
+        if (it->second.has_static_pubkey) {
+            for (auto jt = clients_.begin(); jt != it; ++jt) {
+                if (jt->second.has_static_pubkey
+                    && std::memcmp(jt->second.static_pubkey, it->second.static_pubkey, 32) == 0) {
+                    seen = true;
+                    break;
+                }
+            }
+        }
+        if (!seen) ++n;
+    }
+    return n;
+}
+
+void HostSession::drop_stale_sessions(const net::SocketAddr& keep) {
+    auto kit = clients_.find(keep);
+    if (kit == clients_.end() || !kit->second.has_static_pubkey) return;
+    const ClientInfo& kept = kit->second;
+    std::vector<net::SocketAddr> stale;
+    for (const auto& [addr, c] : clients_) {
+        if (addr.ip == keep.ip && addr.port == keep.port) continue;
+        if (c.has_static_pubkey && std::memcmp(c.static_pubkey, kept.static_pubkey, 32) == 0)
+            stale.push_back(addr);
+    }
+    for (const auto& addr : stale) {
+        log::info("HostSession",
+                  "Dropping stale session %u.%u.%u.%u:%u — same viewer now on %u.%u.%u.%u:%u",
+                  (addr.ip >> 0) & 0xFF, (addr.ip >> 8) & 0xFF, (addr.ip >> 16) & 0xFF,
+                  (addr.ip >> 24) & 0xFF, addr.port, (keep.ip >> 0) & 0xFF, (keep.ip >> 8) & 0xFF,
+                  (keep.ip >> 16) & 0xFF, (keep.ip >> 24) & 0xFF, keep.port);
+        auto it = clients_.find(addr);
+        if (it == clients_.end()) continue;
+        // Same teardown as a timeout: the AudioSender entry aliases this
+        // session's cipher, and the gate entry would leave a prompt behind.
+        if (audio_sender_ && it->second.audio_registered)
+            audio_sender_->remove_destination(it->second.audio_dest);
+        if (approval_gate_)
+            approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
+        clients_.erase(it);
     }
 }
 

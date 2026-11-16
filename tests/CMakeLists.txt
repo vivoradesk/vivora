@@ -16,6 +16,11 @@ target_link_libraries(scancode_test PRIVATE vivora_common)
 target_include_directories(scancode_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME scancode_test COMMAND scancode_test)
 
+# LAN candidate ranking (VIV-102), header-only.
+add_executable(lan_rank_test lan_rank_test.cpp)
+target_include_directories(lan_rank_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME lan_rank_test COMMAND lan_rank_test)
+
 add_executable(log_test log_test.cpp)
 target_link_libraries(log_test PRIVATE vivora_common)
 target_include_directories(log_test PRIVATE ${CMAKE_SOURCE_DIR}/src)

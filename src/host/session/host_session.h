@@ -77,6 +77,12 @@ struct ClientInfo {
     uint8_t   static_pubkey[32] = {};
     bool      has_static_pubkey = false;
     TimePoint last_hello_time{};
+    // A sealed packet from this address has decrypted: the viewer is really
+    // talking to us here (VIV-107).  Other sessions with the same static key
+    // are then stale -- a reconnect from a new port, or the losers of a
+    // same-NAT candidate race -- and are dropped at once instead of lingering
+    // until the 5 s timeout, halving the bitrate meanwhile.
+    bool      confirmed = false;
 
     // Where audio packets are sent for this client (client IP + the
     // audio_port the client advertised in its HELLO).  Mirrored into
@@ -244,6 +250,9 @@ public:
     // Aggregate state across all clients.
     SessionState state() const { return state_; }
     size_t client_count() const { return clients_.size(); }
+    // Distinct viewers: sessions sharing a static key count once (VIV-107).
+    // What the bitrate split should divide by.
+    size_t viewer_count() const;
 
     // Seconds since the host last received a mouse / keyboard event from
     // ANY client.  0 if no input has ever been received this session.
@@ -418,6 +427,8 @@ private:
     // encryption layer lives in exactly one place.
     bool send_sealed(ClientInfo& client, const std::vector<uint8_t>& wire);
     void handle_pong(const uint8_t* payload, size_t len, const net::SocketAddr& sender);
+    // VIV-107: drop every other session of the viewer confirmed at `keep`.
+    void drop_stale_sessions(const net::SocketAddr& keep);
     void handle_input(const uint8_t* payload, size_t len);
     void handle_bw_probe_ack(const uint8_t* payload, size_t len, const net::SocketAddr& sender);
     void send_ping(ClientInfo& client);
