@@ -591,7 +591,7 @@ bool ViewLoopState::iter_threaded() {
                       "SW HEVC"
 #elif defined(VIVORA_WINDOWS)
                       "MF HW"
-#elif defined(VIVORA_MACOS)
+#elif defined(VIVORA_MACOS) || defined(VIVORA_IOS)
                       "VTB HW"
 #else
                       "?"
@@ -1199,7 +1199,7 @@ bool ViewLoopState::iter() {
                       "SW HEVC"
 #elif defined(VIVORA_WINDOWS)
                       "MF HW"
-#elif defined(VIVORA_MACOS)
+#elif defined(VIVORA_MACOS) || defined(VIVORA_IOS)
                       "VTB HW"
 #else
                       "?"

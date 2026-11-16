@@ -497,4 +497,123 @@ inline int set1_to_mac_kc(uint16_t set1) {
     }
 }
 
+// USB HID keyboard-page usage -> set 1 (VIV-37).
+//
+// iOS reports hardware keys as HID usages (UIKey.keyCode), so the iOS viewer
+// converts at its edge like every other client.  Usages are positional, the
+// same as set 1, so a non-US keyboard still sends the key it physically has.
+inline uint16_t hid_to_set1(uint16_t usage) {
+    // a..z: HID is alphabetical, set 1 follows the QWERTY rows.
+    static const uint8_t letters[26] = {
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+    };
+    if (usage >= 0x04 && usage <= 0x1D) return letters[usage - 0x04];
+    if (usage >= 0x1E && usage <= 0x27) return static_cast<uint16_t>(usage - 0x1E + 0x02);  // 1..9, 0
+    if (usage >= 0x3A && usage <= 0x43) return static_cast<uint16_t>(usage - 0x3A + 0x3B);  // F1..F10
+    if (usage >= 0x68 && usage <= 0x6F) return static_cast<uint16_t>(usage - 0x68 + 0x64);  // F13..F20
+    switch (usage) {
+        case 0x28: return 0x1C;     // Return
+        case 0x29: return 0x01;     // Escape
+        case 0x2A: return 0x0E;     // Backspace
+        case 0x2B: return 0x0F;     // Tab
+        case 0x2C: return 0x39;     // Space
+        case 0x2D: return 0x0C;     // - _
+        case 0x2E: return 0x0D;     // = +
+        case 0x2F: return 0x1A;     // [ {
+        case 0x30: return 0x1B;     // ] }
+        case 0x31: return 0x2B;     // \ |
+        case 0x32: return 0x2B;     // Non-US # ~ (same key position as \ on ISO)
+        case 0x33: return 0x27;     // ; :
+        case 0x34: return 0x28;     // ' "
+        case 0x35: return 0x29;     // ` ~
+        case 0x36: return 0x33;     // , <
+        case 0x37: return 0x34;     // . >
+        case 0x38: return 0x35;     // / ?
+        case 0x39: return 0x3A;     // Caps Lock
+        case 0x44: return 0x57;     // F11
+        case 0x45: return 0x58;     // F12
+        case 0x46: return 0xE037;   // Print Screen
+        case 0x47: return 0x46;     // Scroll Lock
+        case 0x49: return 0xE052;   // Insert
+        case 0x4A: return 0xE047;   // Home
+        case 0x4B: return 0xE049;   // Page Up
+        case 0x4C: return 0xE053;   // Delete (forward)
+        case 0x4D: return 0xE04F;   // End
+        case 0x4E: return 0xE051;   // Page Down
+        case 0x4F: return 0xE04D;   // Right
+        case 0x50: return 0xE04B;   // Left
+        case 0x51: return 0xE050;   // Down
+        case 0x52: return 0xE048;   // Up
+        case 0x53: return 0x45;     // Num Lock
+        case 0x54: return 0xE035;   // Keypad /
+        case 0x55: return 0x37;     // Keypad *
+        case 0x56: return 0x4A;     // Keypad -
+        case 0x57: return 0x4E;     // Keypad +
+        case 0x58: return 0xE01C;   // Keypad Enter
+        case 0x59: return 0x4F;     // Keypad 1
+        case 0x5A: return 0x50;     // Keypad 2
+        case 0x5B: return 0x51;     // Keypad 3
+        case 0x5C: return 0x4B;     // Keypad 4
+        case 0x5D: return 0x4C;     // Keypad 5
+        case 0x5E: return 0x4D;     // Keypad 6
+        case 0x5F: return 0x47;     // Keypad 7
+        case 0x60: return 0x48;     // Keypad 8
+        case 0x61: return 0x49;     // Keypad 9
+        case 0x62: return 0x52;     // Keypad 0
+        case 0x63: return 0x53;     // Keypad .
+        case 0x64: return 0x56;     // Non-US \ | (the extra ISO key)
+        case 0x65: return 0xE05D;   // Application (menu)
+        case 0x7F: return 0xE020;   // Mute
+        case 0x80: return 0xE030;   // Volume Up
+        case 0x81: return 0xE02E;   // Volume Down
+        case 0x87: return 0x73;     // International1 (Ro)
+        case 0x88: return 0x70;     // International2 (Katakana/Hiragana)
+        case 0x89: return 0x7D;     // International3 (Yen)
+        case 0x8A: return 0x79;     // International4 (Henkan)
+        case 0x8B: return 0x7B;     // International5 (Muhenkan)
+        case 0xE0: return 0x1D;     // Left Ctrl
+        case 0xE1: return 0x2A;     // Left Shift
+        case 0xE2: return 0x38;     // Left Alt / Option
+        case 0xE3: return 0xE05B;   // Left GUI / Command
+        case 0xE4: return 0xE01D;   // Right Ctrl
+        case 0xE5: return 0x36;     // Right Shift
+        case 0xE6: return 0xE038;   // Right Alt / Option
+        case 0xE7: return 0xE05C;   // Right GUI / Command
+        // Pause (0x48) is a three-byte sequence in set 1; left unmapped.
+        default:   return 0;
+    }
+}
+
+// Printable ASCII -> the HID usage that types it on a US layout, plus
+// whether Shift must be held (VIV-37).  For the iOS on-screen keyboard,
+// which hands over characters, not keys: the host's own layout still
+// decides what the key produces, so this is exact only when the host
+// types US English.  Returns 0 for anything without a US key.
+inline uint16_t ascii_to_hid(char c, bool* shift) {
+    *shift = false;
+    if (c >= 'a' && c <= 'z') return static_cast<uint16_t>(0x04 + (c - 'a'));
+    if (c >= 'A' && c <= 'Z') { *shift = true; return static_cast<uint16_t>(0x04 + (c - 'A')); }
+    if (c >= '1' && c <= '9') return static_cast<uint16_t>(0x1E + (c - '1'));
+    if (c == '0') return 0x27;
+    // Unshifted and shifted characters on the same key, in HID order.
+    static const char plain[]   = "-=[]\\;'`,./";
+    static const char shifted[] = "_+{}|:\"~<>?";
+    static const uint8_t keys[] = {0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38};
+    for (int i = 0; i < 11; ++i) {
+        if (c == plain[i]) return keys[i];
+        if (c == shifted[i]) { *shift = true; return keys[i]; }
+    }
+    static const char digit_shift[] = "!@#$%^&*()";   // over 1..9, 0
+    for (int i = 0; i < 10; ++i)
+        if (c == digit_shift[i]) { *shift = true; return static_cast<uint16_t>(0x1E + i); }
+    switch (c) {
+        case ' ':  return 0x2C;
+        case '\n': return 0x28;
+        case '\r': return 0x28;
+        case '\t': return 0x2B;
+        default:   return 0;
+    }
+}
+
 } // namespace vivora::protocol

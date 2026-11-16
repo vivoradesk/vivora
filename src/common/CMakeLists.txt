@@ -55,7 +55,15 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(vivora_common PUBLIC ${PULSE_LIBRARIES})
 endif()
 
-if(APPLE)
+if(VIVORA_IOS)
+    # Viewer only: playback through RemoteIO, no loopback capture.
+    target_sources(vivora_common PRIVATE audio/ios_audio_output.mm)
+    target_link_libraries(vivora_common PUBLIC
+        "-framework Foundation"
+        "-framework AVFoundation"
+        "-framework AudioToolbox"
+    )
+elseif(APPLE)
     target_sources(vivora_common PRIVATE
         audio/mac_audio_capture.mm
         audio/mac_audio_output.mm

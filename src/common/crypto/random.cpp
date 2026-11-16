@@ -8,6 +8,8 @@
 #  include <windows.h>
 #  include <bcrypt.h>
 #  pragma comment(lib, "bcrypt.lib")
+#elif defined(VIVORA_IOS)
+#  include <stdlib.h>
 #elif defined(__APPLE__)
 #  include <sys/random.h>
 #else
@@ -29,6 +31,11 @@ bool random_bytes(uint8_t* out, size_t len) {
     NTSTATUS st = BCryptGenRandom(nullptr, out, static_cast<ULONG>(len),
                                   BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     return st == 0;
+#elif defined(VIVORA_IOS)
+    // The iOS SDK has no getentropy; arc4random_buf is the kernel CSPRNG
+    // there (ChaCha20 seeded from it, reseeded automatically) and cannot fail.
+    ::arc4random_buf(out, len);
+    return true;
 #elif defined(__APPLE__)
     // getentropy is capped at 256 bytes per call on Darwin.
     size_t off = 0;

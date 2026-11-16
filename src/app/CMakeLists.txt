@@ -345,6 +345,8 @@ if(APPLE)
     # macOS client: Cocoa window + AVSampleBufferDisplayLayer
     target_sources(vivora PRIVATE
         ${CMAKE_SOURCE_DIR}/src/client/render/mac_video_view.mm
+        # Annex-B -> CMSampleBuffer, shared with the iOS viewer (VIV-37).
+        ${CMAKE_SOURCE_DIR}/src/client/decode/apple_sample_builder.cpp
     )
     # macOS host: ScreenCaptureKit + VideoToolbox + CGEvent input injection
     target_sources(vivora PRIVATE
