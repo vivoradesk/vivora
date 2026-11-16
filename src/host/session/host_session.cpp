@@ -1380,11 +1380,18 @@ void HostSession::handle_bw_probe_ack(const uint8_t* payload, size_t len,
                     | (static_cast<uint32_t>(payload[5]) << 8)
                     | (static_cast<uint32_t>(payload[6]) << 16)
                     | (static_cast<uint32_t>(payload[7]) << 24);
-    client->probe_bw_bps = bw_bps;
-    client->probe_pending = false;
     uint16_t received = payload[2] | (static_cast<uint16_t>(payload[3]) << 8);
-    log::info("HostSession", "BW probe result: %u kbps (%u/%u received)",
-              bw_bps / 1000, received, BW_PROBE_COUNT);
+    // The receiver reports how fast the train drained through the bottleneck
+    // queue, which is the link rate even when the queue overflowed.  If part
+    // of the train was lost, that rate was not sustainable: scale it by the
+    // share that arrived (VIV-106: "99966 kbps (507/1000)" was half fiction).
+    uint32_t usable = bw_bps;
+    if (received > 0 && received < BW_PROBE_COUNT)
+        usable = static_cast<uint32_t>(static_cast<uint64_t>(bw_bps) * received / BW_PROBE_COUNT);
+    client->probe_bw_bps = usable;
+    client->probe_pending = false;
+    log::info("HostSession", "BW probe result: %u kbps (%u/%u received) -> %u kbps usable",
+              bw_bps / 1000, received, BW_PROBE_COUNT, usable / 1000);
 }
 
 void HostSession::handle_input(const uint8_t* payload, size_t len) {
