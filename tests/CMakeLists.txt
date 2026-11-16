@@ -160,6 +160,8 @@ if(WIN32)
         ${WIN_ENCODER_INCLUDES}
     )
     add_test(NAME transport_test COMMAND transport_test)
+    # 77 = the desktop gave no frames (locked/RDP session): skipped, not failed (VIV-105).
+    set_tests_properties(transport_test PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(decode_test
         decode_test.cpp
