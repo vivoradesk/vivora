@@ -48,20 +48,45 @@ else
     echo "  = system user 'vivora' already exists"
 fi
 
+# Copy src to dst only when the contents differ.  Returns 0 if it copied.
+# Comparing first is what makes a re-run with the same tarball a no-op, and
+# what tells an upgrade apart from it.
+install_if_changed() {
+    local mode="$1" src="$2" dst="$3"
+    if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+        echo "  = $dst (unchanged)"
+        return 1
+    fi
+    install -m "$mode" -o root -g root "$src" "$dst"
+    echo "  + $dst"
+    return 0
+}
+
 install_one() {
-    local name="$1" port="$2"
-    install -m 0755 -o root -g root "$here/bin/$name" "/usr/local/bin/$name"
-    install -m 0644 -o root -g root "$here/systemd/$name.service" "/etc/systemd/system/"
-    echo "  + /usr/local/bin/$name"
-    echo "  + /etc/systemd/system/$name.service"
-    systemctl enable --now "$name" >/dev/null
-    echo "  + $name enabled and started (UDP $port)"
+    local name="$1" port="$2" changed=0
+    install_if_changed 0755 "$here/bin/$name" "/usr/local/bin/$name" && changed=1
+    install_if_changed 0644 "$here/systemd/$name.service" "/etc/systemd/system/$name.service" && changed=1
+    # The unit may be new or edited: systemd must re-read it before it is
+    # enabled or (re)started, or it acts on the old definition.
+    systemctl daemon-reload
+    systemctl enable "$name" >/dev/null 2>&1
+    if systemctl is-active --quiet "$name"; then
+        if [[ $changed -eq 1 ]]; then
+            # An upgrade.  `enable --now` would leave the old process running
+            # the deleted binary until the next reboot.
+            systemctl restart "$name"
+            echo "  + $name restarted on the new version (UDP $port)"
+        else
+            echo "  = $name already running this version (UDP $port)"
+        fi
+    else
+        systemctl start "$name"
+        echo "  + $name enabled and started (UDP $port)"
+    fi
 }
 
 [[ $want_rendezvous -eq 1 ]] && install_one vivora-rendezvous 7000
 [[ $want_relay      -eq 1 ]] && install_one vivora-relay      7100
-
-systemctl daemon-reload
 
 echo
 echo "Done.  Status:"
