@@ -7,6 +7,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
 #include <QSettings>
 #include <QString>
 
@@ -29,9 +30,37 @@ QString quoted_exe_path() {
          + QLatin1Char('"');
 }
 
+// The executable a Run value launches: the first quoted token, or the text
+// up to the first space when unquoted.
+QString exe_of(const QString& cmd) {
+    const QString t = cmd.trimmed();
+    if (t.startsWith(QLatin1Char('"'))) {
+        const int end = t.indexOf(QLatin1Char('"'), 1);
+        return end > 0 ? t.mid(1, end - 1) : t.mid(1);
+    }
+    const int sp = t.indexOf(QLatin1Char(' '));
+    return sp > 0 ? t.left(sp) : t;
+}
+
 } // namespace
 
 bool Autostart::supported() { return true; }
+
+void Autostart::refresh() {
+    QSettings run(QString::fromLatin1(RUN_KEY), QSettings::NativeFormat);
+    const QString registered = exe_of(run.value(QString::fromLatin1(VALUE_NAME)).toString());
+    const QString self = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+    const bool exists = !registered.isEmpty() && QFileInfo::exists(registered);
+    if (shouldClaim(registered, exists, self)) {
+        if (!registered.isEmpty() && !exists)
+            log::info("GUI", "Start-at-login pointed at a missing file (%s) — taking it over",
+                      registered.toUtf8().constData());
+        setEnabled(true);
+    } else {
+        log::info("GUI", "Start-at-login belongs to %s — leaving it to that copy",
+                  registered.toUtf8().constData());
+    }
+}
 
 bool Autostart::enabled() {
     QSettings run(QString::fromLatin1(RUN_KEY), QSettings::NativeFormat);
