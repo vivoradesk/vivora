@@ -190,6 +190,8 @@ public:
             handle_key(event.scan_code, event.vk_code,
                        event.type == protocol::InputEventType::KeyDown);
             break;
+        case protocol::InputEventType::State:
+            break;   // reconciled in HostSession (VIV-97), never injected
         }
     }
 

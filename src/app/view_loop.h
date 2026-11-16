@@ -186,6 +186,20 @@ private:
     int       forced_monitor_ms_   = 5000;
     bool      forced_monitor_sent_ = false;
     // Send the forced switch once the delay has elapsed.  No-op when unset.
+    // VIV-97: what the user holds down right now, reported to the host every
+    // INPUT_STATE_MS while anything is held and INPUT_STATE_TAIL times after
+    // everything is released, so a lost key-up cannot stick on the host.
+    static constexpr int INPUT_STATE_MS = 250;
+    static constexpr int INPUT_STATE_TAIL = 3;
+    std::vector<uint16_t> held_keys_;
+    uint8_t held_buttons_ = 0;
+    int state_tail_ = 0;
+    TimePoint last_state_sent_{};
+    void track_input(const protocol::InputEvent& ev);
+    void maybe_send_input_state();
+    void maybe_test_lost_keyup();
+    int test_keyup_stage_ = 0;
+    TimePoint test_keyup_at_{};
     void maybe_force_monitor(client::ClientSession& session);
 
     // Status-overlay driving (VIV-62): "Connecting…" / "Waiting for host to

@@ -186,6 +186,8 @@ public:
             SendInput(1, &input, sizeof(INPUT));
             break;
         }
+        case protocol::InputEventType::State:
+            break;   // reconciled in HostSession (VIV-97), never injected
         }
     }
 

@@ -17,6 +17,7 @@ enum class InputEventType : uint8_t {
     KeyDown           = 0x04,
     KeyUp             = 0x05,
     MouseMoveRelative = 0x06,
+    State             = 0x08,   // VIV-97: what the viewer is holding down
 };
 
 enum class MouseButton : uint8_t {
@@ -41,6 +42,16 @@ enum class MouseButton : uint8_t {
 //              dy > 0 = scroll up, dy < 0 = scroll down
 //
 // KeyDown/Up:  type(1) | scan_code(2 uint16) | vk_code(2 uint16)        = 5 bytes
+//
+// State:       type(1) | buttons(1) | count(1) | count x key_id(2 LE)
+//              Every key and mouse button the viewer holds right now (VIV-97).
+//              Input is fire-and-forget UDP, so a lost key-up or button-up
+//              used to leave Ctrl or the left button held on the host for
+//              good.  The viewer repeats this while anything is held and a
+//              few times after everything is released; the host releases
+//              whatever it injected that is no longer listed.  It never
+//              presses anything, so a stale State can only release.
+//              buttons: bit (MouseButton - 1).  key_id: see input_key_id().
 
 struct InputEvent {
     InputEventType type;
@@ -60,6 +71,11 @@ struct InputEvent {
     // MouseScroll
     int16_t scroll_dx = 0;
     int16_t scroll_dy = 0;
+
+    // State (VIV-97)
+    static constexpr size_t MAX_HELD_KEYS = 32;
+    uint8_t buttons_held = 0;
+    std::vector<uint16_t> keys_held;
 
     // Key
     uint16_t scan_code = 0;
@@ -92,6 +108,16 @@ struct InputEvent {
             buf[3] = static_cast<uint8_t>(scroll_dy & 0xFF);
             buf[4] = static_cast<uint8_t>((scroll_dy >> 8) & 0xFF);
             break;
+        case InputEventType::State: {
+            const size_t n = keys_held.size() < MAX_HELD_KEYS ? keys_held.size() : MAX_HELD_KEYS;
+            buf.push_back(buttons_held);
+            buf.push_back(static_cast<uint8_t>(n));
+            for (size_t i = 0; i < n; ++i) {
+                buf.push_back(static_cast<uint8_t>(keys_held[i] & 0xFF));
+                buf.push_back(static_cast<uint8_t>((keys_held[i] >> 8) & 0xFF));
+            }
+            break;
+        }
         case InputEventType::KeyDown:
         case InputEventType::KeyUp:
             buf.resize(1 + 4);
@@ -130,6 +156,16 @@ struct InputEvent {
             out.scroll_dx = static_cast<int16_t>(data[1] | (data[2] << 8));
             out.scroll_dy = static_cast<int16_t>(data[3] | (data[4] << 8));
             return true;
+        case InputEventType::State: {
+            if (len < 3) return false;
+            const size_t n = data[2];
+            if (n > MAX_HELD_KEYS || len < 3 + 2 * n) return false;
+            out.buttons_held = data[1];
+            out.keys_held.clear();
+            for (size_t i = 0; i < n; ++i)
+                out.keys_held.push_back(static_cast<uint16_t>(data[3 + 2 * i] | (data[4 + 2 * i] << 8)));
+            return true;
+        }
         case InputEventType::KeyDown:
         case InputEventType::KeyUp:
             if (len < 5) return false;
@@ -140,5 +176,17 @@ struct InputEvent {
         return false;
     }
 };
+
+// One number per physical key for State (VIV-97): the scancode when there is
+// one, else the virtual-key code with the top bit set (peers that send only
+// a vk).  Both ends compute it from the same KeyDown/KeyUp fields.
+inline uint16_t input_key_id(const InputEvent& ev) {
+    return ev.scan_code ? ev.scan_code : static_cast<uint16_t>(0x8000u | (ev.vk_code & 0x7FFFu));
+}
+
+inline uint8_t mouse_button_bit(MouseButton b) {
+    const int i = static_cast<int>(b) - 1;
+    return (i >= 0 && i < 8) ? static_cast<uint8_t>(1u << i) : 0;
+}
 
 } // namespace vivora::protocol

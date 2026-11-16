@@ -311,6 +311,8 @@ public:
             sync();
             break;
         }
+        case protocol::InputEventType::State:
+            break;   // reconciled in HostSession (VIV-97), never injected
         }
     }
 

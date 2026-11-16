@@ -84,6 +84,13 @@ struct ClientInfo {
     // until the 5 s timeout, halving the bitrate meanwhile.
     bool      confirmed = false;
 
+    // What this viewer's input has pressed on the host and not yet released
+    // (VIV-97): key id -> (scan, vk) to replay the release, and a mouse
+    // button bitmask.  Reconciled against the viewer's State reports, and
+    // released in full when the session ends.
+    std::map<uint16_t, std::pair<uint16_t, uint16_t>> keys_down;
+    uint8_t buttons_down = 0;
+
     // Where audio packets are sent for this client (client IP + the
     // audio_port the client advertised in its HELLO).  Mirrored into
     // AudioSender's destination list at handshake completion; we keep
@@ -429,7 +436,9 @@ private:
     void handle_pong(const uint8_t* payload, size_t len, const net::SocketAddr& sender);
     // VIV-107: drop every other session of the viewer confirmed at `keep`.
     void drop_stale_sessions(const net::SocketAddr& keep);
-    void handle_input(const uint8_t* payload, size_t len);
+    void handle_input(ClientInfo& client, const uint8_t* payload, size_t len);
+    // Release everything `client` holds down on the host (VIV-97).
+    void release_held_input(ClientInfo& client, const char* why);
     void handle_bw_probe_ack(const uint8_t* payload, size_t len, const net::SocketAddr& sender);
     void send_ping(ClientInfo& client);
     // Seal + send a single-reason-byte Disconnect to `client` so the viewer

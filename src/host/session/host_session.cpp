@@ -363,6 +363,8 @@ void HostSession::poll() {
                 audio_sender_->remove_destination(it->second.audio_dest);
             }
         }
+        if (auto it = clients_.find(addr); it != clients_.end())
+            release_held_input(it->second, "timed out");
         if (approval_gate_) {
             approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
         }
@@ -705,7 +707,7 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             // (input capability off) — the viewer sees the screen but can't
             // control it.
             if (client && client->approved && client->grant.input) {
-                handle_input(payload, payload_len);
+                handle_input(*client, payload, payload_len);
             }
             break;
         case protocol::PacketType::IdrRequest:
@@ -1403,10 +1405,87 @@ void HostSession::handle_bw_probe_ack(const uint8_t* payload, size_t len,
               bw_bps / 1000, received, BW_PROBE_COUNT);
 }
 
-void HostSession::handle_input(const uint8_t* payload, size_t len) {
-    // Accept input from any connected client.
+void HostSession::release_held_input(ClientInfo& client, const char* why) {
+    if (client.keys_down.empty() && client.buttons_down == 0) return;
+    log::info("HostSession", "Releasing %zu key(s) and button mask 0x%02X held by a viewer (%s)",
+              client.keys_down.size(), client.buttons_down, why);
+    if (input_injector_) {
+        for (const auto& [id, sv] : client.keys_down) {
+            protocol::InputEvent up;
+            up.type = protocol::InputEventType::KeyUp;
+            up.scan_code = sv.first;
+            up.vk_code = sv.second;
+            input_injector_->inject(up);
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (!(client.buttons_down & (1u << i))) continue;
+            protocol::InputEvent up;
+            up.type = protocol::InputEventType::MouseButton;
+            up.button = static_cast<protocol::MouseButton>(i + 1);
+            up.pressed = false;
+            input_injector_->inject(up);
+        }
+    }
+    client.keys_down.clear();
+    client.buttons_down = 0;
+}
+
+void HostSession::handle_input(ClientInfo& client, const uint8_t* payload, size_t len) {
     protocol::InputEvent event;
     if (protocol::InputEvent::deserialize(payload, len, event)) {
+        // VIV-97: track what this viewer holds, and reconcile its reports.
+        switch (event.type) {
+        case protocol::InputEventType::KeyDown:
+            client.keys_down[protocol::input_key_id(event)] = {event.scan_code, event.vk_code};
+            break;
+        case protocol::InputEventType::KeyUp:
+            client.keys_down.erase(protocol::input_key_id(event));
+            break;
+        case protocol::InputEventType::MouseButton:
+            if (event.pressed) client.buttons_down |= protocol::mouse_button_bit(event.button);
+            else client.buttons_down &= static_cast<uint8_t>(~protocol::mouse_button_bit(event.button));
+            break;
+        case protocol::InputEventType::State: {
+            // Release what we hold that the viewer no longer does.  Never
+            // press anything: a late State must not resurrect a key.
+            std::vector<std::pair<uint16_t, uint16_t>> release;
+            for (auto it = client.keys_down.begin(); it != client.keys_down.end();) {
+                if (std::find(event.keys_held.begin(), event.keys_held.end(), it->first)
+                    == event.keys_held.end()) {
+                    release.push_back(it->second);
+                    it = client.keys_down.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            const uint8_t stale_buttons = client.buttons_down & static_cast<uint8_t>(~event.buttons_held);
+            client.buttons_down &= event.buttons_held;
+            if (!release.empty() || stale_buttons)
+                log::warn("HostSession",
+                          "Input resync: releasing %zu key(s), button mask 0x%02X (a key-up was lost)",
+                          release.size(), stale_buttons);
+            if (input_injector_) {
+                for (const auto& [scan, vk] : release) {
+                    protocol::InputEvent up;
+                    up.type = protocol::InputEventType::KeyUp;
+                    up.scan_code = scan;
+                    up.vk_code = vk;
+                    input_injector_->inject(up);
+                }
+                for (int i = 0; i < 8; ++i) {
+                    if (!(stale_buttons & (1u << i))) continue;
+                    protocol::InputEvent up;
+                    up.type = protocol::InputEventType::MouseButton;
+                    up.button = static_cast<protocol::MouseButton>(i + 1);
+                    up.pressed = false;
+                    input_injector_->inject(up);
+                }
+            }
+            return;   // bookkeeping only; not user activity
+        }
+        default:
+            break;
+        }
         if (input_injector_) input_injector_->inject(event);
         // Touch last-input for the idle-timeout feature.  Updated for
         // every event, not just successful injection, because client
@@ -1429,7 +1508,10 @@ void HostSession::disconnect_all_clients(protocol::DisconnectReason reason) {
     // Tell each viewer why while its cipher state is still live.  Without
     // this they only notice on the recv timeout, report nothing useful, and
     // then reconnect straight back into the same condition.
-    for (auto& kv : clients_) send_disconnect(kv.second, reason);
+    for (auto& kv : clients_) {
+        send_disconnect(kv.second, reason);
+        release_held_input(kv.second, "disconnected");
+    }
     clients_.clear();
     state_ = SessionState::Disconnected;
     // Socket stays open — new HELLOs from fresh clients will land in
@@ -1466,6 +1548,7 @@ void HostSession::disconnect_client_by_pubkey(const std::string& pubkey_hex) {
         // not auto-reconnect) instead of waiting ~5s for the recv timeout —
         // sent while the cipher is still live (VIV-52).
         send_disconnect(client, protocol::DisconnectReason::Kicked);
+        release_held_input(client, "kicked");
         if (audio_sender_) audio_sender_->remove_destination(client.audio_dest);
         if (approval_gate_)
             approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
@@ -1513,6 +1596,7 @@ void HostSession::drop_stale_sessions(const net::SocketAddr& keep) {
                   (keep.ip >> 16) & 0xFF, (keep.ip >> 24) & 0xFF, keep.port);
         auto it = clients_.find(addr);
         if (it == clients_.end()) continue;
+        release_held_input(it->second, "stale session");
         // Same teardown as a timeout: the AudioSender entry aliases this
         // session's cipher, and the gate entry would leave a prompt behind.
         if (audio_sender_ && it->second.audio_registered)

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "app/view_loop.h"
+#include <algorithm>
 #include "common/crypto/host_identity.h"
 #include "common/net/socket.h"
 #include "common/protocol/cursor_message.h"
@@ -100,6 +101,74 @@ static bool ftrace() {
         return e && e[0] == '1';
     }();
     return on;
+}
+
+void ViewLoopState::track_input(const protocol::InputEvent& ev) {
+    using protocol::InputEventType;
+    if (ev.type == InputEventType::KeyDown) {
+        const uint16_t id = protocol::input_key_id(ev);
+        if (std::find(held_keys_.begin(), held_keys_.end(), id) == held_keys_.end()
+            && held_keys_.size() < protocol::InputEvent::MAX_HELD_KEYS)
+            held_keys_.push_back(id);
+    } else if (ev.type == InputEventType::KeyUp) {
+        const uint16_t id = protocol::input_key_id(ev);
+        held_keys_.erase(std::remove(held_keys_.begin(), held_keys_.end(), id), held_keys_.end());
+        if (held_keys_.empty() && held_buttons_ == 0) state_tail_ = INPUT_STATE_TAIL;
+    } else if (ev.type == InputEventType::MouseButton) {
+        const uint8_t bit = protocol::mouse_button_bit(ev.button);
+        if (ev.pressed) held_buttons_ |= bit;
+        else held_buttons_ &= static_cast<uint8_t>(~bit);
+        if (held_keys_.empty() && held_buttons_ == 0) state_tail_ = INPUT_STATE_TAIL;
+    }
+}
+
+void ViewLoopState::maybe_send_input_state() {
+    if (session_.state() != client::SessionState::Connected) return;
+    const bool holding = !held_keys_.empty() || held_buttons_ != 0;
+    if (!holding && state_tail_ == 0) return;
+    const auto now = Clock::now();
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_state_sent_).count()
+        < INPUT_STATE_MS)
+        return;
+    last_state_sent_ = now;
+    if (!holding) --state_tail_;
+    protocol::InputEvent st;
+    st.type = protocol::InputEventType::State;
+    st.buttons_held = held_buttons_;
+    st.keys_held = held_keys_;
+    session_.send_input(st);
+}
+
+// Test hook (VIV-97): VIVORA_TEST_LOST_KEYUP=1 presses F24 (a key nothing
+// listens to) and "loses" its release: the viewer forgets it holds it but
+// never sends the KeyUp.  The host must release it from the next State.
+void ViewLoopState::maybe_test_lost_keyup() {
+    // "1": lose the key-up.  "2": never release at all (kill the viewer to
+    // check the host releases on timeout).
+    static const char mode = [] {
+        const char* e = std::getenv("VIVORA_TEST_LOST_KEYUP");
+        return e ? e[0] : '0';
+    }();
+    if ((mode != '1' && mode != '2') || test_keyup_stage_ >= 2 || frames_decoded_ == 0) return;
+    if (mode == '2' && test_keyup_stage_ == 1) return;
+    if (session_.state() != client::SessionState::Connected) return;
+    protocol::InputEvent k;
+    k.scan_code = 0x76;   // F24, set 1
+    k.vk_code = 0x87;     // VK_F24
+    const auto now = Clock::now();
+    if (test_keyup_stage_ == 0) {
+        k.type = protocol::InputEventType::KeyDown;
+        track_input(k);
+        session_.send_input(k);
+        test_keyup_at_ = now;
+        test_keyup_stage_ = 1;
+        log::info("VIEW", "VIVORA_TEST_LOST_KEYUP: F24 down sent");
+    } else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - test_keyup_at_).count() > 1500) {
+        k.type = protocol::InputEventType::KeyUp;
+        track_input(k);   // released here, but the KeyUp is "lost"
+        test_keyup_stage_ = 2;
+        log::info("VIEW", "VIVORA_TEST_LOST_KEYUP: F24 up NOT sent (simulated loss)");
+    }
 }
 
 void ViewLoopState::maybe_force_monitor(client::ClientSession& session) {
@@ -325,6 +394,8 @@ bool ViewLoopState::iter_threaded() {
         session.request_monitor_list();
     }
     maybe_force_monitor(session);
+    maybe_send_input_state();
+    maybe_test_lost_keyup();
 
     // Status overlay before the first frame (VIV-62).
     if (frames_decoded_ == 0) {
@@ -803,6 +874,7 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     // view-only is engaged from the in-stream menu (VIV-74).
     platform.set_input_callback([this](const protocol::InputEvent& ev) {
         if (view_only_.load(std::memory_order_relaxed)) return;
+        track_input(ev);   // VIV-97
         session_.send_input(ev);
     });
 
@@ -943,6 +1015,8 @@ bool ViewLoopState::iter() {
         session.request_monitor_list();
     }
     maybe_force_monitor(session);
+    maybe_send_input_state();
+    maybe_test_lost_keyup();
 
     // Status overlay (VIV-62): before the first frame, tell the user what's
     // happening instead of a blank window.  Cleared once frames flow.
