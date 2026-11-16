@@ -37,7 +37,61 @@ MfDecoder::~MfDecoder() {
         device_manager_->Release();
         device_manager_ = nullptr;
     }
+    for (auto& s : input_slots_) {
+        if (s.buffer) s.buffer->Release();
+        if (s.sample) s.sample->Release();
+        s = {};
+    }
     if (mf_started_) MFShutdown();
+    if (com_inited_ && GetCurrentThreadId() == com_thread_) CoUninitialize();
+}
+
+IMFSample* MfDecoder::acquire_input_sample(const uint8_t* data, size_t len) {
+    // Prefer a free pooled slot: the MFT may still hold a sample it has not
+    // finished with, so a slot is free only when our reference is the last.
+    for (int tries = 0; tries < kInputSlots; ++tries) {
+        InputSlot& s = input_slots_[next_input_slot_];
+        next_input_slot_ = (next_input_slot_ + 1) % kInputSlots;
+        if (s.sample) {
+            s.sample->AddRef();
+            const ULONG refs = s.sample->Release();
+            if (refs != 1) continue;   // still inside the MFT
+        }
+        if (!s.sample || s.capacity < len) {
+            // Grow-only: a keyframe sizes the slot once, P-frames reuse it.
+            if (s.buffer) { s.buffer->Release(); s.buffer = nullptr; }
+            if (s.sample) { s.sample->Release(); s.sample = nullptr; }
+            const DWORD cap = static_cast<DWORD>(len < 64 * 1024 ? 64 * 1024 : len);
+            if (FAILED(MFCreateMemoryBuffer(cap, &s.buffer))) return nullptr;
+            if (FAILED(MFCreateSample(&s.sample))) {
+                s.buffer->Release();
+                s.buffer = nullptr;
+                return nullptr;
+            }
+            s.sample->AddBuffer(s.buffer);
+            s.capacity = cap;
+        }
+        BYTE* p = nullptr;
+        if (FAILED(s.buffer->Lock(&p, nullptr, nullptr))) return nullptr;
+        memcpy(p, data, len);
+        s.buffer->Unlock();
+        s.buffer->SetCurrentLength(static_cast<DWORD>(len));
+        s.sample->AddRef();   // the caller's reference, released after ProcessInput
+        return s.sample;
+    }
+    // Every slot is held by the MFT: fall back to a one-off sample.
+    IMFMediaBuffer* buffer = nullptr;
+    if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(len), &buffer))) return nullptr;
+    BYTE* p = nullptr;
+    if (FAILED(buffer->Lock(&p, nullptr, nullptr))) { buffer->Release(); return nullptr; }
+    memcpy(p, data, len);
+    buffer->Unlock();
+    buffer->SetCurrentLength(static_cast<DWORD>(len));
+    IMFSample* sample = nullptr;
+    if (FAILED(MFCreateSample(&sample))) { buffer->Release(); return nullptr; }
+    sample->AddBuffer(buffer);
+    buffer->Release();
+    return sample;
 }
 
 bool MfDecoder::init(VideoCodec codec, ID3D11Device* device) {
@@ -50,6 +104,12 @@ bool MfDecoder::init(VideoCodec codec, ID3D11Device* device) {
             log::error("DECODE", "CoInitializeEx failed: 0x%08X", hr);
             return false;
         }
+    }
+    // S_OK and S_FALSE both take a reference that must be given back;
+    // RPC_E_CHANGED_MODE does not.
+    if (SUCCEEDED(hr) && !com_inited_) {
+        com_inited_ = true;
+        com_thread_ = GetCurrentThreadId();
     }
 
     hr = MFStartup(MF_VERSION);
@@ -298,24 +358,10 @@ bool MfDecoder::decode(const uint8_t* data, size_t len, uint64_t pts) {
         started_ = true;
     }
 
-    IMFMediaBuffer* buffer = nullptr;
-    HRESULT hr = MFCreateMemoryBuffer(static_cast<DWORD>(len), &buffer);
-    if (FAILED(hr)) return false;
-
-    BYTE* buf_ptr = nullptr;
-    hr = buffer->Lock(&buf_ptr, nullptr, nullptr);
-    if (FAILED(hr)) { buffer->Release(); return false; }
-    memcpy(buf_ptr, data, len);
-    buffer->Unlock();
-    buffer->SetCurrentLength(static_cast<DWORD>(len));
-
-    IMFSample* sample = nullptr;
-    hr = MFCreateSample(&sample);
-    if (FAILED(hr)) { buffer->Release(); return false; }
-
-    sample->AddBuffer(buffer);
+    HRESULT hr = S_OK;
+    IMFSample* sample = acquire_input_sample(data, len);
+    if (!sample) return false;
     sample->SetSampleTime(static_cast<LONGLONG>(pts) * 10);
-    buffer->Release();
 
     if (!seh_process_input(transform_, sample, &hr)) {
         log::error("DECODE", "SEH in ProcessInput — marking decoder dead");
