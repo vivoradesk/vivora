@@ -73,6 +73,8 @@ enum class DisconnectReason : uint8_t {
     // no-reconnect latch work the same way as for the reasons above.
     WrongPassword = 6,  // The unattended-access password was wrong.
     PasswordLocked = 7, // Too many wrong passwords; the host refuses more for now.
+    NoPassword    = 8,  // The host has no access password set, so a password
+                        // handshake cannot open there (VIV-151 follow-up).
 };
 
 // Host → viewer answer to a password handshake that failed (VIV-151).  It
@@ -86,6 +88,10 @@ enum class DisconnectReason : uint8_t {
 enum class AccessReplyCode : uint8_t {
     WrongPassword = 1,
     LockedOut     = 2,
+    // The host has no access password at all.  Without this the host could
+    // only drop the msg1 and the viewer sat on "Connecting..." until its
+    // timeout.  Old viewers reject code 3 in parse() and keep that behaviour.
+    NoPassword    = 3,
 };
 
 struct AccessReply {
@@ -102,7 +108,7 @@ struct AccessReply {
     static bool parse(const uint8_t* p, size_t len, AccessReply& out) {
         if (len != WIRE_SIZE || p[0] != 'V' || p[1] != 'V' || p[2] != 'A' || p[3] != 'U')
             return false;
-        if (p[4] != 1 && p[4] != 2) return false;
+        if (p[4] < 1 || p[4] > 3) return false;
         out.code = static_cast<AccessReplyCode>(p[4]);
         out.retry_after_s = static_cast<uint16_t>(p[5] | (p[6] << 8));
         return true;

@@ -147,6 +147,8 @@ const char* ClientSession::disconnect_status_text() const {
             return "Wrong password";
         case protocol::DisconnectReason::PasswordLocked:
             return "Too many wrong passwords. Try again later";
+        case protocol::DisconnectReason::NoPassword:
+            return "This computer has no access password. Connect without one to ask the person there to accept";
         default:
             return "Disconnected by host";
     }
@@ -1133,12 +1135,16 @@ void ClientSession::handle_control(const uint8_t* payload, size_t len) {
     if (protocol::AccessReply::parse(payload, len, access)) {
         if (!access_psk()) return;
         const bool locked = access.code == protocol::AccessReplyCode::LockedOut;
+        const bool none   = access.code == protocol::AccessReplyCode::NoPassword;
         disconnect_reason_ = locked ? protocol::DisconnectReason::PasswordLocked
+                           : none   ? protocol::DisconnectReason::NoPassword
                                     : protocol::DisconnectReason::WrongPassword;
         access_retry_after_s_ = locked ? access.retry_after_s : 0;
         host_disconnected_ = true;
         state_ = SessionState::Disconnected;
-        if (locked)
+        if (none)
+            log::warn("ClientSession", "Host has no access password set");
+        else if (locked)
             log::warn("ClientSession", "Host refused the password: too many attempts, retry in %us",
                       static_cast<unsigned>(access.retry_after_s));
         else

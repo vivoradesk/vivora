@@ -602,10 +602,13 @@ bool ViewLoopState::linger_host_disconnect(client::ClientSession& session) {
         // VIV-151: the GUI reopens its password prompt on these.
         const auto r = session.disconnect_reason();
         if (r == protocol::DisconnectReason::WrongPassword
-            || r == protocol::DisconnectReason::PasswordLocked) {
+            || r == protocol::DisconnectReason::PasswordLocked
+            || r == protocol::DisconnectReason::NoPassword) {
             init_error_      = session.disconnect_status_text();
             connect_failure_ = r == protocol::DisconnectReason::WrongPassword
-                ? ConnectFailure::WrongPassword : ConnectFailure::PasswordLocked;
+                ? ConnectFailure::WrongPassword
+                : r == protocol::DisconnectReason::PasswordLocked
+                ? ConnectFailure::PasswordLocked : ConnectFailure::NoPassword;
         }
     }
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
