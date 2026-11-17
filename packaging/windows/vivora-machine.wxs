@@ -94,8 +94,17 @@
     <SetProperty Id="CRASHREPORTS" Value="[CMD_CRASHREPORTS]" After="AppSearch" Sequence="first" Condition="CMD_CRASHREPORTS" />
     <SetProperty Id="STARTATLOGIN" Value="[CMD_STARTATLOGIN]" After="AppSearch" Sequence="first" Condition="CMD_STARTATLOGIN" />
 
-    <!-- Hidden keeps the password out of the verbose install log. -->
+    <!-- Hidden masks the property's own log lines; the value written to
+         the registry is kept out of the log separately (WriteProvisionedPassword). -->
     <Property Id="ACCESSPASSWORD" Secure="yes" Hidden="yes" />
+
+    <!-- "e" instead of the default "o": also replace a file of the SAME
+         version.  The install-service verb copies vivora.exe into this very
+         folder, so an administrator who tried the CLI first and then rolls
+         out the MSI of the same release would otherwise keep the CLI's copy
+         ("Won't Overwrite; Existing file is of an equal version") and run
+         the service from a binary this package never shipped. -->
+    <Property Id="REINSTALLMODE" Value="emus" />
 
     <!-- ── Layout ────────────────────────────────────────────────────── -->
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -140,6 +149,10 @@
                         Stop="both"
                         Remove="both"
                         Wait="yes" />
+        <!-- The folder may predate this package (the install-service verb
+             creates it), and Windows Installer only removes folders it
+             created itself, so name it for removal explicitly. -->
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
       </Component>
       <Component Bitness="always64">
         <File Source="!(bindpath.stage)\LICENSE" KeyPath="yes" />
@@ -203,11 +216,34 @@
                      Name="Provisioned" Type="integer" Value="1" KeyPath="yes">
         <PermissionEx Sddl="D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)" />
       </RegistryValue>
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Vivora\Provisioning"
-                     Name="AccessPassword" Type="string" Value="[ACCESSPASSWORD]">
-        <PermissionEx Sddl="D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)" />
-      </RegistryValue>
     </Component>
+
+    <!-- The password itself is NOT a Registry-table row: Windows Installer
+         logs every RegAddValue with its formatted value, and Hidden on the
+         property does not reach that line, so a verbose log (l*v) carried
+         the password in clear text.  A deferred script action with
+         HideTarget writes it instead; HideTarget also keeps the
+         CustomActionData hand-over out of the log.  It runs after
+         WriteRegistryValues, so the key and its locked-down DACL exist, and
+         before StartServices, so the service finds the value on its first
+         start.  64-bit, so it lands in the 64-bit view the service reads. -->
+    <CustomAction Id="SetWriteProvisionedPassword"
+                  Property="WriteProvisionedPassword"
+                  Value="[ACCESSPASSWORD]"
+                  HideTarget="yes" />
+    <CustomAction Id="WriteProvisionedPassword"
+                  Script="jscript"
+                  Execute="deferred"
+                  Impersonate="no"
+                  HideTarget="yes"
+                  Bitness="always64"
+                  ScriptSourceFile="$(sys.SOURCEFILEDIR)provision_password.js" />
+    <InstallExecuteSequence>
+      <Custom Action="SetWriteProvisionedPassword" Before="WriteProvisionedPassword"
+              Condition="ACCESSPASSWORD AND NOT REMOVE" />
+      <Custom Action="WriteProvisionedPassword" After="WriteRegistryValues"
+              Condition="ACCESSPASSWORD AND NOT REMOVE" />
+    </InstallExecuteSequence>
 
     <!-- ── Tray app at sign-in, for every user ────────────────────────
          Optional (STARTATLOGIN=1): the service does the hosting either way;
