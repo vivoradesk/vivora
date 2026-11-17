@@ -8,6 +8,7 @@
 #include "common/crypto/access_password.h"
 #include "common/crypto/access_throttle.h"
 #include "common/crypto/noise_nk.h"
+#include "common/protocol/packet.h"
 
 #include <cstdio>
 #include <cstring>
@@ -191,7 +192,32 @@ void test_throttle_global() {
 
 } // namespace
 
+// A host without a password answers a password handshake with NoPassword;
+// every code round-trips and anything outside 1..3 is refused.
+void test_access_reply_codes() {
+    using vivora::protocol::AccessReply;
+    using vivora::protocol::AccessReplyCode;
+    for (auto c : {AccessReplyCode::WrongPassword, AccessReplyCode::LockedOut,
+                   AccessReplyCode::NoPassword}) {
+        AccessReply a;
+        a.code = c;
+        a.retry_after_s = 300;
+        uint8_t w[AccessReply::WIRE_SIZE];
+        a.serialize(w);
+        AccessReply b;
+        CHECK(AccessReply::parse(w, sizeof(w), b));
+        CHECK(b.code == c && b.retry_after_s == 300);
+    }
+    uint8_t bad[AccessReply::WIRE_SIZE] = {'V', 'V', 'A', 'U', 4, 0, 0};
+    AccessReply out;
+    CHECK(!AccessReply::parse(bad, sizeof(bad), out));
+    bad[4] = 0;
+    CHECK(!AccessReply::parse(bad, sizeof(bad), out));
+}
+
+
 int main() {
+    test_access_reply_codes();
     test_psk_handshake_completes_and_keys_match();
     test_wrong_psk_rejected_but_viewer_known();
     test_plain_and_psk_do_not_cross();

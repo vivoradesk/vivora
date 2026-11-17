@@ -937,6 +937,23 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
         }
         access_throttle_.record_success(sender.ip);
         via_password = true;
+    } else if (inner_len < 0) {
+        // No password here.  In IKpsk1 the psk is mixed in only after the
+        // static key, so a dummy psk still opens the viewer's static key: if
+        // it does, this was a genuine password attempt and the viewer deserves
+        // to hear why it cannot work, instead of waiting for its timeout.
+        static const uint8_t no_psk[32] = {};
+        auto probe = std::make_unique<crypto::HandshakeStateNK>();
+        uint8_t who[32];
+        if (probe->init_responder(host_identity_, no_psk)
+            && probe->read_message(payload, len, inner, sizeof(inner)) < 0
+            && probe->peer_static_key(who)) {
+            log::info("HostSession", "Password login attempt from %u.%u.%u.%u:%u, but no access password is set",
+                      (sender.ip >> 0) & 0xFF, (sender.ip >> 8) & 0xFF,
+                      (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF, sender.port);
+            send_access_reply(sender, protocol::AccessReplyCode::NoPassword, 0);
+            return;
+        }
     }
     if (inner_len < 0) {
         log::warn("HostSession", "Noise msg1 rejected from %u.%u.%u.%u:%u",

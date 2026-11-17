@@ -116,6 +116,7 @@ public:
         RelayRefused,           // the relay turned our license down (VIV-143)
         WrongPassword,          // the host refused our access password (VIV-151)
         PasswordLocked,         // ...and is refusing more attempts for now
+        NoPassword,             // the host has no access password set
     };
     ConnectFailure connect_failure() const { return connect_failure_; }
 
