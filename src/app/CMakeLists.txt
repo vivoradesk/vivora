@@ -38,6 +38,7 @@ add_executable(vivora
     legacy_cli.cpp
     host_loop.cpp
     view_loop.cpp
+    chat_sound.cpp
 )
 if(WIN32)
     # Build as a /SUBSYSTEM:WINDOWS exe so launching the GUI from

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "app/gui/app_controller.h"
+#include "app/chat_sound.h"
 #include "app/gui/wake_on_lan.h"
 
 #include <QFontDatabase>
@@ -289,12 +290,14 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         if (!hostWorker_->running()) return;
         // VIV-153: chat from viewers.
         if (hostChatBridge_) {
-            for (auto& line : hostChatBridge_->take_inbound()) {
+            auto lines = hostChatBridge_->take_inbound();
+            for (auto& line : lines) {
                 const QString from = QString::fromStdString(line.from);
                 const QString text = QString::fromStdString(line.text);
                 emit hostChatReceived(from, text);
                 if (tray_) tray_->notify(QStringLiteral("Message from %1").arg(from), text);
             }
+            if (!lines.empty()) play_chat_sound(/*with_tray_balloon=*/tray_ != nullptr);
         }
         const int n = hostWorker_->clientCount();
         if (n != clientCount_) {

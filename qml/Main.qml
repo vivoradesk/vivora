@@ -67,14 +67,12 @@ ApplicationWindow {
             window.raise()
             window.requestActivate()
         }
-        // VIV-153: a viewer wrote in the chat.  Show the window and the chat;
-        // the C++ side also raises a tray notification.
+        // VIV-153: a viewer wrote in the chat.  Show the chat window (not
+        // the main one); the C++ side also raises a tray notification.
         function onHostChatReceived(from, text) {
             chatMessages.append({ mine: false, from: from, text: text,
                                   time: Qt.formatTime(new Date(), "HH:mm") })
-            window.show()
-            window.raise()
-            hostChat.open()
+            hostChat.open(false)
         }
         function onSettingsRequested() {
             settingsLoader.section = -1
@@ -733,7 +731,7 @@ ApplicationWindow {
                                     anchors.fill: parent
                                     anchors.margins: -4
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: hostChat.open()
+                                    onClicked: hostChat.open(true)
                                 }
                             }
                         }

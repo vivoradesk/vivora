@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "app/view_loop.h"
+#include "app/chat_sound.h"
 #include "client/render/chat_panel.h"
 #include "common/crypto/host_identity.h"
 #include "common/net/socket.h"
@@ -119,6 +120,7 @@ void ViewLoopState::pump_chat(client::ClientSession& session) {
     open_chat(/*activate=*/false);
     for (const auto& m : msgs)
         chat_panel_->add_message(false, QString::fromStdString(m));
+    play_chat_sound();
 }
 
 uint8_t ViewLoopState::view_only_state(const client::ClientSession& session) const {
