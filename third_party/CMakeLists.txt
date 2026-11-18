@@ -90,10 +90,15 @@ if(VIVORA_BUILD_APP AND VIVORA_CRASH_REPORTING)
     if(MSVC)
         set(SENTRY_BUILD_RUNTIMESTATIC ON CACHE BOOL "" FORCE)   # our /MT CRT
     endif()
+    # DOWNLOAD_EXTRACT_TIMESTAMP only exists from CMake 3.24; older CMake (3.22
+    # on Ubuntu 22.04) reads it as part of URL_HASH and fails to configure.
+    # The policy gives the same behaviour where it exists.
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
     FetchContent_Declare(sentry
         URL      https://github.com/getsentry/sentry-native/releases/download/0.17.6/sentry-native.zip
         URL_HASH SHA256=40B4B70CBADA5BFAE5B73F8267831DD023EC676D9676FB0D890878F31D2B5055
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(sentry)
 endif()
