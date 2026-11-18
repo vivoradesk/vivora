@@ -210,6 +210,10 @@ private:
     // zwp_relative_pointer_v1 + pointer-constraints — separate work.
     bool   relative_mode_ = false;
     bool   host_cursor_visible_ = true;
+    // View-only (VIV-153): no input reaches the host, so keep the local
+    // cursor visible and free -- no relative mode, no pointer grab.
+    bool   view_only_ = false;
+    void   set_view_only(bool on);
     bool   was_relative_on_focus_loss_ = false;
     QPoint saved_global_pos_;
     QPoint last_warp_global_;     // global-space anchor we warp back to
