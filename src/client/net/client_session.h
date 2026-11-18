@@ -308,8 +308,12 @@ public:
     // VIV-153 text chat with the person at the host.  send_chat() returns
     // false when there is no live session to send on; take_chat() pops what
     // the host sent since the last call.  Resends ride poll().
+    struct ChatLine {
+        std::string from;   // empty: the person at the host; else another viewer
+        std::string text;
+    };
     bool send_chat(const std::string& text);
-    std::vector<std::string> take_chat();
+    std::vector<ChatLine> take_chat();
 
 private:
     void send_chat_payload(const std::vector<uint8_t>& payload);
@@ -358,7 +362,7 @@ private:
     uint8_t grant_bits_        = 0xFF;
     // VIV-153 chat state.
     protocol::ChatChannel    chat_;
-    std::vector<std::string> chat_inbox_;
+    std::vector<ChatLine>    chat_inbox_;
     bool    view_only_request_ = false;
     // VIV-112: which codecs this client can decode, advertised to the host in
     // HELLO so it negotiates a codec we can actually play.  Defaults to "both"

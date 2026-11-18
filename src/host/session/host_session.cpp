@@ -750,9 +750,22 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
                         (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF);
                     in.from = ip;
                 }
+                // One conversation for everybody: pass it on to the other
+                // viewers, labelled by the host (never by the sender).
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    Clock::now().time_since_epoch()).count();
+                size_t relayed = 0;
+                for (auto& [addr, other] : clients_) {
+                    if (&other == client) continue;
+                    if (!other.handshake_complete || !other.approved) continue;
+                    const auto p = other.chat.send(text, now_ms, in.from);
+                    if (p.empty()) continue;
+                    send_chat_payload(other, p);
+                    ++relayed;
+                }
                 in.text = std::move(text);
-                log::info("HostSession", "Chat from %s (%zu bytes)",
-                          in.from.c_str(), in.text.size());
+                log::info("HostSession", "Chat from %s (%zu bytes), relayed to %zu viewer(s)",
+                          in.from.c_str(), in.text.size(), relayed);
                 if (chat_inbox_.size() < 256) chat_inbox_.push_back(std::move(in));
             }
             break;

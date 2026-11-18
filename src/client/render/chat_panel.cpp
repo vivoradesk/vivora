@@ -3,15 +3,14 @@
 
 #include "client/render/chat_panel.h"
 
+#include "common/utils/log.h"
+
 #include <QGuiApplication>
-#include <QHBoxLayout>
-#include <QKeyEvent>
-#include <QLineEdit>
-#include <QPushButton>
+#include <QMetaObject>
+#include <QQuickItem>
+#include <QQuickView>
 #include <QScreen>
-#include <QScrollBar>
-#include <QTextBrowser>
-#include <QTime>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace vivora {
@@ -19,47 +18,32 @@ namespace vivora {
 ChatPanel::ChatPanel(QWidget* parent) : QWidget(parent) {
     setWindowFlags(Qt::Tool | Qt::WindowStaysOnTopHint);
     setWindowTitle("Chat");
-    resize(340, 380);
-    setMinimumSize(260, 220);
+    resize(360, 420);
+    setMinimumSize(280, 260);
+    setStyleSheet("background: #1c1e22;");
 
-    setStyleSheet(
-        "QWidget { background: #1c1e22; color: #e6e8ec;"
-        "  font-family: 'Segoe UI','Inter','DejaVu Sans',sans-serif; font-size: 13px; }"
-        "QTextBrowser { background: #15171a; border: 1px solid rgba(255,255,255,0.08);"
-        "  border-radius: 8px; padding: 6px; }"
-        "QLineEdit { background: #15171a; border: 1px solid rgba(255,255,255,0.14);"
-        "  border-radius: 8px; padding: 7px 9px; }"
-        "QLineEdit:focus { border-color: #4a8cff; }"
-        "QPushButton { background: #4a8cff; color: white; border: none;"
-        "  border-radius: 8px; padding: 7px 14px; font-weight: 600; }"
-        "QPushButton:hover { background: #5b98ff; }"
-        "QPushButton:disabled { background: rgba(255,255,255,0.08); color: #6f757f; }");
+    view_ = new QQuickView();
+    view_->setResizeMode(QQuickView::SizeRootObjectToView);
+    view_->setColor(QColor("#1c1e22"));
+    // Lives in the app's QML module (qt_add_qml_module URI Vivora), which
+    // also brings in ChatView.qml beside it.
+    view_->setSource(QUrl(QStringLiteral("qrc:/qt/qml/Vivora/ViewerChat.qml")));
+    if (view_->status() == QQuickView::Error) {
+        for (const auto& e : view_->errors())
+            log::error("Chat", "ViewerChat.qml: %s", e.toString().toUtf8().constData());
+    }
 
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(12, 12, 12, 12);
-    root->setSpacing(8);
+    root->setContentsMargins(0, 0, 0, 0);
+    // The container takes ownership of the view.
+    QWidget* box = QWidget::createWindowContainer(view_, this);
+    box->setFocusPolicy(Qt::StrongFocus);
+    root->addWidget(box);
 
-    history_ = new QTextBrowser(this);
-    history_->setOpenLinks(false);
-    history_->setFocusPolicy(Qt::NoFocus);
-    root->addWidget(history_, 1);
-
-    auto* row = new QHBoxLayout();
-    row->setSpacing(8);
-    input_ = new QLineEdit(this);
-    input_->setPlaceholderText("Message");
-    input_->setMaxLength(1000);
-    send_ = new QPushButton("Send", this);
-    send_->setCursor(Qt::PointingHandCursor);
-    send_->setEnabled(false);
-    row->addWidget(input_, 1);
-    row->addWidget(send_);
-    root->addLayout(row);
-
-    connect(input_, &QLineEdit::textChanged, this,
-            [this](const QString& t) { send_->setEnabled(!t.trimmed().isEmpty()); });
-    connect(input_, &QLineEdit::returnPressed, this, &ChatPanel::submit);
-    connect(send_, &QPushButton::clicked, this, &ChatPanel::submit);
+    if (QQuickItem* item = view_->rootObject()) {
+        connect(item, SIGNAL(sendRequested(QString)), this, SLOT(onQmlSend(QString)));
+        connect(item, SIGNAL(closeRequested()), this, SLOT(hide()));
+    }
 }
 
 void ChatPanel::set_peer(const QString& peer) {
@@ -67,27 +51,26 @@ void ChatPanel::set_peer(const QString& peer) {
                                   : QStringLiteral("Chat with %1").arg(peer));
 }
 
-void ChatPanel::submit() {
-    const QString text = input_->text().trimmed();
-    if (text.isEmpty()) return;
-    input_->clear();
-    emit sendRequested(text);
+void ChatPanel::onQmlSend(const QString& text) {
+    if (text.trimmed().isEmpty()) return;
+    if (QQuickItem* item = view_->rootObject())
+        QMetaObject::invokeMethod(item, "clearInput");
+    emit sendRequested(text.trimmed());
 }
 
-void ChatPanel::add_message(bool mine, const QString& text) {
-    const QString who  = mine ? QStringLiteral("You") : QStringLiteral("Host");
-    const QString col  = mine ? QStringLiteral("#7fb0ff") : QStringLiteral("#3ddc84");
-    const QString time = QTime::currentTime().toString("HH:mm");
-    history_->append(QStringLiteral(
-        "<div><span style='color:%1;font-weight:600'>%2</span>"
-        " <span style='color:#6f757f;font-size:11px'>%3</span><br>%4</div>")
-        .arg(col, who, time, text.toHtmlEscaped().replace('\n', "<br>")));
-    history_->verticalScrollBar()->setValue(history_->verticalScrollBar()->maximum());
+void ChatPanel::add_message(const QString& from, bool mine, const QString& text) {
+    QQuickItem* item = view_->rootObject();
+    if (!item) return;
+    const QString who = mine ? QString()
+                      : from.isEmpty() ? QStringLiteral("Host") : from;
+    QMetaObject::invokeMethod(item, "addMessage",
+                              Q_ARG(QVariant, who), Q_ARG(QVariant, mine),
+                              Q_ARG(QVariant, text));
 }
 
 void ChatPanel::add_note(const QString& text) {
-    history_->append(QStringLiteral("<div style='color:#6f757f'><i>%1</i></div>")
-                         .arg(text.toHtmlEscaped()));
+    if (QQuickItem* item = view_->rootObject())
+        QMetaObject::invokeMethod(item, "addNote", Q_ARG(QVariant, text));
 }
 
 void ChatPanel::show_near(QWidget* anchor, bool activate) {
@@ -109,13 +92,10 @@ void ChatPanel::show_near(QWidget* anchor, bool activate) {
     raise();
     if (activate) {
         activateWindow();
-        input_->setFocus(Qt::OtherFocusReason);
+        view_->requestActivate();
+        if (QQuickItem* item = view_->rootObject())
+            QMetaObject::invokeMethod(item, "focusInput");
     }
-}
-
-void ChatPanel::keyPressEvent(QKeyEvent* e) {
-    if (e->key() == Qt::Key_Escape) { hide(); return; }
-    QWidget::keyPressEvent(e);
 }
 
 } // namespace vivora

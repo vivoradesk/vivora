@@ -104,7 +104,7 @@ void ViewLoopState::open_chat(bool activate) {
         QObject::connect(chat_panel_.get(), &ChatPanel::sendRequested,
                          [this](const QString& text) {
             if (session_.send_chat(text.toStdString()))
-                chat_panel_->add_message(true, text);
+                chat_panel_->add_message(QString(), true, text);
             else
                 chat_panel_->add_note("Not connected. The message was not sent.");
         });
@@ -119,7 +119,8 @@ void ViewLoopState::pump_chat(client::ClientSession& session) {
     // viewer may be mid-typing on the remote machine.
     open_chat(/*activate=*/false);
     for (const auto& m : msgs)
-        chat_panel_->add_message(false, QString::fromStdString(m));
+        chat_panel_->add_message(QString::fromStdString(m.from), false,
+                                 QString::fromStdString(m.text));
     play_chat_sound();
 }
 

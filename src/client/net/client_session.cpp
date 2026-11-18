@@ -1043,14 +1043,16 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
             }
             break;
         case protocol::PacketType::Chat: {
-            // VIV-153: a message from the person at the host, or an ack.
+            // VIV-153: a message from the person at the host, one the host
+            // relayed from another viewer, or an ack.
             std::vector<uint8_t> reply;
-            std::string text;
-            const bool fresh = chat_.receive(payload, payload_len, reply, text);
+            ChatLine line;
+            const bool fresh = chat_.receive(payload, payload_len, reply, line.text, &line.from);
             if (!reply.empty()) send_chat_payload(reply);
             if (fresh) {
-                log::info("ClientSession", "Chat from host (%zu bytes)", text.size());
-                if (chat_inbox_.size() < 256) chat_inbox_.push_back(std::move(text));
+                log::info("ClientSession", "Chat from %s (%zu bytes)",
+                          line.from.empty() ? "host" : "another viewer", line.text.size());
+                if (chat_inbox_.size() < 256) chat_inbox_.push_back(std::move(line));
             }
             break;
         }
@@ -1507,8 +1509,8 @@ bool ClientSession::send_chat(const std::string& text) {
     return true;
 }
 
-std::vector<std::string> ClientSession::take_chat() {
-    std::vector<std::string> out;
+std::vector<ClientSession::ChatLine> ClientSession::take_chat() {
+    std::vector<ChatLine> out;
     out.swap(chat_inbox_);
     return out;
 }

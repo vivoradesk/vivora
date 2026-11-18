@@ -213,6 +213,8 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/RelayProDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RemoveDeviceDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/HostChatDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/ChatView.qml
+        ${CMAKE_SOURCE_DIR}/qml/ViewerChat.qml
         ${CMAKE_SOURCE_DIR}/qml/ScreenRecordingPermissionDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDeviceRow.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDialog.qml

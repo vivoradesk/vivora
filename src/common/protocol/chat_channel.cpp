@@ -25,24 +25,38 @@ std::string ChatChannel::truncate_utf8(const std::string& text, size_t max) {
     return text.substr(0, cut);
 }
 
-std::vector<uint8_t> ChatChannel::make_payload(Kind kind, uint32_t id,
-                                               const std::string& text) {
-    std::vector<uint8_t> p;
-    p.reserve(5 + text.size());
-    p.push_back(static_cast<uint8_t>(kind));
+static void put_header(std::vector<uint8_t>& p, uint8_t kind, uint32_t id) {
+    p.push_back(kind);
     p.push_back(static_cast<uint8_t>(id));
     p.push_back(static_cast<uint8_t>(id >> 8));
     p.push_back(static_cast<uint8_t>(id >> 16));
     p.push_back(static_cast<uint8_t>(id >> 24));
+}
+
+std::vector<uint8_t> ChatChannel::make_ack(uint32_t id) {
+    std::vector<uint8_t> p;
+    p.reserve(5);
+    put_header(p, KIND_ACK, id);
+    return p;
+}
+
+std::vector<uint8_t> ChatChannel::make_message(uint32_t id, const std::string& from,
+                                               const std::string& text) {
+    std::vector<uint8_t> p;
+    p.reserve(6 + from.size() + text.size());
+    put_header(p, KIND_MESSAGE, id);
+    p.push_back(static_cast<uint8_t>(from.size()));
+    p.insert(p.end(), from.begin(), from.end());
     p.insert(p.end(), text.begin(), text.end());
     return p;
 }
 
-std::vector<uint8_t> ChatChannel::send(const std::string& text, int64_t now_ms) {
+std::vector<uint8_t> ChatChannel::send(const std::string& text, int64_t now_ms,
+                                       const std::string& from) {
     const std::string body = truncate_utf8(text, MAX_TEXT);
     if (body.empty()) return {};
     const uint32_t id = next_id_++;
-    auto payload = make_payload(KIND_MESSAGE, id, body);
+    auto payload = make_message(id, truncate_utf8(from, MAX_FROM), body);
     if (pending_.size() >= MAX_PENDING) {
         pending_.pop_front();
         ++dropped_;
@@ -56,7 +70,8 @@ bool ChatChannel::seen(uint32_t id) const {
 }
 
 bool ChatChannel::receive(const uint8_t* data, size_t len,
-                          std::vector<uint8_t>& reply, std::string& text) {
+                          std::vector<uint8_t>& reply, std::string& text,
+                          std::string* from) {
     reply.clear();
     if (!data || len < 5) return false;
     const uint32_t id = static_cast<uint32_t>(data[1])
@@ -70,14 +85,21 @@ bool ChatChannel::receive(const uint8_t* data, size_t len,
                            pending_.end());
             return false;
         case KIND_MESSAGE: {
+            if (len < 6) return false;
+            const size_t from_len = data[5];
+            if (from_len > MAX_FROM || 6 + from_len > len) return false;
             // Always ack, even a repeat: the repeat means our ack was lost.
-            reply = make_payload(KIND_ACK, id, std::string());
+            reply = make_ack(id);
             if (seen(id)) return false;
             recent_ids_.push_back(id);
             if (recent_ids_.size() > DEDUP_IDS) recent_ids_.pop_front();
-            const size_t n = std::min(len - 5, MAX_TEXT);
-            text = truncate_utf8(std::string(reinterpret_cast<const char*>(data + 5),
-                                             len - 5), n);
+            const char*  body     = reinterpret_cast<const char*>(data + 6 + from_len);
+            const size_t body_len = len - 6 - from_len;
+            text = truncate_utf8(std::string(body, body_len), MAX_TEXT);
+            if (from) {
+                *from = truncate_utf8(
+                    std::string(reinterpret_cast<const char*>(data + 6), from_len), MAX_FROM);
+            }
             return !text.empty();
         }
         default:

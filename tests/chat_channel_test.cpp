@@ -90,8 +90,38 @@ static void test_garbage() {
     const uint8_t bad_kind[6] = {9, 0, 0, 0, 0, 'x'};
     CHECK(!b.receive(bad_kind, sizeof(bad_kind), ack, text));
     CHECK(ack.empty());
-    const uint8_t empty_msg[5] = {ChatChannel::KIND_MESSAGE, 1, 0, 0, 0};
+    const uint8_t empty_msg[6] = {ChatChannel::KIND_MESSAGE, 1, 0, 0, 0, 0};
     CHECK(!b.receive(empty_msg, sizeof(empty_msg), ack, text));
+    // from_len pointing past the end of the packet.
+    const uint8_t long_from[8] = {ChatChannel::KIND_MESSAGE, 2, 0, 0, 0, 9, 'a', 'b'};
+    CHECK(!b.receive(long_from, sizeof(long_from), ack, text));
+    CHECK(ack.empty());
+}
+
+static void test_from_label() {
+    ChatChannel host, viewer;
+    std::vector<uint8_t> ack;
+    std::string text, from = "stale";
+
+    // The host's own words: no label.
+    auto p = host.send("hi all", 0);
+    CHECK(viewer.receive(p.data(), p.size(), ack, text, &from));
+    CHECK(text == "hi all");
+    CHECK(from.empty());
+
+    // Relayed from another viewer: labelled, and the text is intact.
+    p = host.send("on it", 0, "office-pc");
+    CHECK(viewer.receive(p.data(), p.size(), ack, text, &from));
+    CHECK(from == "office-pc");
+    CHECK(text == "on it");
+
+    // An over-long label is cut to MAX_FROM on a UTF-8 boundary.
+    std::string big(ChatChannel::MAX_FROM - 1, 'n');
+    big += "\xD0\x96";   // 2-byte letter straddling the limit
+    p = host.send("x", 0, big);
+    CHECK(viewer.receive(p.data(), p.size(), ack, text, &from));
+    CHECK(from.size() == ChatChannel::MAX_FROM - 1);
+    CHECK(text == "x");
 }
 
 int main() {
@@ -100,6 +130,7 @@ int main() {
     test_gives_up();
     test_truncation();
     test_garbage();
+    test_from_label();
     if (g_fail) { std::printf("%d check(s) failed\n", g_fail); return 1; }
     std::printf("chat_channel_test: all passed\n");
     return 0;
