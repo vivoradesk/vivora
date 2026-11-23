@@ -377,6 +377,7 @@ private:
     };
     QList<PasswordSession> passwordSessions_;
     quint64 passwordSessionSeq_ = 0;
+    void trimEndedPasswordSessions();
     // VIV-22 clipboard sync while sharing.  The bridge is shared with the
     // host worker thread (via HostWorkerConfig); the ClipboardSync QObject
     // lives on the GUI thread and owns the QClipboard wiring.  Both exist
