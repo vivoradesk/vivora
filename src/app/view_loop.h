@@ -57,6 +57,8 @@ struct ViewLoopConfig {
     // forwarded to the host inside PerfReport as a hard controller clamp.
     uint16_t view_fps_cap  = 0;
     uint32_t view_max_kbps = 0;
+    // VIV-178: name sent to the host in HELLO; null/empty = the OS hostname.
+    const char* device_name = nullptr;
     // VIV-54 auto-reconnect budget in milliseconds (client_reconnect_timeout).
     // 0 = disabled (Connected → Disconnected on host timeout, the legacy CLI
     // behaviour).  The GUI populates this from Settings (default 5 min).

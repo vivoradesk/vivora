@@ -77,6 +77,8 @@ public:
     // start() — Noise_NK refuses to run without a known responder static.
     // Input is a raw 32-byte pubkey (hex-decoded at the CLI layer).
     void set_host_key(const uint8_t host_pk[32]);
+    // Name the host shows for this viewer (VIV-178).  Empty = the OS hostname.
+    void set_device_name(const std::string& name);
 
     // Connect to host at given IP:port. Non-blocking — call poll() to drive.
     bool start(const char* host_ip, uint16_t port);
@@ -344,6 +346,7 @@ private:
     // code, rendezvous/relay endpoints) is already held in the setters below.
     std::string last_error_;   // user-facing reason start() failed
     std::string host_ip_;
+    std::string device_name_;  // VIV-178; empty = gethostname()
     uint16_t    port_ = 0;
 
     // Auto-reconnect state (VIV-54).  max_reconnect_ms_ == 0 keeps the legacy
