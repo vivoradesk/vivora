@@ -642,6 +642,85 @@ ApplicationWindow {
             }
         }
 
+        // ── Password login banner (VIV-151) ──────────────────────────
+        // Somebody is on this desktop and nobody here approved it.  No close
+        // button on purpose: the viewer controls this machine and could
+        // click it away.  It goes when the session ends (or Disconnect),
+        // and AppController then posts a dismissable "used your password"
+        // notice, which the viewer is no longer around to dismiss.
+        Rectangle {
+            id: pwBanner
+            visible: App.passwordSessions.length > 0
+            Layout.fillWidth: true
+            Layout.preferredHeight: pwCol.implicitHeight + 22
+            radius: 10
+            color: "#fdecec"
+            border.color: "#d64545"
+            border.width: 2
+            ColumnLayout {
+                id: pwCol
+                anchors.fill: parent
+                anchors.margins: 11
+                anchors.leftMargin: 14
+                spacing: 6
+                RowLayout {
+                    spacing: 8
+                    Rectangle {
+                        width: 10; height: 10; radius: 5
+                        color: "#d64545"
+                        SequentialAnimation on opacity {
+                            running: pwBanner.visible
+                            loops: Animation.Infinite
+                            NumberAnimation { to: 0.25; duration: 700 }
+                            NumberAnimation { to: 1.0;  duration: 700 }
+                        }
+                    }
+                    Label {
+                        text: "Connected with your access password"
+                        font.pixelSize: 14
+                        font.bold: true
+                        color: "#a32020"
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                    }
+                }
+                Repeater {
+                    model: App.passwordSessions
+                    delegate: RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label {
+                            text: modelData.name + "  ·  since " + modelData.since
+                            textFormat: Text.PlainText
+                            font.pixelSize: 13
+                            color: theme.text
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                        Button {
+                            id: pwKick
+                            text: "Disconnect"
+                            onClicked: App.disconnectPasswordSession(modelData.key)
+                            contentItem: Label {
+                                text: pwKick.text
+                                color: "white"
+                                font.bold: true
+                                font.pixelSize: 12
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            background: Rectangle {
+                                implicitWidth: 92
+                                implicitHeight: 28
+                                radius: 7
+                                color: pwKick.hovered ? "#c03a3a" : "#d64545"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ── Middle: the sharing card, My Devices, Connect and Recent are all
         // pinned (no window-wide scroll).  My Devices is capped (scrolls
         // internally past ~4 rows); Recent takes the leftover height and scrolls
@@ -1140,6 +1219,8 @@ ApplicationWindow {
         height: toastRow.implicitHeight + (sticky ? 20 : 16)
         radius: sticky ? 12 : height / 2
         color: "#15151a"
+        border.color: sticky ? "#d64545" : "transparent"
+        border.width: sticky ? 2 : 0
         opacity: 0.0
         visible: opacity > 0.01
         z: 100

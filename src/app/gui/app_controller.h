@@ -20,6 +20,7 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <QVariantList>
 #include <memory>
 #include <vector>
 
@@ -73,6 +74,10 @@ class AppController : public QObject {
     Q_PROPERTY(bool    accessPasswordSet READ accessPasswordSet NOTIFY accessPasswordChanged)
     // True while a new password is being stretched (a few hundred ms).
     Q_PROPERTY(bool    accessPasswordBusy READ accessPasswordBusy NOTIFY accessPasswordChanged)
+    // Viewers connected right now with the access password, nobody having
+    // approved them: [{ key, name, since }].  Main.qml shows a banner that
+    // cannot be dismissed while this is non-empty.
+    Q_PROPERTY(QVariantList passwordSessions READ passwordSessions NOTIFY passwordSessionsChanged)
     Q_PROPERTY(int     activeViews   READ activeViews   NOTIFY activeViewsChanged)
     Q_PROPERTY(vivora::gui::Settings* settings    READ settings    CONSTANT)
     Q_PROPERTY(vivora::gui::AddressBook* peers    READ peers       CONSTANT)
@@ -229,6 +234,10 @@ public slots:
     Q_INVOKABLE bool setAccessPassword(const QString& password);
     Q_INVOKABLE void clearAccessPassword();
     Q_INVOKABLE int  minAccessPasswordLength() const;
+    // Drop a viewer that came in with the password (`key` from
+    // passwordSessions).
+    Q_INVOKABLE void disconnectPasswordSession(const QString& key);
+    QVariantList passwordSessions() const;
     bool accessPasswordSet() const  { return accessPasswordSet_; }
     bool accessPasswordBusy() const { return accessPasswordBusy_; }
 
@@ -284,6 +293,7 @@ signals:
     // Like toastRequested, but the message stays until the user clicks it
     // away: for events they must not miss (a password login, VIV-151).
     void noticeRequested(const QString& message);
+    void passwordSessionsChanged();
     // VIV-151 unattended-access password state changed.
     void accessPasswordChanged();
     // VIV-151: dialling `peer` needs a (different) password.  `message` says
@@ -359,6 +369,9 @@ private:
     // state and the callback we wire to bounce notifications back into
     // the GUI thread (where QML can show the approval dialog).
     std::shared_ptr<vivora::host::HostApprovalGate> approvalGate_;
+    // VIV-151: live password logins, by approval-gate key.
+    struct PasswordSession { QString name; QString pubkey; QString since; };
+    QHash<quint64, PasswordSession> passwordSessions_;
     // VIV-22 clipboard sync while sharing.  The bridge is shared with the
     // host worker thread (via HostWorkerConfig); the ClipboardSync QObject
     // lives on the GUI thread and owns the QClipboard wiring.  Both exist
