@@ -241,32 +241,43 @@ AppController::AppController(QObject* parent) : QObject(parent) {
             // Main.qml shows a banner for as long as the session lasts, and
             // it has no close button: the viewer controls this desktop and
             // would otherwise be able to click it away.  When the session
-            // ends it turns into a notice that can be dismissed.
-            passwordSessions_.insert(key, PasswordSession{
-                who, pubkey, QTime::currentTime().toString("HH:mm")});
+            // ends the row stays, now with a close button.
+            PasswordSession ps;
+            ps.id      = ++passwordSessionSeq_;
+            ps.gateKey = key;
+            ps.name    = who;
+            ps.pubkey  = pubkey;
+            ps.since   = QTime::currentTime().toString("HH:mm");
+            ps.active  = true;
+            passwordSessions_.append(ps);
             emit passwordSessionsChanged();
             if (tray_) tray_->notify("Vivora", msg);
         }, Qt::QueuedConnection);
     });
     approvalGate_->set_ended_callback([this](uint64_t key) {
         QMetaObject::invokeMethod(this, [this, key] {
-            auto it = passwordSessions_.find(key);
-            if (it == passwordSessions_.end()) return;
-            const PasswordSession ps = it.value();
-            passwordSessions_.erase(it);
-            emit passwordSessionsChanged();
-            // The viewer is gone, so this one is safe to give a close button.
-            emit noticeRequested(QString("%1 used your access password, %2–%3.")
-                .arg(ps.name, ps.since, QTime::currentTime().toString("HH:mm")));
+            bool changed = false;
+            for (PasswordSession& ps : passwordSessions_) {
+                if (!ps.active || ps.gateKey != key) continue;
+                // The viewer is gone, so the row may now be dismissed.
+                ps.active = false;
+                ps.until  = QTime::currentTime().toString("HH:mm");
+                changed   = true;
+            }
+            if (changed) emit passwordSessionsChanged();
         }, Qt::QueuedConnection);
     });
     connect(hostWorker_.get(), &HostWorker::stopped, this, [this] {
         sharing_     = false;
         clientCount_ = 0;
-        if (!passwordSessions_.isEmpty()) {
-            passwordSessions_.clear();
-            emit passwordSessionsChanged();
+        bool endedAny = false;
+        for (PasswordSession& ps : passwordSessions_) {
+            if (!ps.active) continue;
+            ps.active = false;
+            ps.until  = QTime::currentTime().toString("HH:mm");
+            endedAny  = true;
         }
+        if (endedAny) emit passwordSessionsChanged();
         // VIV-22: the worker thread has exited (stop() joins), so nothing
         // touches the bridge anymore — safe to drop the clipboard pair.
         hostClipboardSync_.reset();
@@ -518,25 +529,46 @@ void AppController::connectWithPassword(const QString& peerCodeOrHex,
 
 QVariantList AppController::passwordSessions() const {
     QVariantList out;
-    for (auto it = passwordSessions_.cbegin(); it != passwordSessions_.cend(); ++it) {
+    for (const PasswordSession& ps : passwordSessions_) {
         QVariantMap m;
-        m["key"]   = QString::number(it.key());
-        m["name"]  = it.value().name;
-        m["since"] = it.value().since;
+        m["key"]    = QString::number(ps.id);
+        m["name"]   = ps.name;
+        m["since"]  = ps.since;
+        m["until"]  = ps.until;
+        m["active"] = ps.active;
         out.append(m);
     }
     return out;
 }
 
 void AppController::disconnectPasswordSession(const QString& key) {
-    bool ok = false;
-    const quint64 k = key.toULongLong(&ok);
-    auto it = passwordSessions_.find(k);
-    if (!ok || it == passwordSessions_.end() || !approvalGate_) return;
-    // Kick by static key; the worker drops the viewer on its next poll and
-    // the gate's ended callback then clears the banner.
-    if (!it.value().pubkey.isEmpty())
-        approvalGate_->request_kick(it.value().pubkey.toLower().toStdString());
+    const quint64 id = key.toULongLong();
+    for (const PasswordSession& ps : passwordSessions_) {
+        if (ps.id != id || !ps.active || ps.pubkey.isEmpty()) continue;
+        // The owner wants this device out, so it must not come straight
+        // back as a remembered device: drop the trust "Remember password
+        // devices" gave it.  It can still return with the password.
+        if (peers_) peers_->setTrustedByPubkey(ps.pubkey, false);
+        // Kick by static key; the worker drops the viewer on its next poll
+        // and the gate's ended callback then marks the row ended.
+        if (approvalGate_)
+            approvalGate_->request_kick(ps.pubkey.toLower().toStdString());
+        log::info("AppController", "Password session %s disconnected by the owner",
+                  ps.name.toUtf8().constData());
+        return;
+    }
+}
+
+void AppController::dismissPasswordSession(const QString& key) {
+    const quint64 id = key.toULongLong();
+    for (int i = 0; i < passwordSessions_.size(); ++i) {
+        // Only ended rows: a live one stays until its viewer has left.
+        if (passwordSessions_[i].id == id && !passwordSessions_[i].active) {
+            passwordSessions_.removeAt(i);
+            emit passwordSessionsChanged();
+            return;
+        }
+    }
 }
 
 void AppController::startSharing() {
