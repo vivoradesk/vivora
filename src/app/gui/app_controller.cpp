@@ -262,7 +262,9 @@ AppController::AppController(QObject* parent) : QObject(parent) {
             }
             const QString who = name.isEmpty() ? (code.isEmpty() ? ip : code) : name;
             const QString msg = QString("%1 connected with your access password.").arg(who);
-            emit toastRequested(msg);
+            // Nobody approved this one, so it must not slip past unseen:
+            // a notice that stays until dismissed, not a 1.6 s toast.
+            emit noticeRequested(msg);
             if (tray_) tray_->notify("Vivora", msg);
         }, Qt::QueuedConnection);
     });
