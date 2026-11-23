@@ -1114,6 +1114,14 @@ void AppController::wireDeviceMesh() {
                 break;
             }
         }
+        // First sign-in on this install (or first start with this fix):
+        // registration waited for this list so it would not overwrite a name
+        // the account already holds.  Register now, with the adopted name.
+        if (meshRegisterAfterFetch_) {
+            meshRegisterAfterFetch_ = false;
+            cloud_.registerDevice(settings_->clientId(), meshDeviceName(),
+                                  meshDeviceOs(), myPubkeyHex_, myPeerCode_);
+        }
         // VIV-52: diff the account's active-membership set against the prior
         // snapshot; any pubkey that LEFT (removed device, or one that just
         // went key_changed) gets queued for an immediate session kick.  The
@@ -1224,8 +1232,16 @@ void AppController::startDeviceMesh() {
     const QString id = settings_->clientId();
     log::info("AppController", "Device mesh: registering %s (%s)",
               id.toUtf8().constData(), meshDeviceOs().toUtf8().constData());
-    cloud_.registerDevice(id, meshDeviceName(), meshDeviceOs(),
-                          myPubkeyHex_, myPeerCode_);
+    if (settings_->deviceName().isEmpty()) {
+        // No name stored here yet, so the account may know a better one (the
+        // device was renamed before this install kept names).  Registering
+        // with the hostname now would overwrite it; register once the
+        // device list is in (devicesFetched).
+        meshRegisterAfterFetch_ = true;
+    } else {
+        cloud_.registerDevice(id, meshDeviceName(), meshDeviceOs(),
+                              myPubkeyHex_, myPeerCode_);
+    }
     cloud_.startDeviceStream();
     meshHeartbeatTimer_.start();
     refreshDevices();
@@ -1233,6 +1249,7 @@ void AppController::startDeviceMesh() {
 }
 
 void AppController::stopDeviceMesh() {
+    meshRegisterAfterFetch_ = false;
     meshHeartbeatTimer_.stop();
     meshRefreshDebounce_.stop();
     cloud_.stopDeviceStream();
