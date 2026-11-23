@@ -52,9 +52,6 @@ ApplicationWindow {
         function onToastRequested(message) {
             window.showToast(message)
         }
-        function onNoticeRequested(message) {
-            window.showNotice(message)
-        }
         function onProRelayWouldHelp(peer) {
             if (relayProLoader.alreadyShown) {
                 window.showToast("Couldn't reach " + peer +
@@ -657,19 +654,24 @@ ApplicationWindow {
         }
 
         // ── Password login banner (VIV-151) ──────────────────────────
-        // Somebody is on this desktop and nobody here approved it.  No close
-        // button on purpose: the viewer controls this machine and could
-        // click it away.  It goes when the session ends (or Disconnect),
-        // and AppController then posts a dismissable "used your password"
-        // notice, which the viewer is no longer around to dismiss.
+        // Somebody is on this desktop and nobody here approved it.  A live
+        // row has no close button on purpose: the viewer controls this
+        // machine and could click it away.  Once the session ends (or the
+        // owner pressed Disconnect) the row stays with the times and a close
+        // button, which the viewer is no longer around to press.
         Rectangle {
             id: pwBanner
+            readonly property bool live: {
+                var l = App.passwordSessions
+                for (var i = 0; i < l.length; ++i) if (l[i].active) return true
+                return false
+            }
             visible: App.passwordSessions.length > 0
             Layout.fillWidth: true
             Layout.preferredHeight: pwCol.implicitHeight + 22
             radius: 10
-            color: "#fdecec"
-            border.color: "#d64545"
+            color: live ? "#fdecec" : "#f8f1ef"
+            border.color: live ? "#d64545" : "#d9a3a3"
             border.width: 2
             ColumnLayout {
                 id: pwCol
@@ -681,16 +683,17 @@ ApplicationWindow {
                     spacing: 8
                     Rectangle {
                         width: 10; height: 10; radius: 5
-                        color: "#d64545"
+                        color: pwBanner.live ? "#d64545" : "#b88a8a"
                         SequentialAnimation on opacity {
-                            running: pwBanner.visible
+                            running: pwBanner.visible && pwBanner.live
                             loops: Animation.Infinite
                             NumberAnimation { to: 0.25; duration: 700 }
                             NumberAnimation { to: 1.0;  duration: 700 }
                         }
                     }
                     Label {
-                        text: "Connected with your access password"
+                        text: pwBanner.live ? "Connected with your access password"
+                                            : "Your access password was used"
                         font.pixelSize: 14
                         font.bold: true
                         color: "#a32020"
@@ -704,15 +707,30 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         spacing: 8
                         Label {
-                            text: modelData.name + "  ·  since " + modelData.since
+                            text: modelData.name + "  ·  " + (modelData.active
+                                      ? "since " + modelData.since
+                                      : modelData.since + "–" + modelData.until)
                             textFormat: Text.PlainText
                             font.pixelSize: 13
                             color: theme.text
                             elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
+                        Label {
+                            visible: !modelData.active
+                            text: "✕"
+                            color: "#8a6f6f"
+                            font.pixelSize: 13
+                            leftPadding: 6; rightPadding: 6
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: App.dismissPasswordSession(modelData.key)
+                            }
+                        }
                         Button {
                             id: pwKick
+                            visible: modelData.active
                             text: "Disconnect"
                             onClicked: App.disconnectPasswordSession(modelData.key)
                             contentItem: Label {
@@ -1282,65 +1300,28 @@ ApplicationWindow {
     }
 
     function showToast(text) {
-        toast.sticky = false
         toast.text = text
         toast.opacity = 1.0
         toastTimer.restart()
     }
-    // Same place and look, but it stays until clicked: for things the user
-    // must not miss, like somebody coming in with the access password while
-    // they were looking elsewhere (or the window was in the tray).
-    function showNotice(text) {
-        toast.sticky = true
-        toast.text = text
-        toast.opacity = 1.0
-        toastTimer.stop()
-    }
     Rectangle {
         id: toast
         property alias text: toastLabel.text
-        property bool sticky: false
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 56
-        width: Math.min(toastRow.implicitWidth + 28, parent.width - 32)
-        height: toastRow.implicitHeight + (sticky ? 20 : 16)
-        radius: sticky ? 12 : height / 2
+        width: toastLabel.implicitWidth + 28
+        height: toastLabel.implicitHeight + 16
+        radius: height / 2
         color: "#15151a"
-        border.color: sticky ? "#d64545" : "transparent"
-        border.width: sticky ? 2 : 0
         opacity: 0.0
         visible: opacity > 0.01
-        z: 100
         Behavior on opacity { NumberAnimation { duration: 250 } }
-        Row {
-            id: toastRow
+        Label {
+            id: toastLabel
             anchors.centerIn: parent
-            spacing: 10
-            Label {
-                id: toastLabel
-                width: Math.min(implicitWidth, toast.parent.width - 32 - 28
-                                - (closeMark.visible ? closeMark.width + 10 : 0))
-                color: "#ffffff"
-                font.pixelSize: toast.sticky ? 13 : 12
-                wrapMode: Text.Wrap
-                textFormat: Text.PlainText
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Label {
-                id: closeMark
-                visible: toast.sticky
-                text: "✕"
-                color: "#9a9aa3"
-                font.pixelSize: 12
-                anchors.verticalCenter: parent.verticalCenter
-            }
-        }
-        MouseArea {
-            anchors.fill: parent
-            enabled: toast.sticky
-            cursorShape: Qt.PointingHandCursor
-            onClicked: toast.opacity = 0.0
+            color: "#ffffff"
+            font.pixelSize: 12
         }
         Timer {
             id: toastTimer
