@@ -520,13 +520,15 @@ ListView {
                 text: "Copy peer code"
                 glyph: "⧉"
                 enabled: row.roleCode.length > 0
-                onTriggered: clipText.text = row.roleCode
+                // Straight to QClipboard: the old hidden-TextEdit shim copied only when
+                // its text changed, so copying the same code twice did nothing (VIV-179).
+                onTriggered: App.copyToClipboard(row.roleCode)
             }
             MItem {
                 text: "Copy pubkey hex"
                 glyph: "⧉"
                 enabled: row.rolePubkey.length > 0
-                onTriggered: clipText.text = row.rolePubkey
+                onTriggered: App.copyToClipboard(row.rolePubkey)
             }
             // Auto-accept (trust) toggle — lets the user grant or revoke the
             // "don't ask again" permission set from the approval dialog.
@@ -581,14 +583,5 @@ ListView {
         visible: list.count === 0
         color: "#6f6b60"
         text: "no recent peers yet"
-    }
-
-    // Hidden TextEdit used for clipboard "Copy peer code / pubkey hex" —
-    // Qt 6 QML has no direct clipboard primitive without a C++ shim, but
-    // TextEdit.copy() goes through QClipboard internally.
-    TextEdit {
-        id: clipText
-        visible: false
-        onTextChanged: { if (text.length > 0) { selectAll(); copy() } }
     }
 }
