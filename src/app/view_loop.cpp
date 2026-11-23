@@ -762,6 +762,8 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     // User-configured viewing caps (Settings → Viewing, 0 = none).
     session_.set_fps_cap(cfg.view_fps_cap);
     session_.set_bitrate_cap_kbps(cfg.view_max_kbps);
+    // VIV-178: the name the user gave this device, shown on the host.
+    if (cfg.device_name && *cfg.device_name) session_.set_device_name(cfg.device_name);
     // VIV-54 auto-reconnect budget (0 = disabled, legacy behaviour).
     session_.set_reconnect_timeout_ms(cfg.reconnect_timeout_ms);
     // Human-readable peer label for the reconnect banner: prefer the caller's

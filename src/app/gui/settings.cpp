@@ -41,6 +41,7 @@ constexpr const char* K_CLOUD_URL          = "account/cloudUrl";
 constexpr const char* K_ACCOUNT_TOKEN      = "account/token";
 constexpr const char* K_ACCOUNT_REFRESH    = "account/refreshToken";
 constexpr const char* K_ACCOUNT_EMAIL      = "account/email";
+constexpr const char* K_DEVICE_NAME        = "device/name";
 constexpr const char* K_ACCOUNT_USERID     = "account/userId";
 
 // Defaults.  Pre-fill rendezvous + relay with the Vivora-managed public
@@ -146,6 +147,8 @@ QString Settings::accountRefreshToken() const   { return q_.value(K_ACCOUNT_REFR
 void Settings::setAccountRefreshToken(const QString& v){ q_.setValue(K_ACCOUNT_REFRESH, v); }
 QString Settings::accountEmail() const         { return q_.value(K_ACCOUNT_EMAIL).toString(); }
 void Settings::setAccountEmail(const QString& v){ q_.setValue(K_ACCOUNT_EMAIL, v); }
+QString Settings::deviceName() const           { return q_.value(K_DEVICE_NAME).toString(); }
+void Settings::setDeviceName(const QString& v) { q_.setValue(K_DEVICE_NAME, v.trimmed()); }
 QString Settings::accountUserId() const        { return q_.value(K_ACCOUNT_USERID).toString(); }
 void Settings::setAccountUserId(const QString& v){ q_.setValue(K_ACCOUNT_USERID, v); }
 

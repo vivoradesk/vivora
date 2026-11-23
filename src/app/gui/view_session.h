@@ -43,6 +43,8 @@ struct GuiViewConfig {
     int view_max_kbps = 0;
     // VIV-54 auto-reconnect budget in ms (client_reconnect_timeout; 0 = off).
     uint32_t reconnect_timeout_ms = 0;
+    // VIV-178: this device's name as chosen in My devices (empty = hostname).
+    std::string device_name;
 };
 
 // One active "Connect to peer" session in the GUI.

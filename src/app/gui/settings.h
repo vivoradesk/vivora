@@ -124,6 +124,9 @@ public:
     QString accountRefreshToken() const; void setAccountRefreshToken(const QString&);
     QString accountEmail() const;        void setAccountEmail(const QString&);
     QString accountUserId() const;       void setAccountUserId(const QString&);
+    // VIV-178: this device's name as chosen in My devices.  Empty = use the
+    // OS hostname.  Sent to hosts in HELLO and re-registered with the cloud.
+    QString deviceName() const;          void setDeviceName(const QString&);
 
     // VIV-70 announcements: ids the user has already seen / dismissed so the
     // launch modal doesn't re-show them.  Not Q_PROPERTY.

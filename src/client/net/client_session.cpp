@@ -33,15 +33,28 @@ static const uint8_t HELLO_ACK[]   = { 'D','E','S','K','B','E','A','M', 0x01, 0x
 // Best-effort local device name for the approval prompt (VIV-61).  Capped to
 // 63 bytes so it fits the 1-byte length prefix in the HELLO payload.  Empty
 // on failure — the host falls back to a generic label.
+//
+// The cap must not split a UTF-8 sequence: a name the user typed (VIV-178)
+// may well not be ASCII.
+static std::string cap_device_name(std::string n) {
+    if (n.size() <= 63) return n;
+    size_t end = 63;
+    while (end > 0 && (static_cast<unsigned char>(n[end]) & 0xC0) == 0x80) --end;
+    n.resize(end);
+    return n;
+}
+
 static std::string local_device_name() {
     char buf[256] = {};
     if (gethostname(buf, sizeof(buf) - 1) == 0 && buf[0] != '\0') {
         buf[sizeof(buf) - 1] = '\0';
-        std::string n(buf);
-        if (n.size() > 63) n.resize(63);
-        return n;
+        return cap_device_name(buf);
     }
     return std::string();
+}
+
+void ClientSession::set_device_name(const std::string& name) {
+    device_name_ = cap_device_name(name);
 }
 
 void ClientSession::set_host_key(const uint8_t host_pk[32]) {
@@ -1354,7 +1367,8 @@ void ClientSession::send_hello() {
     inner[sizeof(HELLO_MAGIC)]     = static_cast<uint8_t>(audio_local_port_ & 0xFF);
     inner[sizeof(HELLO_MAGIC) + 1] = static_cast<uint8_t>((audio_local_port_ >> 8) & 0xFF);
     size_t inner_len = sizeof(HELLO_MAGIC) + 2;
-    const std::string dn = local_device_name();
+    // The name the user chose for this device (VIV-178), else the hostname.
+    const std::string dn = device_name_.empty() ? local_device_name() : device_name_;
     const uint8_t nlen = static_cast<uint8_t>(dn.size());   // already <= 63
     inner[inner_len++] = nlen;
     if (nlen) { std::memcpy(inner + inner_len, dn.data(), nlen); inner_len += nlen; }

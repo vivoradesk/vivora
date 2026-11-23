@@ -33,6 +33,7 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QJsonObject>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -746,6 +747,8 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
     vc.access_password    = accessPassword.toStdString();
     vc.view_fps_cap       = settings_->viewFpsCap();
     vc.view_max_kbps      = settings_->viewMaxKbps();
+    // VIV-178: the host shows the name chosen in My devices, not the hostname.
+    vc.device_name        = settings_->deviceName().toStdString();
     // VIV-54: keep the stream window open and auto-reconnect for up to the
     // configured budget when the host drops (minutes → ms; 0 = disabled).
     vc.reconnect_timeout_ms = static_cast<uint32_t>(
@@ -1312,7 +1315,14 @@ void AppController::openUpgradePage() {
 // ── Device mesh (VIV-52) ────────────────────────────────────────────────────
 
 QString AppController::meshDeviceName() const {
-    // Human-friendly default label for this install: the machine hostname.
+    // The name the user gave this install in My devices (VIV-178).  Every
+    // (re-)register sends it, so it must be the stored one: sending the
+    // hostname here used to undo a rename on the next start.
+    if (settings_) {
+        const QString chosen = settings_->deviceName();
+        if (!chosen.isEmpty()) return chosen;
+    }
+    // Default label: the machine hostname.
     QString host = QSysInfo::machineHostName();
     return host.isEmpty() ? QStringLiteral("This device") : host;
 }
@@ -1332,6 +1342,22 @@ void AppController::wireDeviceMesh() {
     connect(&cloud_, &CloudClient::devicesFetched, this,
             [this](const QJsonArray& devices) {
         myDevices_->setDevices(devices);
+        // VIV-178: adopt this install's name from the account, so a rename
+        // (here or from another device) survives a restart and reaches the
+        // hosts this device connects to.
+        if (settings_) {
+            for (const QJsonValue& v : devices) {
+                const QJsonObject o = v.toObject();
+                if (!o.value("is_current").toBool()) continue;
+                const QString name = o.value("name").toString().trimmed();
+                if (!name.isEmpty() && name != meshDeviceName()) {
+                    log::info("AppController", "Device name is now '%s'",
+                              name.toUtf8().constData());
+                    settings_->setDeviceName(name);
+                }
+                break;
+            }
+        }
         // VIV-52: diff the account's active-membership set against the prior
         // snapshot; any pubkey that LEFT (removed device, or one that just
         // went key_changed) gets queued for an immediate session kick.  The
