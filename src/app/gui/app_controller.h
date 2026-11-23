@@ -467,6 +467,9 @@ private:
     // initial pre-register /devices/me fetch (which cannot yet contain our own
     // row) does not mistake a normal login for a removal.  Reset on logOut().
     bool    meshRegistered_ = false;
+    // VIV-178: startDeviceMesh deferred registering until the device list
+    // arrives, so the hostname cannot overwrite a name the account holds.
+    bool    meshRegisterAfterFetch_ = false;
     void    wireDeviceMesh();
     void    startDeviceMesh();     // register + heartbeat + stream + first fetch
     void    stopDeviceMesh();      // on sign-out
