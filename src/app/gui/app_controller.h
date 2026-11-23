@@ -281,6 +281,9 @@ signals:
     // entirely, and QSystemTrayIcon::supportsMessages() is false on plenty of
     // desktops that do have one, so balloons get silently dropped.
     void toastRequested(const QString& message);
+    // Like toastRequested, but the message stays until the user clicks it
+    // away: for events they must not miss (a password login, VIV-151).
+    void noticeRequested(const QString& message);
     // VIV-151 unattended-access password state changed.
     void accessPasswordChanged();
     // VIV-151: dialling `peer` needs a (different) password.  `message` says

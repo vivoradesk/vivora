@@ -50,6 +50,9 @@ ApplicationWindow {
         function onToastRequested(message) {
             window.showToast(message)
         }
+        function onNoticeRequested(message) {
+            window.showNotice(message)
+        }
         function onProRelayWouldHelp(peer) {
             if (relayProLoader.alreadyShown) {
                 window.showToast("Couldn't reach " + peer +
@@ -1112,28 +1115,63 @@ ApplicationWindow {
     }
 
     function showToast(text) {
+        toast.sticky = false
         toast.text = text
         toast.opacity = 1.0
         toastTimer.restart()
     }
+    // Same place and look, but it stays until clicked: for things the user
+    // must not miss, like somebody coming in with the access password while
+    // they were looking elsewhere (or the window was in the tray).
+    function showNotice(text) {
+        toast.sticky = true
+        toast.text = text
+        toast.opacity = 1.0
+        toastTimer.stop()
+    }
     Rectangle {
         id: toast
         property alias text: toastLabel.text
+        property bool sticky: false
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 56
-        width: toastLabel.implicitWidth + 28
-        height: toastLabel.implicitHeight + 16
-        radius: height / 2
+        width: Math.min(toastRow.implicitWidth + 28, parent.width - 32)
+        height: toastRow.implicitHeight + (sticky ? 20 : 16)
+        radius: sticky ? 12 : height / 2
         color: "#15151a"
         opacity: 0.0
         visible: opacity > 0.01
+        z: 100
         Behavior on opacity { NumberAnimation { duration: 250 } }
-        Label {
-            id: toastLabel
+        Row {
+            id: toastRow
             anchors.centerIn: parent
-            color: "#ffffff"
-            font.pixelSize: 12
+            spacing: 10
+            Label {
+                id: toastLabel
+                width: Math.min(implicitWidth, toast.parent.width - 32 - 28
+                                - (closeMark.visible ? closeMark.width + 10 : 0))
+                color: "#ffffff"
+                font.pixelSize: toast.sticky ? 13 : 12
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Label {
+                id: closeMark
+                visible: toast.sticky
+                text: "✕"
+                color: "#9a9aa3"
+                font.pixelSize: 12
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+        MouseArea {
+            anchors.fill: parent
+            enabled: toast.sticky
+            cursorShape: Qt.PointingHandCursor
+            onClicked: toast.opacity = 0.0
         }
         Timer {
             id: toastTimer
