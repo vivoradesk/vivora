@@ -290,7 +290,10 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                 ps.until  = QTime::currentTime().toString("HH:mm");
                 changed   = true;
             }
-            if (changed) emit passwordSessionsChanged();
+            if (changed) {
+                trimEndedPasswordSessions();
+                emit passwordSessionsChanged();
+            }
         }, Qt::QueuedConnection);
     });
     connect(hostWorker_.get(), &HostWorker::stopped, this, [this] {
@@ -303,7 +306,10 @@ AppController::AppController(QObject* parent) : QObject(parent) {
             ps.until  = QTime::currentTime().toString("HH:mm");
             endedAny  = true;
         }
-        if (endedAny) emit passwordSessionsChanged();
+        if (endedAny) {
+            trimEndedPasswordSessions();
+            emit passwordSessionsChanged();
+        }
         // VIV-22: the worker thread has exited (stop() joins), so nothing
         // touches the bridge anymore — safe to drop the clipboard pair.
         hostClipboardSync_.reset();
@@ -583,6 +589,25 @@ void AppController::disconnectPasswordSession(const QString& key) {
         log::info("AppController", "Password session %s disconnected by the owner",
                   ps.name.toUtf8().constData());
         return;
+    }
+}
+
+void AppController::trimEndedPasswordSessions() {
+    // Ended rows are history, so only the newest few are worth the space; the
+    // banner must not grow down the window when nobody dismisses them.  Live
+    // rows are never dropped: each is someone on this desktop right now.
+    constexpr int kMaxEnded = 3;
+    int ended = 0;
+    for (const PasswordSession& ps : passwordSessions_)
+        if (!ps.active) ++ended;
+    // Rows are in arrival order, so the first ended ones are the oldest.
+    for (int i = 0; i < passwordSessions_.size() && ended > kMaxEnded;) {
+        if (!passwordSessions_[i].active) {
+            passwordSessions_.removeAt(i);
+            --ended;
+        } else {
+            ++i;
+        }
     }
 }
 
