@@ -142,9 +142,21 @@ public:
     // HostSession calls this when a client is erased (timeout or
     // explicit reject) so we don't leak stale entries.
     void forget(uint64_t key) {
+        std::function<void(uint64_t)> cb_copy;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            states_.erase(key);
+            grants_.erase(key);
+            cb_copy = ended_cb_;
+        }
+        if (cb_copy) cb_copy(key);
+    }
+
+    // Fired (worker thread) from forget(): the client at `key` is gone.  The
+    // GUI uses it to end the "connected with your password" banner (VIV-151).
+    void set_ended_callback(std::function<void(uint64_t key)> cb) {
         std::lock_guard<std::mutex> lock(mu_);
-        states_.erase(key);
-        grants_.erase(key);
+        ended_cb_ = std::move(cb);
     }
 
     // VIV-52 immediate session kick.  The GUI thread queues the lowercase
@@ -170,6 +182,7 @@ private:
     std::unordered_set<std::string> kick_pubkeys_;
     OnPendingCallback cb_;
     OnPendingCallback password_cb_;
+    std::function<void(uint64_t)> ended_cb_;
 };
 
 } // namespace vivora::host
