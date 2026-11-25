@@ -1553,7 +1553,7 @@ void HostSession::disconnect_client_by_pubkey(const std::string& pubkey_hex) {
 
         const net::SocketAddr addr = it->first;
         log::info("HostSession",
-            "Kicking client %u.%u.%u.%u:%u — device removed from account",
+            "Kicking client %u.%u.%u.%u:%u — removed by the owner or the account",
             (addr.ip >> 0) & 0xFF, (addr.ip >> 8) & 0xFF,
             (addr.ip >> 16) & 0xFF, (addr.ip >> 24) & 0xFF, addr.port);
 
