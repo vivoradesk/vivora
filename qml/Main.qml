@@ -35,25 +35,71 @@ ApplicationWindow {
             : (App.clientCount > 0 ? "LIVE" : "WAITING")
     readonly property bool statePulsing: App.sharing
 
-    // Never taller or wider than the screen the window is on: the default size
-    // overflows a small or highly scaled screen, and moving the window to such
-    // a screen used to leave it hanging off the bottom (VIV-181).
+    // Keep the window's size across screens with different scaling (VIV-181).
     //
-    // `screen` here is a QQuickScreenInfo: logical width/height, but no
-    // per-screen work area, so leave room for a taskbar plus the title bar
-    // and frame, which are outside width/height.  The check runs a moment
-    // after the screen changes, because during the switch the window still
-    // reports a transitional size (half of it, going from 100% to 200%).
-    function fitToScreen() {
-        if (!screen || !(screen.height > 0)) return
-        const maxH = screen.height - 90
-        const maxW = screen.width - 20
-        if (height > maxH) height = Math.max(minimumHeight, maxH)
-        if (width > maxW) width = Math.max(minimumWidth, maxW)
+    // Dragged by hand onto a screen with another scale factor, the window
+    // comes out the wrong size: Qt keeps roughly the physical size through
+    // the DPI change, so the logical size doubles going 200% -> 100% and the
+    // window grows on every trip.  Fixing it on screenChanged does not stick,
+    // because the move loop rewrites the size again while the drag goes on.
+    // So wait until the window has stopped moving, then put back the logical
+    // size it had on the previous screen, clamped to this one, and pull the
+    // window fully onto the screen.
+    //
+    // `screen` is a QQuickScreenInfo: logical size and virtual position, but
+    // no per-screen work area, so leave room for a taskbar and the title bar
+    // (x/y/width/height are the client area, without the frame).
+    property real keptWidth: 0
+    property real keptHeight: 0
+    property string settledScreen: ""
+    property int settleTries: 0
+
+    function screenKey() {
+        return screen ? screen.name + "@" + screen.devicePixelRatio : ""
     }
-    Timer { id: fitTimer; interval: 250; onTriggered: window.fitToScreen() }
-    onScreenChanged: fitTimer.restart()
-    Component.onCompleted: fitToScreen()
+    function settle() {
+        if (!screen || !(screen.height > 0) || visibility !== Window.Windowed) return
+        const key = screenKey()
+        const maxW = screen.width - 20
+        const maxH = screen.height - 90
+        if (key === settledScreen) {
+            // Same screen: a move or a resize by the user.  Remember it.
+            keptWidth = width
+            keptHeight = height
+            settleTries = 0
+            return
+        }
+        const w = Math.max(minimumWidth, Math.min(keptWidth, maxW))
+        const h = Math.max(minimumHeight, Math.min(keptHeight, maxH))
+        if (Math.abs(width - w) >= 1 || Math.abs(height - h) >= 1) {
+            // The move loop may rewrite it once more; the change re-arms the
+            // timer and this runs again.  Give up after a few rounds rather
+            // than fight the window manager forever.
+            if (++settleTries <= 5) {
+                width = w
+                height = h
+                return
+            }
+        }
+        const left = screen.virtualX, top = screen.virtualY
+        const nx = Math.max(left, Math.min(x, left + screen.width - width - 10))
+        const ny = Math.max(top + 32, Math.min(y, top + screen.height - height - 50))
+        if (nx !== x) x = nx
+        if (ny !== y) y = ny
+        settledScreen = key
+        settleTries = 0
+    }
+    Timer { id: settleTimer; interval: 300; onTriggered: window.settle() }
+    onScreenChanged: settleTimer.restart()
+    onXChanged: settleTimer.restart()
+    onYChanged: settleTimer.restart()
+    onWidthChanged: settleTimer.restart()
+    onHeightChanged: settleTimer.restart()
+    Component.onCompleted: {
+        keptWidth = width
+        keptHeight = Math.min(height, screen && screen.height > 0 ? screen.height - 90 : height)
+        settle()
+    }
 
     // The app stays running in the tray; closing the window only hides it.
     // With no tray there is nothing to hide into, so the close goes through
