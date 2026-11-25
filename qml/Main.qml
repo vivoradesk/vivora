@@ -33,19 +33,24 @@ ApplicationWindow {
             : (App.clientCount > 0 ? "LIVE" : "WAITING")
     readonly property bool statePulsing: App.sharing
 
-    // Never taller or wider than the work area of the screen the window is
-    // on: the default size overflows a small or highly scaled screen, and
-    // moving the window to such a screen used to leave it hanging off the
-    // bottom (VIV-181).  availableGeometry excludes the taskbar; the margin
-    // is for the title bar and frame, which are outside width/height.
+    // Never taller or wider than the screen the window is on: the default size
+    // overflows a small or highly scaled screen, and moving the window to such
+    // a screen used to leave it hanging off the bottom (VIV-181).
+    //
+    // `screen` here is a QQuickScreenInfo: logical width/height, but no
+    // per-screen work area, so leave room for a taskbar plus the title bar
+    // and frame, which are outside width/height.  The check runs a moment
+    // after the screen changes, because during the switch the window still
+    // reports a transitional size (half of it, going from 100% to 200%).
     function fitToScreen() {
-        if (!screen || !screen.availableGeometry) return
-        const maxH = screen.availableGeometry.height - 50
-        const maxW = screen.availableGeometry.width - 20
+        if (!screen || !(screen.height > 0)) return
+        const maxH = screen.height - 90
+        const maxW = screen.width - 20
         if (height > maxH) height = Math.max(minimumHeight, maxH)
         if (width > maxW) width = Math.max(minimumWidth, maxW)
     }
-    onScreenChanged: fitToScreen()
+    Timer { id: fitTimer; interval: 250; onTriggered: window.fitToScreen() }
+    onScreenChanged: fitTimer.restart()
     Component.onCompleted: fitToScreen()
 
     // The app stays running in the tray; closing the window only hides it.
