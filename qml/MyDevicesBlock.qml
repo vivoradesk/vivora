@@ -19,6 +19,8 @@ ColumnLayout {
     // Instantiated here so this surface is fully self-contained; SettingsDialog
     // makes its own instance.  Both read the same env-driven variant.
     property DeviceMockModel mock: DeviceMockModel {}
+    // Passed to the ProGate: a shorter pitch for short screens.
+    property bool compact: false
 
     signal connectRequested(string peerCode, string pubkey, string devName)
     signal copyPeerCode(string code, string devName)
@@ -191,6 +193,7 @@ ColumnLayout {
     // Free → Pro gate
     ProGate {
         visible: block.isFree
+        compact: block.compact
         Layout.fillWidth: true
         pal: block.pal
         onUpgradeRequested: block.upgradeRequested()

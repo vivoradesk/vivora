@@ -10,14 +10,16 @@ import QtQuick.Shapes
 ApplicationWindow {
     id: window
     width: 495
-    // Tall enough for Recent to show a few rows under the signed-out Pro
-    // gate; fitToScreen() trims it on a smaller screen.
-    height: 820
+    // Opens at exactly the height that shows every section, with three rows
+    // each in My Devices and Recent (see minimumHeight); taller windows give
+    // the surplus to Recent.
+    height: minimumHeight
     minimumWidth: 420
-    // Low enough for a small or 200%-scaled screen (a 2880x1620 laptop panel is
-    // 810 logical pixels tall).  When the sections do not fit, the middle of
-    // the window scrolls and the footer stays put (VIV-181).
-    minimumHeight: 420
+    // Every section stays on screen: nothing scrolls but the two lists, and
+    // each of those keeps room for three rows.  Derived from the layout, so it
+    // follows what is showing (banners, the Pro gate, the paused card) instead
+    // of a guessed constant (VIV-181).
+    minimumHeight: Math.ceil(rootCol.Layout.minimumHeight) + 24
     visible: true
     title: "Vivora"
 
@@ -492,6 +494,7 @@ ApplicationWindow {
 
     // ── Layout ───────────────────────────────────────────────────────
     ColumnLayout {
+        id: rootCol
         anchors.fill: parent
         anchors.margins: 12
         spacing: 10
@@ -643,29 +646,15 @@ ApplicationWindow {
             }
         }
 
-        // ── Middle: the sharing card, My Devices, Connect and Recent.  My
-        // Devices is capped (scrolls internally past ~4 rows); Recent takes the
-        // leftover height and scrolls internally.  When even that does not fit
-        // (a short window, the Pro gate, a banner above) the whole middle
-        // scrolls instead of pushing the footer out of the window (VIV-181).
-        Flickable {
-            id: middleFlick
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            clip: true
-            contentWidth: width
-            contentHeight: middleCol.height
-            interactive: contentHeight > height + 1
-            boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar {
-                policy: middleFlick.interactive ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
-            }
-
+        // ── Middle: the sharing card, My Devices, Connect and Recent are all
+        // pinned (no window-wide scroll).  My Devices scrolls internally past
+        // ~4 rows; Recent takes the leftover height and scrolls internally.
+        // Both keep at least three rows, and the window's minimumHeight is
+        // derived from these minimums, so nothing is ever pushed out (VIV-181).
         ColumnLayout {
             id: middleCol
-            // Room for the scrollbar only while there is one.
-            width: middleFlick.width - (middleFlick.interactive ? 12 : 0)
-            height: Math.max(middleFlick.height, implicitHeight)
+            Layout.fillWidth: true
+            Layout.fillHeight: true
             spacing: 10
 
                 // ── Sharing section ──────────────────────────────────────────
@@ -883,6 +872,9 @@ ApplicationWindow {
                 MyDevicesBlock {
                     id: myDevicesBlock
                     Layout.fillWidth: true
+                    // The full Pro pitch makes the window ~850 px tall; below
+                    // that much screen, use the short one.
+                    compact: !!window.screen && window.screen.height < 960
                     onUpgradeRequested: App.openUpgradePage()
                     // Connect a mesh device through the same path as the manual
                     // peer-code input — dial its peer code via App.connectToPeer.
@@ -1049,7 +1041,8 @@ ApplicationWindow {
                     visible: App.peers.count > 0
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.minimumHeight: App.peers.count > 0 ? 114 : 0
+                    // Three rows (36 px + 2 px spacing), or all of them when fewer.
+                    Layout.minimumHeight: Math.min(App.peers.count, 3) * 38
                     interactive: height < contentHeight
                     onPeerActivated: (alias, pubkey, code) => {
                         App.connectToPeer(pubkey.length > 0 ? pubkey : code)
@@ -1071,7 +1064,6 @@ ApplicationWindow {
                 }
 
             }   // middleCol
-        }   // middleFlick
 
         // ── Footer ───────────────────────────────────────────────────
         RowLayout {
