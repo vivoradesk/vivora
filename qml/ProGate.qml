@@ -18,6 +18,11 @@ Rectangle {
     id: gate
     property DevicePalette pal: DevicePalette {}
 
+    // Short screens (a 200%-scaled laptop panel is ~810 logical px tall) get
+    // the pitch without the chip and the bullet list, so the whole window
+    // still fits with three Recent rows under it (VIV-181).
+    property bool compact: false
+
     signal upgradeRequested()
 
     implicitWidth: 320
@@ -39,6 +44,7 @@ Rectangle {
 
         // Lock chip
         Rectangle {
+            visible: !gate.compact
             Layout.preferredHeight: 22
             Layout.preferredWidth: lockRow.implicitWidth + 18
             radius: 11
@@ -63,7 +69,7 @@ Rectangle {
 
         Label {
             Layout.fillWidth: true
-            Layout.topMargin: 12
+            Layout.topMargin: gate.compact ? 0 : 12
             text: "Reach every device you own — in one click"
             color: gate.pal.ink
             font.family: gate.pal.sans
@@ -86,6 +92,7 @@ Rectangle {
 
         // Bullets
         ColumnLayout {
+            visible: !gate.compact
             Layout.topMargin: 14
             Layout.bottomMargin: 16
             spacing: 7
@@ -111,6 +118,7 @@ Rectangle {
         // CTA row
         RowLayout {
             Layout.fillWidth: true
+            Layout.topMargin: gate.compact ? 12 : 0
             spacing: 12
             Rectangle {
                 Layout.preferredHeight: 40
