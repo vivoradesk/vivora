@@ -10,7 +10,9 @@ import QtQuick.Shapes
 ApplicationWindow {
     id: window
     width: 495
-    height: 735
+    // Tall enough for Recent to show a few rows under the signed-out Pro
+    // gate; fitToScreen() trims it on a smaller screen.
+    height: 820
     minimumWidth: 420
     // Low enough for a small or 200%-scaled screen (a 2880x1620 laptop panel is
     // 810 logical pixels tall).  When the sections do not fit, the middle of
@@ -31,14 +33,15 @@ ApplicationWindow {
             : (App.clientCount > 0 ? "LIVE" : "WAITING")
     readonly property bool statePulsing: App.sharing
 
-    // Never taller or wider than the screen the window is on: the default size
-    // overflows a small or highly scaled screen, and moving the window to such
-    // a screen used to leave it hanging off the bottom (VIV-181).  QML has no
-    // per-screen work area, so leave room for a taskbar and the title bar.
+    // Never taller or wider than the work area of the screen the window is
+    // on: the default size overflows a small or highly scaled screen, and
+    // moving the window to such a screen used to leave it hanging off the
+    // bottom (VIV-181).  availableGeometry excludes the taskbar; the margin
+    // is for the title bar and frame, which are outside width/height.
     function fitToScreen() {
-        if (!screen) return
-        const maxH = screen.height - 90
-        const maxW = screen.width - 20
+        if (!screen || !screen.availableGeometry) return
+        const maxH = screen.availableGeometry.height - 50
+        const maxW = screen.availableGeometry.width - 20
         if (height > maxH) height = Math.max(minimumHeight, maxH)
         if (width > maxW) width = Math.max(minimumWidth, maxW)
     }
