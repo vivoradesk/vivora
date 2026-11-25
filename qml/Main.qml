@@ -9,7 +9,8 @@ import QtQuick.Shapes
 
 ApplicationWindow {
     id: window
-    width: 495
+    width: defaultWidth
+    readonly property int defaultWidth: 495
     // Opens at exactly the height that shows every section, with three rows
     // each in My Devices and Recent (see minimumHeight); taller windows give
     // the surplus to Recent.
@@ -77,7 +78,7 @@ ApplicationWindow {
             // The move loop may rewrite it once more; the change re-arms the
             // timer and this runs again.  Give up after a few rounds rather
             // than fight the window manager forever.
-            if (++settleTries <= 5) {
+            if (++settleTries <= 10) {
                 width = w
                 height = h
                 return
@@ -97,9 +98,11 @@ ApplicationWindow {
     onYChanged: settleTimer.restart()
     onWidthChanged: settleTimer.restart()
     onHeightChanged: settleTimer.restart()
+    // Start from the designed size, not the current one: on a slow start the
+    // window may already be mid-drag with a rewritten size.
     Component.onCompleted: {
-        keptWidth = width
-        keptHeight = Math.min(height, screen && screen.height > 0 ? screen.height - 90 : height)
+        keptWidth = defaultWidth
+        keptHeight = minimumHeight
         settle()
     }
 
