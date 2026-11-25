@@ -1259,8 +1259,19 @@ void AppController::logIn(const QString& email, const QString& password) {
     cloud_.login(email, password);
 }
 
-void AppController::logOut() {
+void AppController::logOut(bool leaveAccount) {
     stopDeviceMesh();            // VIV-52: drop presence + stream first
+
+    // VIV-182: clearing the token alone left this device's row in the
+    // account, so every other device in it kept auto-accepting this one
+    // (own devices skip the prompt in every approval mode) after the user
+    // had signed out.  Delete the row while we still hold the token;
+    // deleteDevice() builds the request right away, so clearing the token
+    // below does not race it.  Signing in again re-registers the device.
+    if (leaveAccount && cloud_.hasToken()) {
+        log::info("AppController", "Signing out: removing this device from the account");
+        cloud_.deleteDevice(settings_->clientId());
+    }
 
     // VIV-52: fully disconnect this device BOTH ways so a removed device stops
     // sharing and stops viewing.  stopSharing() no-ops when not hosting; each
@@ -1420,7 +1431,7 @@ void AppController::wireDeviceMesh() {
             && !myDevices_->containsCurrent()) {
             log::info("AppController",
                 "This device is no longer in the account mesh — signing out");
-            logOut();
+            logOut(/*leaveAccount=*/false);   // already removed
         }
     });
     connect(&cloud_, &CloudClient::devicesError, this, [this](const QString& msg) {
@@ -1456,7 +1467,8 @@ void AppController::wireDeviceMesh() {
     // VIV-52 heartbeat 410 → this device was removed from the account: sign
     // out so we stop presence + drop the token, killing the resurrect loop
     // (a plain 404 would otherwise re-register us right back in).
-    connect(&cloud_, &CloudClient::deviceRevoked, this, [this] { logOut(); });
+    connect(&cloud_, &CloudClient::deviceRevoked, this,
+            [this] { logOut(/*leaveAccount=*/false); });   // already removed
 
     // 60s presence ping while signed in.
     meshHeartbeatTimer_.setInterval(60'000);
