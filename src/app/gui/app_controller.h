@@ -238,7 +238,11 @@ public slots:
     // VIV-31 account actions (call the vivora-cloud API).
     Q_INVOKABLE void signUp(const QString& email, const QString& password);
     Q_INVOKABLE void logIn(const QString& email, const QString& password);
-    Q_INVOKABLE void logOut();
+    // leaveAccount: also remove this device from the account, so the other
+    // devices stop treating it as their own (and stop skipping the approval
+    // prompt for it).  The Sign out button leaves; the automatic sign-outs
+    // after this device was removed elsewhere pass false (VIV-182).
+    Q_INVOKABLE void logOut(bool leaveAccount = true);
     // Re-pull the license from the cloud for the signed-in account.
     Q_INVOKABLE void refreshLicenseFromCloud();
     // Open the Pro checkout page (website) in the browser, passing the
