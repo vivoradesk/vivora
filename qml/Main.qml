@@ -12,10 +12,10 @@ ApplicationWindow {
     width: 495
     height: 735
     minimumWidth: 420
-    // Tall enough that the sharing card, My Devices, the peer-code input and
-    // Recent all stay on screen at once; the two lists scroll internally rather
-    // than the whole window scrolling.
-    minimumHeight: 705
+    // Low enough for a small or 200%-scaled screen (a 2880x1620 laptop panel is
+    // 810 logical pixels tall).  When the sections do not fit, the middle of
+    // the window scrolls and the footer stays put (VIV-181).
+    minimumHeight: 420
     visible: true
     title: "Vivora"
 
@@ -30,6 +30,20 @@ ApplicationWindow {
     readonly property string statePillLabel: !App.sharing ? "PAUSED"
             : (App.clientCount > 0 ? "LIVE" : "WAITING")
     readonly property bool statePulsing: App.sharing
+
+    // Never taller or wider than the screen the window is on: the default size
+    // overflows a small or highly scaled screen, and moving the window to such
+    // a screen used to leave it hanging off the bottom (VIV-181).  QML has no
+    // per-screen work area, so leave room for a taskbar and the title bar.
+    function fitToScreen() {
+        if (!screen) return
+        const maxH = screen.height - 90
+        const maxW = screen.width - 20
+        if (height > maxH) height = Math.max(minimumHeight, maxH)
+        if (width > maxW) width = Math.max(minimumWidth, maxW)
+    }
+    onScreenChanged: fitToScreen()
+    Component.onCompleted: fitToScreen()
 
     // The app stays running in the tray; closing the window only hides it.
     // With no tray there is nothing to hide into, so the close goes through
@@ -621,15 +635,29 @@ ApplicationWindow {
             }
         }
 
-        // ── Middle: the sharing card, My Devices, Connect and Recent are all
-        // pinned (no window-wide scroll).  My Devices is capped (scrolls
-        // internally past ~4 rows); Recent takes the leftover height and scrolls
-        // internally; a trailing spacer soaks up any surplus so the sections
-        // stay top-packed at any window height.
-        ColumnLayout {
-            id: middleCol
+        // ── Middle: the sharing card, My Devices, Connect and Recent.  My
+        // Devices is capped (scrolls internally past ~4 rows); Recent takes the
+        // leftover height and scrolls internally.  When even that does not fit
+        // (a short window, the Pro gate, a banner above) the whole middle
+        // scrolls instead of pushing the footer out of the window (VIV-181).
+        Flickable {
+            id: middleFlick
             Layout.fillWidth: true
             Layout.fillHeight: true
+            clip: true
+            contentWidth: width
+            contentHeight: middleCol.height
+            interactive: contentHeight > height + 1
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {
+                policy: middleFlick.interactive ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            }
+
+        ColumnLayout {
+            id: middleCol
+            // Room for the scrollbar only while there is one.
+            width: middleFlick.width - (middleFlick.interactive ? 12 : 0)
+            height: Math.max(middleFlick.height, implicitHeight)
             spacing: 10
 
                 // ── Sharing section ──────────────────────────────────────────
@@ -1035,6 +1063,7 @@ ApplicationWindow {
                 }
 
             }   // middleCol
+        }   // middleFlick
 
         // ── Footer ───────────────────────────────────────────────────
         RowLayout {
