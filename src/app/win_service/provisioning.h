@@ -27,6 +27,9 @@ namespace vivora::win {
 //      readable by every user.  This is how an administrator (reg query,
 //      an inventory tool, Intune) finds out which code to connect to, and
 //      how the GUI shows the machine's code instead of the user's own.
+//      AccessPassword (REG_DWORD 0/1) says whether the service has an
+//      unattended-access password (VIV-184): the GUI cannot read
+//      %ProgramData%\Vivora to find out itself.
 
 inline constexpr const wchar_t* kProvisioningKey = L"SOFTWARE\\Vivora\\Provisioning";
 inline constexpr const wchar_t* kMachineInfoKey  = L"SOFTWARE\\Vivora\\Machine";
@@ -42,6 +45,13 @@ bool consume_provisioned_password(const crypto::KeyPair& id, const std::string& 
 
 // The PeerCode published above, or "" when no service has run yet.  Any user.
 std::string read_machine_peer_code();
+
+// Writes AccessPassword = on.  Needs SYSTEM or elevation.
+bool publish_access_password_state(bool on);
+
+// The published AccessPassword: 1 or 0, or -1 when nothing was published
+// yet.  Any user.
+int read_machine_access_password();
 
 } // namespace vivora::win
 

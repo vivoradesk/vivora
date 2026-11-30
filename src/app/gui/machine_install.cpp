@@ -9,6 +9,7 @@
 #  include "app/win_service/provisioning.h"
 #  include <windows.h>
 #  include <msi.h>
+#  include <shellapi.h>
 #  include <shlobj.h>
 #  include <string>
 #endif
@@ -91,11 +92,108 @@ void retire_per_user_install() {
     }
 }
 
+namespace {
+
+// Runs this exe elevated with `args`, waits for it, and maps its exit code.
+ElevatedResult run_elevated(const std::wstring& args) {
+    const std::wstring exe = self_path();
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb       = L"runas";
+    sei.lpFile       = exe.c_str();
+    sei.lpParameters = args.c_str();
+    sei.nShow        = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_CANCELLED) {
+            log::info(TAG, "Elevation for the service password was declined");
+            return ElevatedResult::Cancelled;
+        }
+        log::warn(TAG, "Could not start the elevated helper: %lu", err);
+        return ElevatedResult::Failed;
+    }
+    if (!sei.hProcess) return ElevatedResult::Failed;
+    WaitForSingleObject(sei.hProcess, 60000);
+    DWORD code = 1;
+    GetExitCodeProcess(sei.hProcess, &code);
+    CloseHandle(sei.hProcess);
+    if (code != 0) log::warn(TAG, "Elevated helper exited with %lu", code);
+    return code == 0 ? ElevatedResult::Ok : ElevatedResult::Failed;
+}
+
+// Overwrite, then delete: the file held the password in clear.
+void shred(const std::wstring& path, size_t len) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        std::string zeros(len + 2, '\0');
+        DWORD n = 0;
+        WriteFile(h, zeros.data(), static_cast<DWORD>(zeros.size()), &n, nullptr);
+        FlushFileBuffers(h);
+        CloseHandle(h);
+    }
+    DeleteFileW(path.c_str());
+}
+
+} // namespace
+
+ElevatedResult set_machine_access_password(const std::string& password) {
+    // The elevated copy cannot be given a pipe, so the password goes through
+    // a file in this user's temp folder.  That folder is readable only by
+    // the user, SYSTEM and Administrators, which is also who may set the
+    // password; the file is shredded as soon as the helper exits.  Never on
+    // the command line, where any process could read it.
+    wchar_t dir[MAX_PATH + 1] = {};
+    wchar_t file[MAX_PATH + 1] = {};
+    if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"viv", 0, file)) {
+        log::warn(TAG, "No temp file for the service password: %lu", GetLastError());
+        return ElevatedResult::Failed;
+    }
+    const std::wstring path = file;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING,
+                           FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        DeleteFileW(path.c_str());
+        return ElevatedResult::Failed;
+    }
+    DWORD n = 0;
+    const bool wrote = WriteFile(h, password.data(), static_cast<DWORD>(password.size()), &n, nullptr)
+                    && n == password.size();
+    CloseHandle(h);
+    if (!wrote) {
+        shred(path, password.size());
+        return ElevatedResult::Failed;
+    }
+    // The helper opens the file with the narrow CRT, so hand it the 8.3 name
+    // when the long one holds characters outside the ANSI code page (a
+    // Cyrillic user name, say).
+    wchar_t shortp[MAX_PATH + 1] = {};
+    const DWORD sn = GetShortPathNameW(path.c_str(), shortp, MAX_PATH);
+    const std::wstring arg = (sn > 0 && sn < MAX_PATH) ? std::wstring(shortp) : path;
+
+    const ElevatedResult r = run_elevated(
+        L"--set-access-password --machine --password-file \"" + arg + L"\"");
+    shred(path, password.size());
+    return r;
+}
+
+ElevatedResult clear_machine_access_password() {
+    return run_elevated(L"--clear-access-password --machine");
+}
+
+int machine_access_password_state() {
+    return win::read_machine_access_password();
+}
+
 #else
 
 bool service_installed() { return false; }
 QString machine_peer_code() { return {}; }
 void retire_per_user_install() {}
+ElevatedResult set_machine_access_password(const std::string&) { return ElevatedResult::Failed; }
+ElevatedResult clear_machine_access_password() { return ElevatedResult::Failed; }
+int machine_access_password_state() { return -1; }
 
 #endif
 

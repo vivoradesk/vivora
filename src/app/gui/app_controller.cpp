@@ -496,6 +496,16 @@ void AppController::loadIdentity() {
 // -- Unattended access (VIV-151) ---------------------------------------------
 
 void AppController::refreshAccessPasswordState() {
+    // VIV-184: with the service hosting, the password that counts is the
+    // service's, and only the service can say whether it has one.
+    if (machineService_) {
+        const bool set = machine_install::machine_access_password_state() == 1;
+        if (set != accessPasswordSet_) {
+            accessPasswordSet_ = set;
+            emit accessPasswordChanged();
+        }
+        return;
+    }
     crypto::KeyPair kp;
     bool set = false;
     if (crypto::load_or_create_host_identity(kp, "")) {
@@ -519,8 +529,20 @@ bool AppController::setAccessPassword(const QString& password) {
     if (pw.size() < crypto::MIN_ACCESS_PASSWORD_LEN || accessPasswordBusy_) return false;
     accessPasswordBusy_ = true;
     emit accessPasswordChanged();
-    // Argon2id takes a few hundred ms and 64 MiB: keep it off the GUI thread.
     QPointer<AppController> self(this);
+    if (machineService_) {
+        // VIV-184: the service's password, set by an elevated copy of this
+        // exe.  It blocks on the UAC prompt, so off the GUI thread too.
+        std::thread([self, pw = std::move(pw)]() mutable {
+            const auto r = machine_install::set_machine_access_password(pw);
+            std::fill(pw.begin(), pw.end(), '\0');
+            QMetaObject::invokeMethod(qApp, [self, r] {
+                if (self) self->finishMachinePasswordChange(r, true);
+            }, Qt::QueuedConnection);
+        }).detach();
+        return true;
+    }
+    // Argon2id takes a few hundred ms and 64 MiB: keep it off the GUI thread.
     std::thread([self, pw = std::move(pw)]() mutable {
         bool ok = false;
         crypto::KeyPair kp;
@@ -548,12 +570,45 @@ bool AppController::setAccessPassword(const QString& password) {
 }
 
 void AppController::clearAccessPassword() {
+    if (machineService_) {
+        if (accessPasswordBusy_) return;
+        accessPasswordBusy_ = true;
+        emit accessPasswordChanged();
+        QPointer<AppController> self(this);
+        std::thread([self] {
+            const auto r = machine_install::clear_machine_access_password();
+            QMetaObject::invokeMethod(qApp, [self, r] {
+                if (self) self->finishMachinePasswordChange(r, false);
+            }, Qt::QueuedConnection);
+        }).detach();
+        return;
+    }
     const bool ok = crypto::clear_access_psk(crypto::access_psk_path_for());
     refreshAccessPasswordState();
     if (hostWorker_) hostWorker_->requestAccessPasswordReload();
     log::info("AppController", "Access password %s", ok ? "cleared" : "NOT cleared");
     emit toastRequested(ok ? QStringLiteral("Password access turned off")
                            : QStringLiteral("Could not remove the access password"));
+}
+
+void AppController::finishMachinePasswordChange(machine_install::ElevatedResult r, bool set) {
+    using machine_install::ElevatedResult;
+    accessPasswordBusy_ = false;
+    refreshAccessPasswordState();
+    emit accessPasswordChanged();
+    log::info("AppController", "Service access password %s: %s", set ? "set" : "clear",
+              r == ElevatedResult::Ok ? "done"
+              : r == ElevatedResult::Cancelled ? "cancelled" : "failed");
+    QString msg;
+    if (r == ElevatedResult::Ok)
+        msg = set ? QStringLiteral("Access password saved")
+                  : QStringLiteral("Password access turned off");
+    else if (r == ElevatedResult::Cancelled)
+        msg = QStringLiteral("Not changed: this needs administrator rights");
+    else
+        msg = set ? QStringLiteral("Could not save the access password")
+                  : QStringLiteral("Could not remove the access password");
+    emit toastRequested(msg);
 }
 
 void AppController::connectWithPassword(const QString& peerCodeOrHex,

@@ -8,6 +8,7 @@
 #include "app/gui/announcements_client.h"
 #include "app/gui/cloud_client.h"
 #include "app/gui/device_mesh_model.h"
+#include "app/gui/machine_install.h"
 #include "app/gui/polls_client.h"
 #include "app/gui/settings.h"
 #include "app/gui/crash_reporting.h"
@@ -411,6 +412,9 @@ private:
     bool accessPasswordSet_  = false;
     bool accessPasswordBusy_ = false;
     void refreshAccessPasswordState();
+    // VIV-184: end of a service-password change made through the elevated
+    // helper: clear the busy flag, re-read the state, toast the outcome.
+    void finishMachinePasswordChange(machine_install::ElevatedResult r, bool set);
     // One ViewSession per "Connect to peer" click.  Owned here so the
     // stream window survives even when QML drops its reference.
     std::vector<std::unique_ptr<ViewSession>> viewSessions_;
