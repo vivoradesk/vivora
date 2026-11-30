@@ -71,6 +71,7 @@ bool AgentContext::begin() {
         id.wipe();
     }
     psk_stamp_ = file_stamp(psk_path_);
+    publish_access_password_state(psk_stamp_ != 0);
 
     follower_.sync();
     last_sync_ms_ = GetTickCount64();
@@ -148,6 +149,7 @@ void AgentContext::apply(HostLoopConfig& cfg) {
             if (stamp != psk_stamp_) {
                 psk_stamp_ = stamp;
                 psk_reload_.store(true);
+                publish_access_password_state(stamp != 0);
                 log::info(TAG, "access_psk changed; reloading the access password");
             }
         }

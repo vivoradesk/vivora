@@ -23,6 +23,7 @@
 #include "app/windows_view_platform.h"
 #include "app/win_service/agent.h"
 #include "app/win_service/machine_store.h"
+#include "app/win_service/provisioning.h"
 #include "app/win_service/service.h"
 #endif
 
@@ -89,7 +90,8 @@ static void print_usage(const char* prog) {
     std::printf("                           the Vivora service (elevated prompt)\n");
 #endif
     std::printf("  --password-file PATH     (view) Connect with the password in this file\n");
-    std::printf("                           (or set VIVORA_ACCESS_PASSWORD)\n");
+    std::printf("                           (or set VIVORA_ACCESS_PASSWORD); with\n");
+    std::printf("                           --set-access-password, read it from the file\n");
 #ifdef VIVORA_WINDOWS
     std::printf("\nWindows service (run elevated):\n");
     std::printf("  %s --install-service [host options]   Host as a service: sign-in\n", prog);
@@ -114,8 +116,11 @@ static bool read_first_line(const char* path, std::string& out) {
 // --set-access-password / --clear-access-password (VIV-151).  The password
 // comes from stdin, never argv, so it stays out of shell history and process
 // listings.  Applies to the per-user host key; a running host picks it up on
-// its next start.
-static int manage_access_password(bool set, const std::string& host_key_path) {
+// its next start.  `password_file` (optional) replaces stdin: the GUI starts
+// an elevated copy for the service's password (VIV-184), and an elevated
+// process cannot be handed a pipe.
+static int manage_access_password(bool set, const std::string& host_key_path,
+                                  const char* password_file) {
     vivora::crypto::KeyPair id;
     if (!vivora::crypto::load_or_create_host_identity(id, host_key_path)) {
         std::fprintf(stderr, "Error: cannot load the host key\n");
@@ -130,15 +135,23 @@ static int manage_access_password(bool set, const std::string& host_key_path) {
         std::printf("Password access is off.\n");
         return 0;
     }
-    std::fprintf(stderr, "New access password: ");
-    char buf[1024];
-    if (!std::fgets(buf, sizeof(buf), stdin)) {
-        std::fprintf(stderr, "\nError: no password on stdin\n");
-        return 1;
+    std::string pw;
+    if (password_file) {
+        if (!read_first_line(password_file, pw)) {
+            std::fprintf(stderr, "Error: cannot read %s\n", password_file);
+            return 1;
+        }
+    } else {
+        std::fprintf(stderr, "New access password: ");
+        char buf[1024];
+        if (!std::fgets(buf, sizeof(buf), stdin)) {
+            std::fprintf(stderr, "\nError: no password on stdin\n");
+            return 1;
+        }
+        pw = buf;
+        std::memset(buf, 0, sizeof(buf));
+        while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r')) pw.pop_back();
     }
-    std::string pw = buf;
-    std::memset(buf, 0, sizeof(buf));
-    while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r')) pw.pop_back();
     if (pw.size() < vivora::crypto::MIN_ACCESS_PASSWORD_LEN) {
         std::fprintf(stderr, "Error: use at least %zu characters\n",
                      vivora::crypto::MIN_ACCESS_PASSWORD_LEN);
@@ -283,7 +296,14 @@ int run_legacy_cli(int argc, char** argv) {
             return 1;
         }
 #endif
-        return manage_access_password(access_action == 1, key_path);
+        const int rc = manage_access_password(access_action == 1, key_path, password_file);
+#ifdef VIVORA_WINDOWS
+        // Tell non-admin readers (the GUI's Settings) whether the service now
+        // has a password.  The running service would also notice within a
+        // couple of seconds; this makes it immediate.
+        if (rc == 0 && access_machine) win::publish_access_password_state(access_action == 1);
+#endif
+        return rc;
     }
 
     if (mode_host) {

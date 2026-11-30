@@ -107,6 +107,29 @@ bool consume_provisioned_password(const crypto::KeyPair& id, const std::string& 
     return stored;
 }
 
+bool publish_access_password_state(bool on) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kMachineInfoKey, 0, nullptr, 0,
+                        KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        log::warn(TAG, "Cannot open HKLM\\%ls (%lu)", kMachineInfoKey, GetLastError());
+        return false;
+    }
+    const DWORD v = on ? 1 : 0;
+    const bool ok = RegSetValueExW(key, L"AccessPassword", 0, REG_DWORD,
+                                   reinterpret_cast<const BYTE*>(&v), sizeof(v)) == ERROR_SUCCESS;
+    RegCloseKey(key);
+    return ok;
+}
+
+int read_machine_access_password() {
+    DWORD v = 0;
+    DWORD size = sizeof(v);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kMachineInfoKey, L"AccessPassword",
+                     RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &v, &size) != ERROR_SUCCESS)
+        return -1;
+    return v ? 1 : 0;
+}
+
 std::string read_machine_peer_code() {
     wchar_t buf[128] = {};
     DWORD size = sizeof(buf);

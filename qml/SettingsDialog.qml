@@ -895,9 +895,17 @@ Window {
                         id: unattendedField
                         enabled: !App.settings.locked
                         title: "Unattended access"
-                        help: "Anyone with this password can connect and control this "
-                              + "computer without you accepting. Leave it off unless "
-                              + "you need to reach this machine when nobody is at it."
+                        // With the Vivora service hosting (machine install),
+                        // this is the service's password: it works on the
+                        // sign-in screen too, and changing it needs an
+                        // administrator (one UAC prompt).
+                        help: App.machineService
+                              ? "Anyone with this password can connect and control this "
+                                + "computer without anyone accepting, even on the sign-in "
+                                + "screen. Changing it needs administrator rights."
+                              : "Anyone with this password can connect and control this "
+                                + "computer without you accepting. Leave it off unless "
+                                + "you need to reach this machine when nobody is at it."
                         property bool editing: false
                         property string err: ""
 
@@ -1026,7 +1034,8 @@ Window {
                         }
                     }
                     Field {
-                        visible: App.accessPasswordSet
+                        // The service keeps its own list of trusted viewers.
+                        visible: App.accessPasswordSet && !App.machineService
                         enabled: !App.settings.locked
                         title: "Remember password devices"
                         help: "A device that connected with the password is trusted "
