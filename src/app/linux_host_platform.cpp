@@ -4,6 +4,7 @@
 #ifdef VIVORA_LINUX
 
 #include "app/linux_host_platform.h"
+#include <vector>
 #include "host/capture/wayland_outputs.h"
 #include "common/utils/log.h"
 #include <chrono>
@@ -247,12 +248,17 @@ void LinuxHostPlatform::on_pw_frame(const vivora::host::PipeWireCapture::Frame& 
         elapsed >= 0 && elapsed < interval - interval / 8) {
         return;
     }
+    // Timed here, on the thread that does the work (VIV-136): conversion,
+    // encode and draining the packets, but not the mutex wait.
+    const auto enc_start = std::chrono::steady_clock::now();
     if (!enc_->encode_bgrx(f.data, static_cast<int>(f.stride), f.pts_ns / 1000)) return;
     last_accepted_pts_us_ = pts_us;
     vivora::host::ILinuxEncoder::Packet pkt;
-    while (enc_->get_packet(pkt)) {
-        queued_pkts_.push({std::move(pkt), /*heartbeat=*/false});
-    }
+    std::vector<vivora::host::ILinuxEncoder::Packet> out;
+    while (enc_->get_packet(pkt)) out.push_back(std::move(pkt));
+    const double enc_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - enc_start).count();
+    for (auto& p : out) queued_pkts_.push({std::move(p), /*heartbeat=*/false, enc_ms});
 }
 
 void LinuxHostPlatform::set_min_frame_interval_us(int64_t us) {
@@ -268,6 +274,7 @@ bool LinuxHostPlatform::capture_and_encode(uint64_t& pts_us,
     std::lock_guard<std::mutex> lk(enc_mu_);
     if (queued_pkts_.empty()) return false;
     pts_us = queued_pkts_.front().pkt.pts_us;
+    last_encode_ms_ = queued_pkts_.front().encode_ms;
     content_changed = true;
     return true;
 }

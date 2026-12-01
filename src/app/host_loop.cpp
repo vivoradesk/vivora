@@ -1005,8 +1005,12 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             // which is the encode.  Platforms that do not measure capture
             // report 0, and then this reads exactly as it did before.
             const double cap_ms = platform.last_capture_ms();
-            const double enc_ms = cap_ms > 0.0 && cap_ms <= total_ms
-                                ? total_ms - cap_ms : total_ms;
+            // A platform that encodes elsewhere (Linux: the PipeWire thread)
+            // reports the real encode time; the call's wall time would only
+            // be its queue wait (VIV-136).
+            const double plat_enc = platform.last_encode_ms();
+            const double enc_ms = plat_enc >= 0.0 ? plat_enc
+                                : (cap_ms > 0.0 && cap_ms <= total_ms ? total_ms - cap_ms : total_ms);
             if (cap_ms > 0.0) {
                 if (cap_ms > cap_max_ms) cap_max_ms = cap_ms;
                 cap_sum_ms += cap_ms;
