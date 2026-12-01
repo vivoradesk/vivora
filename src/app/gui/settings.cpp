@@ -114,14 +114,15 @@ Settings::Settings(QObject* parent)
     // VIV-18 start-at-login: the OS registration (HKCU Run key on Windows)
     // is the source of truth, not our ini — the user can remove it via Task
     // Manager / regedit while Vivora isn't running.  Reconcile on startup so
-    // the checkbox reflects reality, and re-register while enabled so a
-    // moved/updated vivora.exe self-heals its stale registry path.
+    // the checkbox reflects reality.  While enabled, refresh() heals an entry
+    // whose target is gone, but leaves one naming another copy that still
+    // exists (VIV-141: a portable copy run once no longer steals the slot).
     if (Autostart::supported()) {
         const bool reg = Autostart::enabled();
         if (reg != q_.value(K_START_AT_LOGIN, DEF_START_AT_LOGIN).toBool())
             q_.setValue(K_START_AT_LOGIN, reg);
         if (reg)
-            Autostart::setEnabled(true);
+            Autostart::refresh();
     }
 }
 

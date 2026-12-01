@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <QString>
 #include <QtGlobal>
 
 namespace vivora::gui {
@@ -29,9 +30,23 @@ public:
     // True when the OS is currently set to launch Vivora at login.
     static bool enabled();
     // Register (on=true) or unregister (on=false) the running executable.
-    // Registering overwrites any previous entry, which also self-heals a
-    // stale path left behind by a moved/updated install.
+    // Registering overwrites any previous entry: this is the user's explicit
+    // choice in Settings, so this copy takes the slot.
     static void setEnabled(bool on);
+
+    // At startup, with start-at-login on (VIV-141): keep the entry pointing
+    // at a copy that exists.  It takes the slot only when the entry is
+    // missing its target -- a moved, updated or deleted install -- and
+    // leaves it alone when it names a different copy that still exists, so
+    // running a portable zip once from Downloads no longer steals the slot
+    // from the installed app (and then strands it when the zip is deleted).
+    static void refresh();
+
+    // Pure decision behind refresh(), testable without a registry: should a
+    // copy at `self` take over an entry that currently points at
+    // `registered` (empty = no entry), given whether that path exists?
+    static bool shouldClaim(const QString& registered, bool registered_exists,
+                            const QString& self);
 };
 
 #if !defined(Q_OS_WIN) && !defined(Q_OS_LINUX)
@@ -40,6 +55,17 @@ public:
 inline bool Autostart::supported()   { return false; }
 inline bool Autostart::enabled()     { return false; }
 inline void Autostart::setEnabled(bool) {}
+inline void Autostart::refresh() {}
 #endif
+
+inline bool Autostart::shouldClaim(const QString& registered, bool registered_exists,
+                                   const QString& self) {
+    if (registered.isEmpty() || !registered_exists) return true;
+#if defined(Q_OS_WIN)
+    return registered.compare(self, Qt::CaseInsensitive) == 0;   // already ours: rewrite is a no-op
+#else
+    return registered == self;
+#endif
+}
 
 } // namespace vivora::gui
