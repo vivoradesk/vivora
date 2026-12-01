@@ -354,6 +354,7 @@ endif()
 target_sources(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src/client/net/video_receiver.cpp
     ${CMAKE_SOURCE_DIR}/src/client/net/client_session.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/net/ltr_receiver.cpp
     # Decoder-capability probe (VIV-112).  Platform bodies are #ifdef'd;
     # links against MF on Windows / libavcodec on Linux (both already on the
     # vivora target below), a plain return on macOS.
@@ -362,6 +363,7 @@ target_sources(vivora PRIVATE
 # Host session + sender are cross-platform (pure C++).
 target_sources(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src/host/session/host_session.cpp
+    ${CMAKE_SOURCE_DIR}/src/host/session/ltr_scheduler.cpp
     ${CMAKE_SOURCE_DIR}/src/host/session/video_sender.cpp
     ${CMAKE_SOURCE_DIR}/src/host/session/paced_sender.cpp
     ${CMAKE_SOURCE_DIR}/src/host/audio/audio_sender.cpp

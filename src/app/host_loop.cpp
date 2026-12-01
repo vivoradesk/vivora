@@ -13,8 +13,14 @@
 #include "common/utils/types.h"
 #include "host/audio/audio_sender.h"
 #include "host/session/host_session.h"
+#include "host/session/ltr_scheduler.h"
+#include "common/codec/hevc_sps.h"
+#include "common/protocol/ltr_message.h"
 
+#include <cstdio>
+#include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <cstring>
 #include <thread>
 
@@ -268,6 +274,22 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     // VIV-147: ~1 Hz display hot-plug / mode-change poll.
     auto last_display_poll = std::chrono::steady_clock::now();
     auto loss_grace_until = std::chrono::steady_clock::now();
+
+    // VIV-119 long-term-reference recovery.  The slot count follows the live
+    // encoder: 0 while it is stopped or on a backend without LTR support,
+    // and then every recovery is an IDR, as before.
+    host::LtrScheduler ltr;
+    uint32_t pending_recovery_ts = 0;   // reference the pending recovery uses
+    // The decoder's POC window (half the LSB range, from the encoder's own
+    // SPS) and the most recent pictures by index, to tell how far a viewer
+    // has fallen behind.  See codec/hevc_sps.h for why this matters.
+    int      poc_window = 0;            // 0 = unknown: never recover
+    uint64_t picture_index = 0;
+    std::deque<std::pair<uint32_t, uint64_t>> recent_pictures;   // ts, index
+    auto sync_ltr_slots = [&] {
+        const int n = platform.ltr_slots();
+        if (n != ltr.slots()) ltr.set_slots(n);
+    };
     bool had_clients = false;
     // Phase B+: encoder lifecycle.  We track the previous tick's
     // client count to fire start_encoder() exactly once on the 0→N
@@ -739,6 +761,51 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             // recovery storm doesn't look like a client-flap storm in
             // the host log.
             log::info("HOST", "Forwarding IDR request to encoder");
+            // The IDR answers recovery requests too.
+            session.clear_ltr_recovery_needed();
+        } else if (session.ltr_recovery_needed()) {
+            // VIV-119: every viewer that lost a frame still holds confirmed
+            // long-term references.  Predict the next picture from the newest
+            // one they all have: an inter frame instead of a ~100 KB IDR.
+            sync_ltr_slots();
+            // The recovery is the next picture (index picture_index); each
+            // waiting viewer's last decoded picture must be within the POC
+            // window of it, or its decoder would misplace the reference.
+            bool in_window = poc_window > 0;
+            uint64_t worst_gap = 0;
+            for (uint32_t last : session.ltr_recovering_last_decoded()) {
+                bool found = false;
+                for (const auto& [ts, idx] : recent_pictures) {
+                    if (ts != last) continue;
+                    found = true;
+                    worst_gap = std::max<uint64_t>(worst_gap, picture_index - idx);
+                }
+                if (!found) in_window = false;
+            }
+            // +1: the recovery may land a picture later than planned.
+            if (worst_gap + 1 >= static_cast<uint64_t>(poc_window)) in_window = false;
+            const int slot = !in_window ? -1 : ltr.pick_recovery([&](uint32_t ts) {
+                return session.ltr_confirmed_by_recovering(ts);
+            });
+            if (slot >= 0) {
+                platform.recover_from_ltr(slot);
+                const int also = ltr.mark_for_recovery(slot, Clock::now());
+                if (also >= 0) platform.mark_ltr(also);
+                pending_recovery_ts = ltr.slot_ts(slot);
+                log::info("HOST", "Recovering from long-term reference %d (ts=%u, gap %llu)",
+                          slot, pending_recovery_ts, (unsigned long long)worst_gap);
+            } else {
+                platform.request_idr();
+                log::info("HOST", "No usable long-term reference (%s, gap %llu of %d) "
+                          "— forwarding IDR",
+                          in_window ? "none confirmed"
+                                    : "viewer too far behind for the POC window",
+                          (unsigned long long)worst_gap, poc_window);
+            }
+            session.clear_ltr_recovery_needed();
+            force_encode = true;
+            loss_grace_until = std::chrono::steady_clock::now()
+                             + std::chrono::milliseconds(1500);
         }
 
         // VIV-50 monitor selection.  Answer a display-list request by
@@ -915,6 +982,14 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             }
         }
 
+        // VIV-119: store a fresh long-term reference now and then, so a
+        // recovery has a recent picture to predict from.
+        sync_ltr_slots();
+        {
+            const int slot = ltr.mark_due(Clock::now());
+            if (slot >= 0) platform.mark_ltr(slot);
+        }
+
         // Capture + encode.
         uint64_t pts_us = 0;
         bool content_changed = false;
@@ -1043,6 +1118,50 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
         HostPlatform::EncodedPacketView pkt;
         while (platform.get_encoded_packet(pkt)) {
             uint32_t timestamp = static_cast<uint32_t>(pkt.pts & 0xFFFFFFFF);
+
+            // VIV-119: what the encoder did with long-term references, both
+            // for the bookkeeping and for the viewers, ahead of the picture.
+            ltr.on_picture(timestamp, pkt.keyframe, pkt.ltr_marked, pkt.ltr_refs);
+            if (pkt.keyframe) {
+                const int lsb = codec::hevc_log2_max_poc_lsb(pkt.data, pkt.len);
+                const int w = lsb > 0 ? (1 << (lsb - 1)) : 0;
+                if (w != poc_window)
+                    log::info("HOST", "POC window for long-term recovery: %d pictures", w);
+                poc_window = w;
+            }
+            recent_pictures.emplace_back(timestamp, picture_index++);
+            if (recent_pictures.size() > 64) recent_pictures.pop_front();
+            // Diagnostic (VIV-119): VIVORA_LTR_DUMP=<file> appends every
+            // encoded picture as  ts(4) len(4) kf(1) marked(1) refs(1) data,
+            // for offline bitstream inspection.
+            static std::FILE* ltr_dump = [] {
+                const char* f = std::getenv("VIVORA_LTR_DUMP");
+                return f ? std::fopen(f, "wb") : nullptr;
+            }();
+            if (ltr_dump) {
+                const uint32_t n = static_cast<uint32_t>(pkt.len);
+                const uint8_t meta[3] = { static_cast<uint8_t>(pkt.keyframe),
+                                          static_cast<uint8_t>(pkt.ltr_marked),
+                                          static_cast<uint8_t>(pkt.ltr_refs) };
+                std::fwrite(&timestamp, 4, 1, ltr_dump);
+                std::fwrite(&n, 4, 1, ltr_dump);
+                std::fwrite(meta, 1, 3, ltr_dump);
+                std::fwrite(pkt.data, 1, pkt.len, ltr_dump);
+                std::fflush(ltr_dump);
+            }
+            if (session.state() == host::SessionState::Connected
+                && (pkt.ltr_marked >= 0 || pkt.ltr_refs != 0)) {
+                uint8_t flags = 0;
+                if (pkt.ltr_marked >= 0) flags |= protocol::RefInfoMessage::MARK;
+                if (pkt.ltr_refs != 0)   flags |= protocol::RefInfoMessage::RECOVERY;
+                // Twice: it travels without FEC, and a lost one turns a
+                // recovery into a 250 ms re-request.  Both copies go ahead
+                // of the picture, because the viewer looks it up the moment
+                // the picture completes.
+                for (int copy = 0; copy < 2; ++copy)
+                    session.send_ref_info(timestamp, flags,
+                                          pkt.ltr_refs != 0 ? pending_recovery_ts : 0);
+            }
 
             if (session.state() == host::SessionState::Connected) {
                 if (pkt.keyframe) {

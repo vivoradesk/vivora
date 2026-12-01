@@ -128,6 +128,15 @@ struct ClientInfo {
     // VIV-39 file transfer with this viewer, created at handshake.  Its
     // transfers are labelled with device_name above.
     std::unique_ptr<protocol::FileTransferEngine> files;
+
+    // VIV-119 long-term-reference recovery.  `ltr_recovery_needed`: this
+    // viewer lost a frame and said a recovery picture from a reference it
+    // confirmed would do (IdrRequest with IDR_REQ_LTR_OK).  `ltr_acked`:
+    // the reference pictures (by wire timestamp) it confirmed decoding,
+    // newest last.  An empty IdrRequest means its decoder lost them all.
+    bool ltr_recovery_needed = false;
+    std::vector<uint32_t> ltr_acked;
+    uint32_t ltr_last_decoded_ts = 0;   // from that request: last picture decoded
 };
 
 // A chat message from a viewer, handed to the GUI (VIV-153).
@@ -307,6 +316,20 @@ public:
     // True if ANY client needs an IDR (new connect or explicit request).
     bool idr_needed() const;
     void clear_idr_needed();
+
+    // VIV-119: true if a viewer asked for a recovery picture rather than an
+    // IDR.  ltr_confirmed_by_recovering(ts): every such viewer confirmed the
+    // reference picture `ts`.  Clearing happens when the host answers, with
+    // either a recovery picture or an IDR (which satisfies it too).
+    bool ltr_recovery_needed() const;
+    bool ltr_confirmed_by_recovering(uint32_t ts) const;
+    // The last decoded picture of each viewer waiting for a recovery.
+    std::vector<uint32_t> ltr_recovering_last_decoded() const;
+    void clear_ltr_recovery_needed();
+
+    // VIV-119: tell every viewer what the next picture is (see
+    // ltr_message.h).  Sent just before that picture's fragments.
+    void send_ref_info(uint32_t frame_ts, uint8_t flags, uint32_t ref_ts);
 
     // Worst-case RTT across all clients (for bitrate controller).
     double rtt_ms() const;

@@ -68,6 +68,10 @@ enum class PacketType : uint8_t {
                                 // the receiving side also needs the
                                 // file-transfer grant.  0x1D/0x1E are taken
                                 // by VIV-153 (SessionGrant, Chat).
+    RefInfo            = 0x20,  // Host → client: long-term-reference info for
+                                // one picture (VIV-119, ltr_message.h)
+    FrameAck           = 0x21,  // Client → host: "decoded that long-term
+                                // reference intact" (VIV-119)
 };
 
 // Bits of the SessionGrant payload byte.

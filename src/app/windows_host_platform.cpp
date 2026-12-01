@@ -170,6 +170,15 @@ void WindowsHostPlatform::set_bitrate(uint32_t bps) {
 void WindowsHostPlatform::request_idr() {
     if (encoder_) encoder_->request_idr();
 }
+int WindowsHostPlatform::ltr_slots() const {
+    return encoder_ ? encoder_->ltr_slots() : 0;
+}
+void WindowsHostPlatform::mark_ltr(int slot) {
+    if (encoder_) encoder_->mark_ltr(slot);
+}
+void WindowsHostPlatform::recover_from_ltr(int slot) {
+    if (encoder_) encoder_->recover_from_ltr(slot);
+}
 vivora::VideoCodec WindowsHostPlatform::actual_codec() const {
     // Answer from saved config when encoder is torn down — host_loop
     // queries this before the first viewer attaches.
@@ -458,6 +467,8 @@ bool WindowsHostPlatform::get_encoded_packet(EncodedPacketView& out) {
     out.pts       = pkt.pts;
     out.keyframe  = pkt.keyframe;
     out.heartbeat = pkt.heartbeat;
+    out.ltr_marked = pkt.ltr_marked;
+    out.ltr_refs   = pkt.ltr_refs;
     return true;
 }
 

@@ -7,6 +7,7 @@
 #include "app/view_platform.h"
 #include "app/video_pipeline.h"
 #include "client/net/client_session.h"
+#include "client/net/ltr_receiver.h"
 #include "common/utils/spsc_ring.h"
 #include "common/utils/types.h"
 #include <atomic>
@@ -160,6 +161,23 @@ private:
 
     // Loop-local state lifted from the original function locals.
     bool      got_keyframe_      = false;
+    // VIV-119 long-term references the decoder holds (legacy path; the
+    // threaded path keeps its own on the decode thread).
+    client::LtrReceiver ltr_;
+    uint64_t  ltr_recoveries_    = 0;   // recovery pictures accepted
+    uint64_t  keyframes_resynced_ = 0;  // keyframes used to resync
+    // Pictures fed since a recovery picture was accepted, while the decoder
+    // has not yet shown one (-1 = not watching).  See RECOVERY_WATCH_FRAMES.
+    int       recovery_watch_    = -1;
+    uint32_t  last_fed_ts_       = 0;    // wire ts of the last picture decoded
+public:
+    // A decoder that takes a recovery picture without complaint may still
+    // never output another frame (the MF HEVC decoder does, when a
+    // reference it lacks is listed).  If this many pictures go in after a
+    // recovery and nothing comes out, give up on long-term references and
+    // resync with an IDR: a frozen picture is never acceptable.
+    static constexpr int RECOVERY_WATCH_FRAMES = 6;
+private:
     uint64_t  frames_decoded_    = 0;
     uint64_t  last_drops_        = 0;
     TimePoint last_idr_request_{};
@@ -258,6 +276,8 @@ private:
         bool     keyframe  = false;
         bool     heartbeat = false;
         bool     discontinuity = false;  // VIV-82: refs broken (frame dropped before)
+        // VIV-119: what the host said about this picture (flags 0 = nothing).
+        protocol::RefInfoMessage ref{};
     };
     bool                 threaded_ = false;
     IVideoPipeline*      pipeline_ = nullptr;
@@ -274,6 +294,14 @@ private:
     uint64_t   decode_count_ = 0, render_count_ = 0;
 
     std::atomic<bool>    decode_needs_idr_{false};  // decode → main: reject
+    // VIV-119, decode → main: the decoder holds confirmed long-term
+    // references (so a loss may ask for a recovery picture), and the
+    // references to confirm to the host.
+    std::atomic<bool>     ltr_can_recover_{false};
+    std::atomic<bool>     ltr_reset_req_{false};   // main flushed the decoder
+    std::atomic<uint32_t> ltr_last_fed_ts_{0};     // see last_fed_ts_
+    std::mutex            ltr_ack_mu_;
+    std::vector<uint32_t> ltr_acks_;
     bool                 iter_threaded();
     void                 decode_thread_proc();
 

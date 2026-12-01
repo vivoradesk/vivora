@@ -9,6 +9,7 @@ add_library(vivora_common STATIC
     utils/crash_tags.cpp
     utils/policy.cpp
     protocol/packet.cpp
+    codec/hevc_sps.cpp
     protocol/clipboard_message.cpp
     protocol/chat_channel.cpp
     protocol/file_transfer.cpp

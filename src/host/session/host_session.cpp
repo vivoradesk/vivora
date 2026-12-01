@@ -3,6 +3,7 @@
 
 #include "host/session/host_session.h"
 #include "common/crypto/access_password.h"
+#include "common/protocol/ltr_message.h"
 #include "common/crypto/host_identity.h"
 #include "common/crypto/packet_crypto.h"
 #include "common/net/relay_protocol.h"
@@ -563,6 +564,56 @@ void HostSession::clear_idr_needed() {
     }
 }
 
+bool HostSession::ltr_recovery_needed() const {
+    for (const auto& [addr, client] : clients_)
+        if (client.ltr_recovery_needed) return true;
+    return false;
+}
+
+bool HostSession::ltr_confirmed_by_recovering(uint32_t ts) const {
+    bool any = false;
+    for (const auto& [addr, client] : clients_) {
+        if (!client.ltr_recovery_needed) continue;
+        any = true;
+        if (std::find(client.ltr_acked.begin(), client.ltr_acked.end(), ts)
+            == client.ltr_acked.end())
+            return false;
+    }
+    return any;
+}
+
+std::vector<uint32_t> HostSession::ltr_recovering_last_decoded() const {
+    std::vector<uint32_t> out;
+    for (const auto& [addr, client] : clients_)
+        if (client.ltr_recovery_needed) out.push_back(client.ltr_last_decoded_ts);
+    return out;
+}
+
+void HostSession::clear_ltr_recovery_needed() {
+    for (auto& [addr, client] : clients_) client.ltr_recovery_needed = false;
+}
+
+void HostSession::send_ref_info(uint32_t frame_ts, uint8_t flags, uint32_t ref_ts) {
+    if (!socket_ || clients_.empty()) return;
+    protocol::RefInfoMessage msg;
+    msg.frame_ts = frame_ts;
+    msg.flags    = flags;
+    msg.ref_ts   = ref_ts;
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::RefInfo;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = frame_ts;
+    pkt.header.flags       = 0;
+    pkt.payload.resize(protocol::RefInfoMessage::WIRE_SIZE);
+    msg.serialize(pkt.payload.data());
+    pkt.header.payload_len = static_cast<uint16_t>(pkt.payload.size());
+    const auto wire = pkt.serialize();
+    for (auto& [addr, client] : clients_) {
+        if (!client.handshake_complete || !client.approved) continue;
+        send_sealed(client, wire);
+    }
+}
+
 double HostSession::rtt_ms() const {
     double worst = 0.0;
     for (const auto& [addr, client] : clients_) {
@@ -736,8 +787,21 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             }
             break;
         case protocol::PacketType::IdrRequest:
-            client->idr_needed = true;
-            log::info("HostSession", "Client requested IDR (frame loss recovery)");
+            // VIV-119: a viewer that still holds confirmed long-term
+            // references says so, and the host may answer with a recovery
+            // picture instead.  Anything else is a plain IDR request, and
+            // means the viewer's decoder no longer holds its references.
+            if (payload_len >= 5 && (payload[0] & protocol::IDR_REQ_LTR_OK)
+                && !client->ltr_acked.empty()) {
+                client->ltr_recovery_needed = true;
+                client->ltr_last_decoded_ts = protocol::RefInfoMessage::get32(payload + 1);
+                log::info("HostSession", "Client requested recovery (frame loss, "
+                          "long-term reference acceptable)");
+            } else {
+                client->idr_needed = true;
+                client->ltr_acked.clear();
+                log::info("HostSession", "Client requested IDR (frame loss recovery)");
+            }
             // A viewer that missed a codec announcement feeds the new bitstream
             // to the wrong decoder, which fails and lands here — so repeating
             // the live codec on every IDR request is what heals a lost one.
@@ -748,6 +812,17 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             // keyframe right after it is approved, so a lost SessionGrant
             // is repeated within one IDR retry.
             if (client->approved) send_grant(*client);
+            break;
+        case protocol::PacketType::FrameAck:
+            // VIV-119: the viewer decoded this long-term reference intact.
+            if (payload_len >= 4) {
+                const uint32_t ts = protocol::RefInfoMessage::get32(payload);
+                auto& v = client->ltr_acked;
+                if (std::find(v.begin(), v.end(), ts) == v.end()) {
+                    v.push_back(ts);
+                    if (v.size() > 4) v.erase(v.begin());
+                }
+            }
             break;
         case protocol::PacketType::MonitorListRequest:
             // host_loop owns the capture platform — flag the request and let

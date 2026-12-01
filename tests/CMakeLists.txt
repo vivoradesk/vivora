@@ -196,3 +196,11 @@ if(WIN32)
     target_include_directories(decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
     add_test(NAME decode_test COMMAND decode_test)
 endif()
+
+# Long-term-reference loss recovery bookkeeping, host and viewer (VIV-119).
+add_executable(ltr_test ltr_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/host/session/ltr_scheduler.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/net/ltr_receiver.cpp)
+target_link_libraries(ltr_test PRIVATE vivora_common)
+target_include_directories(ltr_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME ltr_test COMMAND ltr_test)

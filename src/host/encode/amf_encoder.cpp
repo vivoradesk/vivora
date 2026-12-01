@@ -19,6 +19,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <cstdlib>
 
 using namespace amf;
 
@@ -232,6 +233,29 @@ bool AmfEncoder::create_encoder() {
         encoder_->SetProperty(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR, false);
     }
 
+    // Long-term references for cheap loss recovery (VIV-119).  Two slots: the
+    // host alternates marks between them, so the newer one can still be
+    // waiting for a viewer's confirmation while the older one is usable.
+    // RESET_UNUSED: a recovery picture drops every slot it does not use,
+    // which is what the host's bookkeeping assumes.  Off with VIVORA_LTR=0,
+    // and with multi-slice output, where one input yields several outputs
+    // and the per-picture bookkeeping in drain_output() does not hold.
+    const char* ltr_env = std::getenv("VIVORA_LTR");
+    // HEVC only for now: the H.264 path has never been run with LTR.
+    const bool want_ltr = !(ltr_env && ltr_env[0] == '0') && config_.num_slices <= 1
+                          && is_hevc;
+    if (want_ltr) {
+        if (is_hevc) {
+            encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES, (amf_int64)kLtrSlots);
+            encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_LTR_MODE,
+                                  (amf_int64)AMF_VIDEO_ENCODER_HEVC_LTR_MODE_RESET_UNUSED);
+        } else {
+            encoder_->SetProperty(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES, (amf_int64)kLtrSlots);
+            encoder_->SetProperty(AMF_VIDEO_ENCODER_LTR_MODE,
+                                  (amf_int64)AMF_VIDEO_ENCODER_LTR_MODE_RESET_UNUSED);
+        }
+    }
+
     res = encoder_->Init(amf_fmt, config_.width, config_.height);
     if (res != AMF_OK) {
         log::error(TAG, "Encoder Init(%s, %ux%u) failed: %d",
@@ -239,6 +263,17 @@ bool AmfEncoder::create_encoder() {
         return false;
     }
 
+    ltr_slots_ = 0;
+    if (want_ltr) {
+        amf_int64 got = 0;
+        encoder_->GetProperty(is_hevc ? AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES
+                                      : AMF_VIDEO_ENCODER_MAX_LTR_FRAMES, &got);
+        ltr_slots_ = static_cast<int>(std::min<amf_int64>(got, kLtrSlots));
+        log::info(TAG, "Long-term references: %d slot(s)%s", ltr_slots_,
+                  ltr_slots_ > 0 ? "" : " (driver refused, loss recovery uses IDR)");
+    }
+    mark_slot_ = recover_slot_ = -1;
+    inflight_.clear();
     return true;
 }
 
@@ -265,21 +300,8 @@ bool AmfEncoder::encode(ID3D11Texture2D* texture, uint64_t pts_us) {
 
     surface->SetPts(pts_us);
 
-    // Request IDR if needed
-    if (idr_requested_) {
-        const bool is_hevc = (config_.codec == VideoCodec::HEVC);
-        if (is_hevc) {
-            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
-                                 (amf_int64)AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR);
-            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
-        } else {
-            surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
-                                 (amf_int64)AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR);
-            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true);
-            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true);
-        }
-        idr_requested_ = false;
-    }
+    // Pending IDR / long-term-reference requests ride this input.
+    apply_picture_requests(surface);
 
     drain_output();
 
@@ -293,6 +315,7 @@ bool AmfEncoder::encode(ID3D11Texture2D* texture, uint64_t pts_us) {
 
     if (res != AMF_OK) {
         log::error(TAG, "SubmitInput failed: %d", res);
+        inflight_.pop_back();   // this input never reached the encoder
         return false;
     }
 
@@ -316,36 +339,26 @@ bool AmfEncoder::encode_skip(ID3D11Texture2D* texture, uint64_t pts_us) {
     d3d_context_->CopyResource(amf_texture, texture);
     surface->SetPts(pts_us);
 
-    // If a client recovery IDR is pending and we're on a static screen,
-    // real captures aren't going to fire — so the heartbeat tick must
-    // service the IDR itself, otherwise the client sits in pre-keyframe
-    // forever and decoded FPS hits zero.
-    const bool service_idr = idr_requested_;
-    const bool tag_as_heartbeat = !service_idr;
-
-    if (config_.codec == VideoCodec::HEVC) {
-        if (service_idr) {
-            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
-                                 (amf_int64)AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR);
-            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
-        } else {
-            // Force P-frame to stop AMF coalescing identical-content
-            // inputs into AMF_REPEAT no-output (halves wire rate).
+    // If a client recovery (IDR or long-term-reference picture) is pending
+    // and we're on a static screen, real captures aren't going to fire — so
+    // the heartbeat tick must service it itself, otherwise the client sits
+    // in pre-keyframe forever and decoded FPS hits zero.  A pending LTR mark
+    // alone waits for real content: marking a heartbeat buys nothing.
+    const int saved_mark = mark_slot_;
+    if (!idr_requested_ && recover_slot_ < 0) mark_slot_ = -1;
+    const bool serviced = apply_picture_requests(surface);
+    if (!serviced) {
+        mark_slot_ = saved_mark;
+        // Force P-frame to stop AMF coalescing identical-content inputs
+        // into AMF_REPEAT no-output (halves wire rate).
+        if (config_.codec == VideoCodec::HEVC)
             surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
                                  (amf_int64)AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_P);
-        }
-    } else {
-        if (service_idr) {
-            surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
-                                 (amf_int64)AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR);
-            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true);
-            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true);
-        } else {
+        else
             surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
                                  (amf_int64)AMF_VIDEO_ENCODER_PICTURE_TYPE_P);
-        }
     }
-    if (service_idr) idr_requested_ = false;
+    const bool tag_as_heartbeat = !serviced;
 
     // Drain stale outputs FIRST so the heartbeat-tag counter only applies
     // to outputs from the submit below.
@@ -361,10 +374,49 @@ bool AmfEncoder::encode_skip(ID3D11Texture2D* texture, uint64_t pts_us) {
     if (res != AMF_OK) {
         log::error(TAG, "SubmitInput (heartbeat) failed: %d", res);
         if (tag_as_heartbeat) --pending_skip_inputs_;  // unwind
+        inflight_.pop_back();
         return false;
     }
     drain_output();
     return true;
+}
+
+bool AmfEncoder::apply_picture_requests(AMFSurface* surface) {
+    const bool hevc = (config_.codec == VideoCodec::HEVC);
+    Inflight rec;
+    if (idr_requested_) {
+        if (hevc) {
+            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+                                 (amf_int64)AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR);
+            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
+        } else {
+            surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
+                                 (amf_int64)AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR);
+            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true);
+            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true);
+        }
+        idr_requested_ = false;
+        recover_slot_  = -1;     // the IDR is the better recovery
+        rec.special    = true;
+    } else if (recover_slot_ >= 0) {
+        surface->SetProperty(hevc ? AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD
+                                  : AMF_VIDEO_ENCODER_FORCE_LTR_REFERENCE_BITFIELD,
+                             (amf_int64)(1u << recover_slot_));
+        rec.recover   = static_cast<int8_t>(recover_slot_);
+        recover_slot_ = -1;
+        rec.special   = true;
+    }
+    // A mark may ride an IDR or a recovery picture as well: both are clean
+    // starting points.
+    if (mark_slot_ >= 0) {
+        surface->SetProperty(hevc ? AMF_VIDEO_ENCODER_HEVC_MARK_CURRENT_WITH_LTR_INDEX
+                                  : AMF_VIDEO_ENCODER_MARK_CURRENT_WITH_LTR_INDEX,
+                             (amf_int64)mark_slot_);
+        rec.mark   = static_cast<int8_t>(mark_slot_);
+        mark_slot_ = -1;
+    }
+    inflight_.push_back(rec);
+    return rec.special;
 }
 
 void AmfEncoder::drain_output() {
@@ -401,6 +453,35 @@ void AmfEncoder::drain_output() {
                 data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &pic_type);
                 pkt.keyframe = (pic_type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR ||
                                 pic_type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_I);
+            }
+
+            // Long-term references (VIV-119): trust what the encoder says it
+            // did, and only for what was asked of this picture.  A recovery
+            // the driver did not honour exactly (it still referenced the
+            // previous picture, or nothing was reported) must not reach the
+            // viewer as one: the viewer would decode it against a reference
+            // it does not have.
+            Inflight rec;
+            if (!inflight_.empty()) { rec = inflight_.front(); inflight_.pop_front(); }
+            if (ltr_slots_ > 0 && (rec.mark >= 0 || rec.recover >= 0)) {
+                const bool hevc = (config_.codec == VideoCodec::HEVC);
+                amf_int64 marked = -1, refs = 0;
+                data->GetProperty(hevc ? AMF_VIDEO_ENCODER_HEVC_OUTPUT_MARKED_LTR_INDEX
+                                       : AMF_VIDEO_ENCODER_OUTPUT_MARKED_LTR_INDEX, &marked);
+                data->GetProperty(hevc ? AMF_VIDEO_ENCODER_HEVC_OUTPUT_REFERENCED_LTR_INDEX_BITFIELD
+                                       : AMF_VIDEO_ENCODER_OUTPUT_REFERENCED_LTR_INDEX_BITFIELD, &refs);
+                if (rec.mark >= 0) {
+                    if (marked == rec.mark) pkt.ltr_marked = rec.mark;
+                    else log::warn(TAG, "LTR mark %d not honoured (encoder reports %lld)",
+                                   rec.mark, (long long)marked);
+                }
+                if (rec.recover >= 0 && !pkt.keyframe) {
+                    if (refs == (amf_int64(1) << rec.recover))
+                        pkt.ltr_refs = 1u << rec.recover;
+                    else log::warn(TAG, "LTR recovery from slot %d not honoured "
+                                        "(referenced bitfield 0x%llx)",
+                                   rec.recover, (unsigned long long)refs);
+                }
             }
 
             // Tag heartbeats: pending_skip_inputs_ tracks how many skip

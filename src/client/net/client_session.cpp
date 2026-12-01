@@ -1140,6 +1140,19 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
                                | (static_cast<uint32_t>(payload[3]) << 24);
             }
             break;
+        case protocol::PacketType::RefInfo: {
+            // VIV-119.  Subject to the simulated loss as well: on a real
+            // lossy link these go missing like any other packet.
+            if (sim_loss_pct_ > 0
+                && static_cast<int>(sim_loss_rng_() % 100) < sim_loss_pct_)
+                break;
+            protocol::RefInfoMessage m;
+            if (protocol::RefInfoMessage::parse(payload, payload_len, m)) {
+                ref_info_[ref_info_next_] = m;
+                ref_info_next_ = (ref_info_next_ + 1) % REF_INFO_RING;
+            }
+            break;
+        }
         case protocol::PacketType::Video: {
             // Test hook (VIV-88): VIVORA_SIM_LOSS=<percent> discards that share
             // of arriving video packets, so the FEC / NACK / rescue path can be
@@ -1525,7 +1538,7 @@ void ClientSession::send_nack(uint16_t seq_no, const uint16_t* frag_indices, siz
     send_sealed(wire);
 }
 
-void ClientSession::request_idr() {
+void ClientSession::request_idr(bool ltr_ok, uint32_t last_decoded_ts) {
     if (state_ != SessionState::Connected || !socket_) return;
 
     protocol::Packet pkt;
@@ -1533,8 +1546,35 @@ void ClientSession::request_idr() {
     pkt.header.seq_no = 0;
     pkt.header.timestamp = 0;
     pkt.header.flags = 0;
-    pkt.header.payload_len = 0;
+    // Hosts without VIV-119 ignore the payload and send an IDR.
+    if (ltr_ok) {
+        pkt.payload.resize(5);
+        pkt.payload[0] = protocol::IDR_REQ_LTR_OK;
+        protocol::RefInfoMessage::put32(pkt.payload.data() + 1, last_decoded_ts);
+    }
+    pkt.header.payload_len = static_cast<uint16_t>(pkt.payload.size());
 
+    auto wire = pkt.serialize();
+    send_sealed(wire);
+}
+
+bool ClientSession::ref_info(uint32_t ts, protocol::RefInfoMessage& out) const {
+    for (const auto& m : ref_info_) {
+        if (m.flags != 0 && m.frame_ts == ts) { out = m; return true; }
+    }
+    return false;
+}
+
+void ClientSession::send_frame_ack(uint32_t ts) {
+    if (state_ != SessionState::Connected || !socket_) return;
+    protocol::Packet pkt;
+    pkt.header.type = protocol::PacketType::FrameAck;
+    pkt.header.seq_no = 0;
+    pkt.header.timestamp = ts;
+    pkt.header.flags = 0;
+    pkt.payload.resize(4);
+    protocol::RefInfoMessage::put32(pkt.payload.data(), ts);
+    pkt.header.payload_len = 4;
     auto wire = pkt.serialize();
     send_sealed(wire);
 }

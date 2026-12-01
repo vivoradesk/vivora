@@ -14,6 +14,7 @@
 #include "common/protocol/file_transfer.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/input_event.h"
+#include "common/protocol/ltr_message.h"
 #include "common/protocol/monitor_info.h"
 #include "common/protocol/packet.h"
 #include "common/protocol/stream_info.h"
@@ -187,8 +188,17 @@ public:
     // Send an input event to the host
     void send_input(const protocol::InputEvent& event);
 
-    // Request IDR frame from host (e.g. after detecting frame loss)
-    void request_idr();
+    // Request IDR frame from host (e.g. after detecting frame loss).
+    // ltr_ok (VIV-119): the decoder still holds the long-term references
+    // it confirmed, so a recovery picture from one of them will do.
+    void request_idr(bool ltr_ok = false, uint32_t last_decoded_ts = 0);
+
+    // VIV-119: what the host said about the picture with wire timestamp
+    // `ts` (a long-term reference, a recovery picture, or both).  False if
+    // nothing arrived for it -- treat it as an ordinary picture.
+    bool ref_info(uint32_t ts, protocol::RefInfoMessage& out) const;
+    // VIV-119: confirm a long-term reference was decoded intact.
+    void send_frame_ack(uint32_t ts);
 
     // Drop any buffered video frames in the receiver. Used together with
     // request_idr() after loss — nothing currently in the reassembly or
@@ -636,6 +646,11 @@ private:
     // privileged tc/netem); VIVORA_FEC_RESCUE=0 turns the VIV-88 rescue off so
     // the two behaviours can be A/B'd back to back on the same rig.
     int          sim_loss_pct_       = 0;
+    // VIV-119: RefInfo for the most recent pictures, newest overwriting
+    // oldest.  Looked up by wire timestamp when a picture is decoded.
+    static constexpr size_t REF_INFO_RING = 16;
+    protocol::RefInfoMessage ref_info_[REF_INFO_RING] = {};
+    size_t       ref_info_next_      = 0;
     uint64_t     sim_loss_dropped_   = 0;
     std::mt19937 sim_loss_rng_{0xF00Du};
     bool         fec_rescue_enabled_ = true;
