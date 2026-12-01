@@ -688,7 +688,11 @@ private:
                            int64_t retry_after_ms);
 
     // Bandwidth probe constants.
-    static constexpr uint16_t BW_PROBE_COUNT = 1000;
+    // 500 x 1200 B = 600 KB at line rate.  The old 1000-packet train (1.2 MB)
+    // overflowed consumer router queues, losing half of itself and the live
+    // stream with it, then an IDR storm (VIV-106).  The receiver measures
+    // first-to-last dispersion, so the count only sets the burst size.
+    static constexpr uint16_t BW_PROBE_COUNT = 500;
     static constexpr uint16_t BW_PROBE_SIZE  = 1200;
     static constexpr int64_t  BW_PROBE_TIMEOUT_MS = 10000;
 
