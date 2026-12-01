@@ -20,6 +20,54 @@
 #include <thread>
 #include "check.h"
 
+namespace {
+
+// VIV-105: DXGI only produces frames when the screen changes.  The test used
+// to wiggle the user's mouse to get some, which was both annoying and not
+// enough on a static desktop.  Instead it owns a small always-on-top window
+// that never takes focus and repaints in a new colour on every tick.
+constexpr int SKIP_RETURN_CODE = 77;
+
+LRESULT CALLBACK damage_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    return DefWindowProcW(h, m, w, l);
+}
+
+class DamageSource {
+public:
+    DamageSource() {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = damage_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"VivoraTransportTestDamage";
+        RegisterClassW(&wc);
+        hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                wc.lpszClassName, L"", WS_POPUP, 0, 0, 48, 48,
+                                nullptr, nullptr, wc.hInstance, nullptr);
+        if (hwnd_) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    }
+    ~DamageSource() {
+        if (hwnd_) DestroyWindow(hwnd_);
+    }
+    void tick() {
+        if (!hwnd_) return;
+        MSG msg;
+        while (PeekMessageW(&msg, hwnd_, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        HDC dc = GetDC(hwnd_);
+        RECT r{0, 0, 48, 48};
+        HBRUSH b = CreateSolidBrush(RGB((n_ * 37) & 0xFF, (n_ * 91) & 0xFF, (n_ * 53) & 0xFF));
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+        ReleaseDC(hwnd_, dc);
+        ++n_;
+    }
+
+private:
+    HWND hwnd_ = nullptr;
+    int n_ = 0;
+};
+
+} // namespace
+
 using namespace vivora;
 
 int main() {
@@ -87,14 +135,12 @@ int main() {
     }
 
     // Force mouse movement
-    INPUT mi = {};
-    mi.type = INPUT_MOUSE;
-    mi.mi.dwFlags = MOUSEEVENTF_MOVE;
-    mi.mi.dx = 1;
-    SendInput(1, &mi, sizeof(INPUT));
+    DamageSource damage;
+    damage.tick();
 
     // --- Main loop: capture -> encode -> send -> recv -> reassemble ---
     const int TARGET_FRAMES = 60;
+    int captured = 0;
     int encoded = 0;
     int received = 0;
     uint16_t frame_seq = 0;
@@ -108,6 +154,7 @@ int main() {
         // --- Host side: capture + encode + send ---
         CapturedFrame frame;
         if (capture->capture_frame(frame, 50)) {
+            ++captured;
             auto t_enc_start = Clock::now();
             uint64_t pts = std::chrono::duration_cast<std::chrono::microseconds>(
                 frame.capture_time.time_since_epoch()).count();
@@ -154,11 +201,7 @@ int main() {
                        assembled.keyframe ? "IDR" : "P");
         }
 
-        // Wiggle mouse
-        if (attempt % 10 == 0) {
-            mi.mi.dx = (attempt % 20 == 0) ? 1 : -1;
-            SendInput(1, &mi, sizeof(INPUT));
-        }
+        damage.tick();
     }
 
     // Final drain: poll a few more times to catch stragglers
@@ -180,6 +223,7 @@ int main() {
     auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
 
     log::info("TEST", "=== Results ===");
+    log::info("TEST", "Captured frames: %d", captured);
     log::info("TEST", "Encoded frames: %d", encoded);
     log::info("TEST", "Received frames: %d", received);
     log::info("TEST", "Loss: %d frames (%.1f%%)", encoded - received,
@@ -194,10 +238,17 @@ int main() {
     log::info("TEST", "Output: transport_test.h265");
     log::info("TEST", "  Play with: ffplay transport_test.h265");
 
+    if (captured == 0) {
+        // The environment gave us nothing to send (locked session, UAC or
+        // RDP desktop): say so instead of reporting a transport failure.
+        log::warn("TEST", "=== SKIPPED: the desktop produced no frames to capture ===");
+        return SKIP_RETURN_CODE;
+    }
     if (received > 0) {
         log::info("TEST", "=== PASS ===");
     } else {
-        log::error("TEST", "=== FAIL: no frames received ===");
+        log::error("TEST", "=== FAIL: %d frames captured, %d encoded, none received ===",
+                   captured, encoded);
         return 1;
     }
 
