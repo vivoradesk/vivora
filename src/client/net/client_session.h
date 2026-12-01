@@ -16,6 +16,7 @@
 #include "common/protocol/input_event.h"
 #include "common/protocol/ltr_message.h"
 #include "common/protocol/monitor_info.h"
+#include <vector>
 #include "common/protocol/packet.h"
 #include "common/protocol/stream_info.h"
 #include "common/utils/types.h"
@@ -468,6 +469,17 @@ private:
     static constexpr size_t MAX_LAN_CANDIDATES = 4;
     net::SocketAddr lookup_lan_[MAX_LAN_CANDIDATES]{};
     uint8_t         lookup_lan_count_ = 0;
+    // Same-NAT race (VIV-102): HELLO goes to every LAN candidate at once and
+    // whichever answers becomes host_addr_.  Empty when not racing.
+    std::vector<net::SocketAddr> lan_race_;
+    net::SocketAddr last_rx_from_{};   // sender of the datagram being handled
+    // The current msg1 goes to one more candidate every RACE_STAGGER_MS, so
+    // on a LAN the first live one answers before the rest are tried and the
+    // host sees a single handshake (two would be two approval prompts).
+    static constexpr int64_t RACE_STAGGER_MS = 80;
+    std::vector<uint8_t> race_wire_;
+    size_t               race_next_ = 0;
+    TimePoint            race_last_send_{};
 
     // Relay: target endpoint, agreed-on session id, and runtime state.
     // When relay_active_ is true, every host-bound packet is wrapped in

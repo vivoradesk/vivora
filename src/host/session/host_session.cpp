@@ -396,6 +396,8 @@ void HostSession::poll() {
                 audio_sender_->remove_destination(it->second.audio_dest);
             }
         }
+        if (auto it = clients_.find(addr); it != clients_.end())
+            release_held_input(it->second, "timed out");
         if (approval_gate_) {
             approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
         }
@@ -766,6 +768,13 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
         return;
     }
 
+    if (!client->confirmed) {
+        client->confirmed = true;
+        drop_stale_sessions(sender);
+        client = find_client(sender);   // the map changed; re-find to be safe
+        if (!client) return;
+    }
+
     auto h = protocol::PacketHeader::deserialize(opened);
     const uint8_t* payload     = opened + protocol::PacketHeader::WIRE_SIZE;
     const size_t   payload_len = opened_len - protocol::PacketHeader::WIRE_SIZE;
@@ -783,7 +792,7 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             // (input capability off) — the viewer sees the screen but can't
             // control it.
             if (client && client->approved && client->grant.input) {
-                handle_input(payload, payload_len);
+                handle_input(*client, payload, payload_len);
             }
             break;
         case protocol::PacketType::IdrRequest:
@@ -1131,11 +1140,19 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // Preserve an existing approval when the SAME viewer (matching static
     // key) re-handshakes (VIV-92) — a dropped-msg2 retry or a replay must not
     // bounce an already-approved, streaming session back to a Pending prompt.
+    // VIV-107: also from another address -- the same viewer reconnecting from
+    // a new UDP port (or NAT rebinding) is authenticated by the same static
+    // key, so it keeps its approval and grant rather than prompting again.
     bool prior_approved = false;
-    if (ClientInfo* existing = find_client(sender)) {
-        if (existing->approved && existing->has_static_pubkey && have_client_pubkey
-            && std::memcmp(existing->static_pubkey, client_pubkey, 32) == 0) {
-            prior_approved = true;
+    CapabilityGrant prior_grant{};
+    if (have_client_pubkey) {
+        for (const auto& [addr, existing] : clients_) {
+            if (existing.approved && existing.has_static_pubkey
+                && std::memcmp(existing.static_pubkey, client_pubkey, 32) == 0) {
+                prior_approved = true;
+                prior_grant = existing.grant;
+                if (addr.ip == sender.ip && addr.port == sender.port) break;   // exact match wins
+            }
         }
     }
 
@@ -1302,6 +1319,14 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // the handshake (VIV-151), so nobody needs to be at the host to click.
     if (!approval_gate_ || dev_auto || prior_approved || via_password) {
         client.approved = true;
+        if (prior_approved) {
+            client.grant = prior_grant;   // VIV-97/107
+            if (client.view_only_requested) {   // VIV-153: still only narrows
+                client.grant.input         = false;
+                client.grant.clipboard     = false;
+                client.grant.file_transfer = false;
+            }
+        }
         if (client.files) client.files->set_allow_receive(client.grant.file_transfer);
         // VIV-65: honour the audio grant here too.  For a CLI/dev host with
         // no gate the grant defaults to audio=true; on a prior_approved
@@ -1739,10 +1764,87 @@ void HostSession::handle_bw_probe_ack(const uint8_t* payload, size_t len,
               bw_bps / 1000, received, BW_PROBE_COUNT);
 }
 
-void HostSession::handle_input(const uint8_t* payload, size_t len) {
-    // Accept input from any connected client.
+void HostSession::release_held_input(ClientInfo& client, const char* why) {
+    if (client.keys_down.empty() && client.buttons_down == 0) return;
+    log::info("HostSession", "Releasing %zu key(s) and button mask 0x%02X held by a viewer (%s)",
+              client.keys_down.size(), client.buttons_down, why);
+    if (input_injector_) {
+        for (const auto& [id, sv] : client.keys_down) {
+            protocol::InputEvent up;
+            up.type = protocol::InputEventType::KeyUp;
+            up.scan_code = sv.first;
+            up.vk_code = sv.second;
+            input_injector_->inject(up);
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (!(client.buttons_down & (1u << i))) continue;
+            protocol::InputEvent up;
+            up.type = protocol::InputEventType::MouseButton;
+            up.button = static_cast<protocol::MouseButton>(i + 1);
+            up.pressed = false;
+            input_injector_->inject(up);
+        }
+    }
+    client.keys_down.clear();
+    client.buttons_down = 0;
+}
+
+void HostSession::handle_input(ClientInfo& client, const uint8_t* payload, size_t len) {
     protocol::InputEvent event;
     if (protocol::InputEvent::deserialize(payload, len, event)) {
+        // VIV-97: track what this viewer holds, and reconcile its reports.
+        switch (event.type) {
+        case protocol::InputEventType::KeyDown:
+            client.keys_down[protocol::input_key_id(event)] = {event.scan_code, event.vk_code};
+            break;
+        case protocol::InputEventType::KeyUp:
+            client.keys_down.erase(protocol::input_key_id(event));
+            break;
+        case protocol::InputEventType::MouseButton:
+            if (event.pressed) client.buttons_down |= protocol::mouse_button_bit(event.button);
+            else client.buttons_down &= static_cast<uint8_t>(~protocol::mouse_button_bit(event.button));
+            break;
+        case protocol::InputEventType::State: {
+            // Release what we hold that the viewer no longer does.  Never
+            // press anything: a late State must not resurrect a key.
+            std::vector<std::pair<uint16_t, uint16_t>> release;
+            for (auto it = client.keys_down.begin(); it != client.keys_down.end();) {
+                if (std::find(event.keys_held.begin(), event.keys_held.end(), it->first)
+                    == event.keys_held.end()) {
+                    release.push_back(it->second);
+                    it = client.keys_down.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            const uint8_t stale_buttons = client.buttons_down & static_cast<uint8_t>(~event.buttons_held);
+            client.buttons_down &= event.buttons_held;
+            if (!release.empty() || stale_buttons)
+                log::warn("HostSession",
+                          "Input resync: releasing %zu key(s), button mask 0x%02X (a key-up was lost)",
+                          release.size(), stale_buttons);
+            if (input_injector_) {
+                for (const auto& [scan, vk] : release) {
+                    protocol::InputEvent up;
+                    up.type = protocol::InputEventType::KeyUp;
+                    up.scan_code = scan;
+                    up.vk_code = vk;
+                    input_injector_->inject(up);
+                }
+                for (int i = 0; i < 8; ++i) {
+                    if (!(stale_buttons & (1u << i))) continue;
+                    protocol::InputEvent up;
+                    up.type = protocol::InputEventType::MouseButton;
+                    up.button = static_cast<protocol::MouseButton>(i + 1);
+                    up.pressed = false;
+                    input_injector_->inject(up);
+                }
+            }
+            return;   // bookkeeping only; not user activity
+        }
+        default:
+            break;
+        }
         if (input_injector_) input_injector_->inject(event);
         // Touch last-input for the idle-timeout feature.  Updated for
         // every event, not just successful injection, because client
@@ -1858,6 +1960,7 @@ void HostSession::disconnect_all_clients(protocol::DisconnectReason reason) {
     for (auto& kv : clients_) {
         send_disconnect(kv.second, reason);
         drain_files(kv.second, "The session ended");
+        release_held_input(kv.second, "disconnected");
     }
     clients_.clear();
     state_ = SessionState::Disconnected;
@@ -1895,6 +1998,7 @@ void HostSession::disconnect_client_by_pubkey(const std::string& pubkey_hex) {
         // not auto-reconnect) instead of waiting ~5s for the recv timeout —
         // sent while the cipher is still live (VIV-52).
         send_disconnect(client, protocol::DisconnectReason::Kicked);
+        release_held_input(client, "kicked");
         if (audio_sender_) audio_sender_->remove_destination(client.audio_dest);
         if (approval_gate_)
             approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
@@ -1904,6 +2008,53 @@ void HostSession::disconnect_client_by_pubkey(const std::string& pubkey_hex) {
         if (clients_.empty() && state_ == SessionState::Connected)
             state_ = SessionState::Disconnected;
         return;   // static keys are unique per client
+    }
+}
+
+size_t HostSession::viewer_count() const {
+    size_t n = 0;
+    for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+        bool seen = false;
+        if (it->second.has_static_pubkey) {
+            for (auto jt = clients_.begin(); jt != it; ++jt) {
+                if (jt->second.has_static_pubkey
+                    && std::memcmp(jt->second.static_pubkey, it->second.static_pubkey, 32) == 0) {
+                    seen = true;
+                    break;
+                }
+            }
+        }
+        if (!seen) ++n;
+    }
+    return n;
+}
+
+void HostSession::drop_stale_sessions(const net::SocketAddr& keep) {
+    auto kit = clients_.find(keep);
+    if (kit == clients_.end() || !kit->second.has_static_pubkey) return;
+    const ClientInfo& kept = kit->second;
+    std::vector<net::SocketAddr> stale;
+    for (const auto& [addr, c] : clients_) {
+        if (addr.ip == keep.ip && addr.port == keep.port) continue;
+        if (c.has_static_pubkey && std::memcmp(c.static_pubkey, kept.static_pubkey, 32) == 0)
+            stale.push_back(addr);
+    }
+    for (const auto& addr : stale) {
+        log::info("HostSession",
+                  "Dropping stale session %u.%u.%u.%u:%u — same viewer now on %u.%u.%u.%u:%u",
+                  (addr.ip >> 0) & 0xFF, (addr.ip >> 8) & 0xFF, (addr.ip >> 16) & 0xFF,
+                  (addr.ip >> 24) & 0xFF, addr.port, (keep.ip >> 0) & 0xFF, (keep.ip >> 8) & 0xFF,
+                  (keep.ip >> 16) & 0xFF, (keep.ip >> 24) & 0xFF, keep.port);
+        auto it = clients_.find(addr);
+        if (it == clients_.end()) continue;
+        release_held_input(it->second, "stale session");
+        // Same teardown as a timeout: the AudioSender entry aliases this
+        // session's cipher, and the gate entry would leave a prompt behind.
+        if (audio_sender_ && it->second.audio_registered)
+            audio_sender_->remove_destination(it->second.audio_dest);
+        if (approval_gate_)
+            approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
+        clients_.erase(it);
     }
 }
 

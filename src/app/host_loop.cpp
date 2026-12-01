@@ -513,7 +513,9 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             // dropped): the proportional-cut branch below computes
             // current*(n-1)/n = 0 at n=1 and slams the session to the
             // 1 Mbps floor.
-            const size_t n_clients = session.client_count();
+            // Viewers, not sessions: a reconnecting viewer's old session can
+            // overlap the new one for a round trip (VIV-107).
+            const size_t n_clients = session.viewer_count();
             if (!had_clients || n_clients <= 1) {
                 // First client: the capture geometry is real by now (the
                 // encoder just started) — refresh the auto default the
@@ -591,7 +593,7 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
 
         // Keep bitrate controller aware of client count so it can
         // divide the ceiling (total wire = bitrate × clients).
-        bitrate_ctl.set_client_count(session.client_count());
+        bitrate_ctl.set_client_count(session.viewer_count());
 
         // Feed BW probe result to bitrate controller (once).
         if (session.probe_bw_bps() > 0 && !session.probe_pending()) {

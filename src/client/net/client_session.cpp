@@ -398,31 +398,42 @@ bool ClientSession::establish(bool is_reconnect) {
     // to the first if none match.  Without the subnet match Windows
     // hosts often advertise Hyper-V / WSL adapters first (172.23.x,
     // 192.168.14.x, etc.) and we'd punch into a black hole.
+    lan_race_.clear();
     if (lookup_lan_count_ > 0
         && reflexive_addr_.ip != 0
         && reflexive_addr_.ip == host_addr_.ip) {
-        net::SocketAddr lan = lookup_lan_[0];
+        // Candidates on one of our own /24s first -- those are the ones
+        // routable from here -- then the rest, then the public address in
+        // case the router does hairpin NAT.  All of them get each HELLO;
+        // the one that answers wins (VIV-102: the first candidate alone was
+        // often a WSL or VMware switch and the connect simply timed out).
         const auto my_local = net::enumerate_local_ipv4(8);
-        for (size_t i = 0; i < lookup_lan_count_; ++i) {
-            const uint32_t cand_ip = lookup_lan_[i].ip;
-            for (uint32_t my_ip : my_local) {
-                // Compare /24 (low 24 bits in host order = top 3 octets;
-                // ip stored little-endian byte=octet so first 3 octets
-                // are bits 0..23).
-                if ((cand_ip & 0x00FFFFFFu) == (my_ip & 0x00FFFFFFu)) {
-                    lan = lookup_lan_[i];
-                    goto picked;
-                }
-            }
+        auto same_subnet = [&](uint32_t ip) {
+            // ip is stored octet-per-byte, so the low 24 bits are a.b.c.
+            for (uint32_t my_ip : my_local)
+                if ((ip & 0x00FFFFFFu) == (my_ip & 0x00FFFFFFu)) return true;
+            return false;
+        };
+        for (int pass = 0; pass < 2; ++pass)
+            for (size_t i = 0; i < lookup_lan_count_; ++i)
+                if (same_subnet(lookup_lan_[i].ip) == (pass == 0)) lan_race_.push_back(lookup_lan_[i]);
+        lan_race_.push_back(host_addr_);   // public endpoint, last
+        // Test hook: VIVORA_TEST_DEAD_LAN_FIRST=1 puts an unroutable address in
+        // front, to prove the race survives a dead first candidate.
+        if (const char* e = std::getenv("VIVORA_TEST_DEAD_LAN_FIRST"); e && e[0] == '1') {
+            net::SocketAddr dead;
+            dead.ip = 10u | (255u << 8) | (255u << 16) | (1u << 24);   // 10.255.255.1
+            dead.port = lan_race_[0].port;
+            lan_race_.insert(lan_race_.begin(), dead);
         }
-    picked:
         log::info("ClientSession",
-            "Same-NAT detected (both at %u.%u.%u.%u) — trying LAN candidate %u.%u.%u.%u:%u",
+            "Same-NAT detected (both at %u.%u.%u.%u) — racing %zu candidate(s), first %u.%u.%u.%u:%u",
             (reflexive_addr_.ip >>  0) & 0xff, (reflexive_addr_.ip >>  8) & 0xff,
             (reflexive_addr_.ip >> 16) & 0xff, (reflexive_addr_.ip >> 24) & 0xff,
-            (lan.ip >>  0) & 0xff, (lan.ip >>  8) & 0xff,
-            (lan.ip >> 16) & 0xff, (lan.ip >> 24) & 0xff, lan.port);
-        host_addr_ = lan;
+            lan_race_.size(),
+            (lan_race_[0].ip >>  0) & 0xff, (lan_race_[0].ip >>  8) & 0xff,
+            (lan_race_[0].ip >> 16) & 0xff, (lan_race_[0].ip >> 24) & 0xff, lan_race_[0].port);
+        host_addr_ = lan_race_[0];
     }
 
     // Prime a fresh Noise_NK handshake.  send_hello() will write msg1 into
@@ -590,6 +601,7 @@ void ClientSession::poll() {
             last_recv_time_ = Clock::now();
             if (state_ == SessionState::Reconnecting) reconnect_saw_packet_ = true;
             bytes_received_ += static_cast<uint64_t>(pkt.len);
+            last_rx_from_ = pkt.from;
             handle_packet(pkt.data, static_cast<size_t>(pkt.len));
         }
     } else {
@@ -600,6 +612,7 @@ void ClientSession::poll() {
             last_recv_time_ = Clock::now();
             if (state_ == SessionState::Reconnecting) reconnect_saw_packet_ = true;
             bytes_received_ += static_cast<uint64_t>(n);
+            last_rx_from_ = sender;
             handle_packet(buf, static_cast<size_t>(n));
         }
     }
@@ -718,6 +731,13 @@ void ClientSession::poll() {
             log::error("ClientSession", "Connection timed out");
             state_ = SessionState::Disconnected;
             return;
+        }
+        // Same-NAT race (VIV-102): the current msg1 to the next candidate.
+        if (!lan_race_.empty() && !relay_active_ && socket_ && race_next_ < lan_race_.size()
+            && std::chrono::duration_cast<std::chrono::milliseconds>(now - race_last_send_).count()
+                   >= RACE_STAGGER_MS) {
+            socket_->send_to(race_wire_.data(), race_wire_.size(), lan_race_[race_next_++]);
+            race_last_send_ = now;
         }
         auto since_hello = std::chrono::duration_cast<std::chrono::milliseconds>(
             now - last_hello_time_).count();
@@ -1255,6 +1275,21 @@ void ClientSession::handle_control(const uint8_t* payload, size_t len) {
     }
     handshake_complete_ = true;
 
+    // Same-NAT race (VIV-102): talk from now on to the candidate that answered.
+    if (!lan_race_.empty() && !relay_active_) {
+        for (const auto& a : lan_race_) {
+            if (a.ip == last_rx_from_.ip && a.port == last_rx_from_.port) {
+                if (a.ip != host_addr_.ip || a.port != host_addr_.port)
+                    log::info("ClientSession", "Host answered on %u.%u.%u.%u:%u — using it",
+                              (a.ip >> 0) & 0xff, (a.ip >> 8) & 0xff, (a.ip >> 16) & 0xff,
+                              (a.ip >> 24) & 0xff, a.port);
+                host_addr_ = a;
+                break;
+            }
+        }
+        lan_race_.clear();
+    }
+
     if (state_ == SessionState::Connecting || state_ == SessionState::Reconnecting) {
         const bool was_reconnect = (state_ == SessionState::Reconnecting);
         state_ = SessionState::Connected;
@@ -1463,7 +1498,16 @@ void ClientSession::send_hello() {
     hello.header.payload_len = static_cast<uint16_t>(hello.payload.size());
 
     auto wire = hello.serialize();
-    transport_send(wire.data(), wire.size());
+    if (!lan_race_.empty() && !relay_active_ && socket_) {
+        // The same msg1 to each candidate in turn (poll() sends it on): a
+        // fresh msg1 per address would reset the handshake every time.
+        race_wire_ = wire;
+        socket_->send_to(wire.data(), wire.size(), lan_race_[0]);
+        race_next_ = 1;
+        race_last_send_ = Clock::now();
+    } else {
+        transport_send(wire.data(), wire.size());
+    }
     last_hello_time_ = Clock::now();
 }
 
