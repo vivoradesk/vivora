@@ -107,6 +107,7 @@ bool ViewSession::start(const GuiViewConfig& cfg) {
     // VIV-54: auto-reconnect budget (the loop derives the banner peer label
     // from peer_pubkey_hex, so no separate label plumbing is needed).
     loop_cfg_.reconnect_timeout_ms = cfg_.reconnect_timeout_ms;
+    loop_cfg_.view_only            = cfg_.view_only;   // VIV-153
 
     // VIV-22: clipboard sync client-side.  ClipboardSync watches QClipboard
     // on this (GUI) thread; the loop drains/fills the bridge every iter().

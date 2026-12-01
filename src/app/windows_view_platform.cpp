@@ -147,6 +147,8 @@ void WindowsViewPlatform::set_status(const char* text) {
     if (window_) window_->set_status(text ? text : "");
 }
 
+QWidget* WindowsViewPlatform::overlay_anchor() { return window_.get(); }
+
 void WindowsViewPlatform::set_menu_actions(const vivora::MenuActions& actions) {
     if (window_) window_->set_menu_actions(actions);
 }

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
 #include "app/host_platform.h"
 #include "host/encode/video_encoder.h"
@@ -49,6 +50,8 @@ struct HostWorkerConfig {
     // exchanges clipboard updates with the GUI-thread ClipboardSync
     // through it.
     std::shared_ptr<vivora::ClipboardBridge> clipboard;
+    // Optional chat bridge (VIV-153).
+    std::shared_ptr<vivora::ChatBridge> chat;
 };
 
 // Owns a HostPlatform and runs run_host_loop on its own QThread.  The GUI

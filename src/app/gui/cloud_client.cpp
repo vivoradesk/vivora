@@ -5,6 +5,7 @@
 
 #include "common/utils/log.h"
 
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkReply>
@@ -342,6 +343,53 @@ void CloudClient::deleteDevice(const QString& deviceId) {
     });
 }
 
+// ── Wake-on-LAN through the mesh (VIV-153) ──────────────────────────────────
+
+void CloudClient::reportWakeInfo(const QString& deviceId, const QStringList& macs,
+                                 const QStringList& broadcasts) {
+    if (token_.isEmpty() || baseUrl_.isEmpty()) return;
+    QJsonObject body;
+    body["device_id"]  = deviceId;
+    body["macs"]       = QJsonArray::fromStringList(macs);
+    body["broadcasts"] = QJsonArray::fromStringList(broadcasts);
+    const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    sendAuthorized([this, payload] {
+        QNetworkRequest req{QUrl(baseUrl_ + "/devices/wake-info")};
+        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        req.setRawHeader("Authorization", "Bearer " + token_.toUtf8());
+        return nam_.post(req, payload);
+    }, [](int status, const QByteArray&, const QString&) {
+        if (status != 204)
+            log::info("Cloud", "wake-info not stored (status=%d; server may predate it)", status);
+    });
+}
+
+void CloudClient::wakeDevice(const QString& deviceId) {
+    if (token_.isEmpty() || baseUrl_.isEmpty()) {
+        emit wakeResult(deviceId, false, 0, "Not signed in");
+        return;
+    }
+    sendAuthorized([this, deviceId] {
+        QNetworkRequest req{QUrl(baseUrl_ + "/devices/" + deviceId + "/wake")};
+        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        req.setRawHeader("Authorization", "Bearer " + token_.toUtf8());
+        return nam_.post(req, QByteArray());
+    }, [this, deviceId](int status, const QByteArray& data, const QString& netErr) {
+        const QJsonObject obj = QJsonDocument::fromJson(data).object();
+        if (status == 200) {
+            emit wakeResult(deviceId, true, obj.value("relays").toInt(), QString());
+        } else if (status == 404 || status == 405) {
+            emit wakeResult(deviceId, false, 0, "The server doesn't support waking devices yet");
+        } else {
+            const QString err = obj.value("error").toString();
+            emit wakeResult(deviceId, false, 0,
+                            !err.isEmpty() ? err
+                            : status > 0 ? QString("server error (%1)").arg(status)
+                                         : netErr);
+        }
+    });
+}
+
 // ── Device stream (Server-Sent Events) ───────────────────────────────────────
 //
 // A single long-lived GET to /devices/stream.  The server pushes
@@ -466,10 +514,21 @@ void CloudClient::onDeviceStreamData() {
         }
         if (payload.isEmpty()) continue;
         const QJsonObject obj = QJsonDocument::fromJson(payload).object();
-        if (obj.value("type").toString() == "devices_changed") {
+        const QString type = obj.value("type").toString();
+        if (type == "devices_changed") {
             log::info("Cloud", "device stream: devices_changed (%s)",
                       obj.value("reason").toString().toUtf8().constData());
             emit devicesChanged();
+        } else if (type == "wake") {
+            // VIV-153: someone on this account wants a device woken; the
+            // receiver decides whether it is one of the relays.
+            auto strings = [&obj](const char* key) {
+                QStringList out;
+                for (const QJsonValue& v : obj.value(key).toArray()) out << v.toString();
+                return out;
+            };
+            emit wakeRelayRequested(strings("macs"), strings("broadcasts"),
+                                    strings("relays"));
         }
     }
 }

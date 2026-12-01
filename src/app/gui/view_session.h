@@ -45,6 +45,8 @@ struct GuiViewConfig {
     uint32_t reconnect_timeout_ms = 0;
     // VIV-178: this device's name as chosen in My devices (empty = hostname).
     std::string device_name;
+    // VIV-153: ask the host for a view-only session.
+    bool view_only = false;
 };
 
 // One active "Connect to peer" session in the GUI.

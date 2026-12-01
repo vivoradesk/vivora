@@ -26,6 +26,8 @@ ListView {
     currentIndex: -1
 
     signal peerActivated(string alias, string pubkey, string code)
+    // Same, but asks the host for a view-only session (no input, no clipboard).
+    signal peerActivatedViewOnly(string alias, string pubkey, string code)
 
     readonly property string monoFont:  App.monoFont
 
@@ -504,6 +506,12 @@ ListView {
                 strong: true
                 shortcut: "↵"
                 onTriggered: list.peerActivated(row.roleAlias, row.rolePubkey, row.roleCode)
+            }
+
+            MItem {
+                text: "Connect view-only"
+                glyph: "◉"
+                onTriggered: list.peerActivatedViewOnly(row.roleAlias, row.rolePubkey, row.roleCode)
             }
 
             MenuSeparator {

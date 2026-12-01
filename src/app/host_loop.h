@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
 #include "app/host_platform.h"
 #include "host/encode/video_encoder.h"
@@ -100,6 +101,8 @@ struct HostLoopConfig {
     // has to happen on this very thread, because SetThreadDesktop is per
     // thread and both capture and input injection run here.
     std::function<void()> per_tick;
+    // VIV-153 text chat with viewers (GUI mode only; null in the CLI).
+    std::shared_ptr<ChatBridge> chat;
 };
 
 // Run the host main loop.  Blocks until the client disconnects.

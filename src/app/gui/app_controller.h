@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
 #include "app/gui/address_book.h"
 #include "app/gui/announcements_client.h"
@@ -200,8 +201,11 @@ public:
 public slots:
     void startSharing();
     void stopSharing();
+    // viewOnly (VIV-153) asks the host for a session without input or
+    // clipboard; QML passes it from the "Connect view-only" menu item.
     void connectToPeer(const QString& peerCodeOrHex,
                        const QString& accountPubkeyHex = QString(),
+                       bool viewOnly = false,
                        const QString& accessPassword = QString());
     // VIV-151: dial with the host's unattended-access password.  A wrong or
     // locked-out password comes back as passwordRequired().
@@ -235,6 +239,15 @@ public slots:
                                        bool audio = true,
                                        bool fileTransfer = false);
     Q_INVOKABLE void rejectConnection(const QString& key);
+
+    // VIV-153 text chat with connected viewers.  Goes to every approved
+    // viewer; returns false when nobody is connected to receive it.
+    Q_INVOKABLE bool sendHostChat(const QString& text);
+
+    // VIV-153 Wake-on-LAN for an offline account device, relayed by another
+    // of the account's devices that is online on its network.  The outcome
+    // arrives as a toast.
+    Q_INVOKABLE void wakeDevice(const QString& deviceId, const QString& deviceName);
 
     // Force an immediate rendezvous re-registration.  QML calls this
     // from the Refresh button in the sharing card.
@@ -324,6 +337,8 @@ signals:
     void proRelayWouldHelp(const QString& peer);
     void sharingChanged();
     void clientCountChanged();
+    // VIV-153: a viewer sent a chat message.  `from` is its device name.
+    void hostChatReceived(const QString& from, const QString& text);
     void identityChanged();
     void activeViewsChanged();
     // Open the settings dialog.  Connected to QML which loads
@@ -362,7 +377,8 @@ signals:
                                      QString ipPort,
                                      bool    recognized,
                                      int     seenCount,
-                                     QString deviceName);
+                                     QString deviceName,
+                                     bool    viewOnlyRequested);
     // VIV-23: outgoing connect paused on a TOFU trust question.  QML shows
     // TrustPromptDialog; mismatch=false is the friendly first-connect
     // variant, mismatch=true is the red key-changed (possible MITM) one.
@@ -403,6 +419,12 @@ private:
     // lives on the GUI thread and owns the QClipboard wiring.  Both exist
     // only while sharing_ is true.
     std::shared_ptr<vivora::ClipboardBridge> hostClipboardBridge_;
+    // VIV-153 chat with viewers while sharing; drained by pollTimer_.
+    std::shared_ptr<vivora::ChatBridge>      hostChatBridge_;
+    // VIV-153: last wake info sent to the cloud, so it is re-sent only on change.
+    QString lastWakeInfo_;
+    void reportWakeInfo(bool force);
+    QHash<QString, QString> wakeNames_;   // deviceId -> name, for the result toast
     std::unique_ptr<ClipboardSync>           hostClipboardSync_;
     // Pending approval prompts: key -> (pubkeyHex, peerCode).  Lets
     // approveConnection() record/pin the viewer in the address book once
@@ -441,6 +463,7 @@ private:
     QString trustDial_;
     QString trustCode_;
     QString trustNewHex_;
+    bool    trustViewOnly_ = false;   // VIV-153: re-dial view-only too
 
     // VIV-29 license status (verified offline).
     bool    licenseValid_ = false;

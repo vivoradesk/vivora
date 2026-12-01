@@ -354,6 +354,14 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             }
         }
 
+        // VIV-153 chat: what the host user typed goes to every approved
+        // viewer; what viewers sent goes up to the GUI.
+        if (cfg.chat) {
+            for (auto& text : cfg.chat->take_outbound()) session.send_chat(text);
+            for (auto& in : session.take_chat())
+                cfg.chat->push_inbound({std::move(in.from), std::move(in.text)});
+        }
+
         // Auto-exit on "all clients disconnected" is CLI-only behaviour:
         // headless host process is one-shot per session.  GUI host stays
         // up indefinitely, polled by AppController, so we suppress the

@@ -9,6 +9,7 @@
 #include "client/net/video_receiver.h"
 #include "client/audio/audio_receiver.h"
 #include "common/audio/audio_output.h"
+#include "common/protocol/chat_channel.h"
 #include "common/protocol/clipboard_message.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/input_event.h"
@@ -136,6 +137,19 @@ public:
     // ask the user and retry.  Off (default) keeps the CLI behaviour:
     // silent pin on first contact, log + refuse on mismatch.
     void set_interactive_trust(bool on) { interactive_trust_ = on; }
+
+    // VIV-153 view-only.  set_view_only_request() asks the host, in every
+    // HELLO, to grant no input and no clipboard; call it before start().
+    // The host answers with a SessionGrant; until one arrives (or from a host
+    // that predates it) everything counts as allowed.
+    void set_view_only_request(bool on) { view_only_request_ = on; }
+    bool view_only_requested() const { return view_only_request_; }
+    bool host_allows_input() const {
+        return (grant_bits_ & protocol::GRANT_BIT_INPUT) != 0;
+    }
+    bool host_allows_clipboard() const {
+        return (grant_bits_ & protocol::GRANT_BIT_CLIPBOARD) != 0;
+    }
     bool has_trust_pending() const { return trust_pending_active_; }
     const TrustPending& trust_pending() const { return trust_pending_; }
 
@@ -303,7 +317,18 @@ public:
     // last call (latest wins).  Returns false if none arrived.
     bool take_new_clipboard(protocol::ClipboardMessage& out);
 
+    // VIV-153 text chat with the person at the host.  send_chat() returns
+    // false when there is no live session to send on; take_chat() pops what
+    // the host sent since the last call.  Resends ride poll().
+    struct ChatLine {
+        std::string from;   // empty: the person at the host; else another viewer
+        std::string text;
+    };
+    bool send_chat(const std::string& text);
+    std::vector<ChatLine> take_chat();
+
 private:
+    void send_chat_payload(const std::vector<uint8_t>& payload);
     void handle_packet(const uint8_t* data, size_t len);
     // Bring the transport up against the stored peer config: (re)bind/reuse the
     // socket, run the rendezvous lookup / same-NAT / relay path, prime a fresh
@@ -344,6 +369,13 @@ private:
     bool                       host_disconnected_ = false;
     protocol::DisconnectReason disconnect_reason_ = protocol::DisconnectReason::HostShutdown;
     VideoCodec host_codec_ = VideoCodec::HEVC;
+    // VIV-153: what the host granted (SessionGrantBits) and whether we asked
+    // to watch only.  All bits set until the host says otherwise.
+    uint8_t grant_bits_        = 0xFF;
+    // VIV-153 chat state.
+    protocol::ChatChannel    chat_;
+    std::vector<ChatLine>    chat_inbox_;
+    bool    view_only_request_ = false;
     // VIV-112: which codecs this client can decode, advertised to the host in
     // HELLO so it negotiates a codec we can actually play.  Defaults to "both"
     // (the pre-VIV-112 assumption) until the app layer sets the real probe

@@ -98,6 +98,7 @@ void MacViewPlatform::feed_menu_info() {
     mi.decoder         = QString::fromUtf8(last_stats_.decoder);
     mi.session_seconds = last_stats_.session_seconds;
     mi.connected       = last_stats_.width > 0;
+    mi.view_only       = last_stats_.view_only;
     menu_->set_info(mi);
 }
 

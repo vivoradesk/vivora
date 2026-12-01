@@ -13,6 +13,8 @@
 #include <functional>
 #include <vector>
 
+class QWidget;
+
 namespace vivora {
 
 class IVideoPipeline;  // app/video_pipeline.h (threaded pipeline, VIV-81)
@@ -48,6 +50,18 @@ struct StatsView {
     char     codec[8]    = {0};   // negotiated codec: "HEVC", "H.264"
     char     transport[8]= {0};   // "P2P" or "Relay"
     uint32_t session_seconds = 0; // elapsed since the session connected
+    // View-only state for the in-stream menu (VIV-153): see ViewOnlyState.
+    uint8_t  view_only = 0;
+};
+
+// Why input is not being sent, as the in-stream menu shows it (VIV-153).
+// Only Off and Local can be toggled from the menu; the other two are fixed
+// for the session.
+enum ViewOnlyState : uint8_t {
+    VIEW_ONLY_OFF       = 0,  // input flows
+    VIEW_ONLY_LOCAL     = 1,  // the viewer ticked "View only" in the menu
+    VIEW_ONLY_REQUESTED = 2,  // the viewer connected view-only
+    VIEW_ONLY_BY_HOST   = 3,  // the host did not grant control
 };
 
 // Callbacks the in-stream overlay menu (VIV-74) invokes when the user
@@ -70,6 +84,8 @@ struct MenuActions {
     // PerfReport, ~1s) — no stream restart needed.
     std::function<void(uint16_t)>  set_fps_cap;
     std::function<void(uint32_t)>  set_bitrate_cap_kbps;
+    // VIV-153: "Chat with host…" — the view loop opens its chat panel.
+    std::function<void()>          open_chat;
     // Initial control state for the menu combos: the persisted Settings
     // values the session was started with.
     uint16_t initial_fps_cap          = 0;
@@ -139,6 +155,11 @@ struct ViewPlatform {
 
     // Cleanup.
     virtual void shutdown() {}
+
+    // The stream's Qt widget, for placing overlay windows such as the chat
+    // panel (VIV-153).  nullptr when the stream is not a QWidget (macOS
+    // Cocoa view); overlays then centre on the primary screen.
+    virtual QWidget* overlay_anchor() { return nullptr; }
 };
 
 } // namespace vivora

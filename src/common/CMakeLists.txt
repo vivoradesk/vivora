@@ -10,11 +10,13 @@ add_library(vivora_common STATIC
     utils/policy.cpp
     protocol/packet.cpp
     protocol/clipboard_message.cpp
+    protocol/chat_channel.cpp
     net/socket.cpp
     net/frame_fragmenter.cpp
     net/frame_assembler.cpp
     net/fec_codec.cpp
     net/stun_client.cpp
+    net/wake_on_lan.cpp
     net/rendezvous_protocol.cpp
     net/relay_protocol.cpp
     audio/audio_codec.cpp

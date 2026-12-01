@@ -269,6 +269,10 @@ void HostSession::poll() {
             if (s == host::ApprovalState::Approved) {
                 client.approved = true;
                 client.grant = approval_gate_->get_grant(key);   // VIV-60
+                if (client.view_only_requested) {                 // VIV-153
+                    client.grant.input     = false;
+                    client.grant.clipboard = false;
+                }
                 log::info("HostSession",
                     "Client approved (input=%d clipboard=%d audio=%d file=%d)",
                     client.grant.input, client.grant.clipboard,
@@ -294,6 +298,7 @@ void HostSession::poll() {
                         (addr.ip >> 16) & 0xFF, (addr.ip >> 24) & 0xFF,
                         client.audio_port_pending);
                 }
+                send_grant(client);
                 log::info("HostSession", "Client approved — streaming starts");
             } else if (s == host::ApprovalState::Rejected) {
                 log::info("HostSession", "Client rejected — disconnecting");
@@ -312,6 +317,13 @@ void HostSession::poll() {
         if (since_ping > PING_INTERVAL_MS) {
             send_ping(client);
             client.last_ping_time = now;
+        }
+
+        // VIV-153: resend chat messages this viewer hasn't acked yet.
+        if (client.approved && client.chat.pending() > 0) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            for (const auto& p : client.chat.due(now_ms)) send_chat_payload(client, p);
         }
 
         // Feed RTT to sender for proactive K lowering (use worst RTT).
@@ -714,12 +726,54 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             // Skipped while a negotiated switch is still pending: codec_ is
             // about to change, and announcing it would bounce the viewer.
             if (!codec_change_pending_) send_codec(*client);
+            // Same healing for the grant (VIV-153): every viewer asks for a
+            // keyframe right after it is approved, so a lost SessionGrant
+            // is repeated within one IDR retry.
+            if (client->approved) send_grant(*client);
             break;
         case protocol::PacketType::MonitorListRequest:
             // host_loop owns the capture platform — flag the request and let
             // it enumerate + reply on its next tick (VIV-50).
             monitor_list_requested_ = true;
             break;
+        case protocol::PacketType::Chat: {
+            // VIV-153: only an approved viewer may talk to the host user.
+            if (!client->approved) break;
+            std::vector<uint8_t> reply;
+            std::string text;
+            const bool fresh = client->chat.receive(payload, payload_len, reply, text);
+            if (!reply.empty()) send_chat_payload(*client, reply);
+            if (fresh) {
+                IncomingChat in;
+                if (!client->device_name.empty()) {
+                    in.from = client->device_name;
+                } else {
+                    char ip[32];
+                    std::snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
+                        (sender.ip >> 0) & 0xFF, (sender.ip >> 8) & 0xFF,
+                        (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF);
+                    in.from = ip;
+                }
+                // One conversation for everybody: pass it on to the other
+                // viewers, labelled by the host (never by the sender).
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    Clock::now().time_since_epoch()).count();
+                size_t relayed = 0;
+                for (auto& [addr, other] : clients_) {
+                    if (&other == client) continue;
+                    if (!other.handshake_complete || !other.approved) continue;
+                    const auto p = other.chat.send(text, now_ms, in.from);
+                    if (p.empty()) continue;
+                    send_chat_payload(other, p);
+                    ++relayed;
+                }
+                in.text = std::move(text);
+                log::info("HostSession", "Chat from %s (%zu bytes), relayed to %zu viewer(s)",
+                          in.from.c_str(), in.text.size(), relayed);
+                if (chat_inbox_.size() < 256) chat_inbox_.push_back(std::move(in));
+            }
+            break;
+        }
         case protocol::PacketType::SelectMonitor: {
             protocol::SelectMonitorMessage m;
             if (protocol::SelectMonitorMessage::deserialize(payload, payload_len, m)) {
@@ -994,6 +1048,7 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // VIV-112 appends after the name:  caps_len(1) | caps(caps_len).
     std::string client_name;
     uint8_t client_caps = CODEC_CAP_ALL_KNOWN;  // legacy client (no field) = both
+    uint8_t hello_flags = 0;                    // VIV-153; legacy client = none
     {
         const int name_off = static_cast<int>(sizeof(HELLO_MAGIC)) + 2;
         if (inner_len > name_off) {
@@ -1008,6 +1063,14 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
                 const int caps_len = inner[caps_off];
                 if (caps_len >= 1 && caps_off + 1 + caps_len <= inner_len) {
                     client_caps = inner[caps_off + 1];   // byte 0 of the bitmask
+                }
+                // VIV-153 flags field right after the caps:
+                //   flags_len(1) | flags(flags_len)
+                const int flags_off = caps_off + 1 + caps_len;
+                if (flags_off < inner_len) {
+                    const int flags_len = inner[flags_off];
+                    if (flags_len >= 1 && flags_off + 1 + flags_len <= inner_len)
+                        hello_flags = inner[flags_off + 1];
                 }
             }
         }
@@ -1066,6 +1129,19 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     client.probe_pending  = false;
     client.probe_scheduled = false;   // re-arm deferred probe on each HELLO
     client.decode_caps    = client_caps;   // VIV-112
+    client.device_name    = client_name;   // VIV-153 chat label
+    // VIV-153: a view-only request only ever narrows.  A re-handshake from the
+    // same, already-approved viewer keeps the narrowed grant even if the new
+    // HELLO drops the flag; anyone else at this address starts from its own.
+    {
+        const bool asked = (hello_flags & protocol::HELLO_FLAG_VIEW_ONLY) != 0;
+        if (!prior_approved) client.grant = host::CapabilityGrant{};
+        client.view_only_requested = asked || (prior_approved && client.view_only_requested);
+        if (client.view_only_requested) {
+            client.grant.input     = false;
+            client.grant.clipboard = false;
+        }
+    }
 
     // VIV-112: flag host_loop to switch the live encoder if the negotiated
     // codec differs from what it's currently producing (codec_ tracks the live
@@ -1153,6 +1229,7 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
         }
         if (via_password)
             log::info("HostSession", "Viewer let in with the access password");
+        send_grant(client);   // VIV-153
     } else {
         // Pending — fire the popup.  The viewer's peer code + pubkey
         // fingerprint come from the static key the IK handshake just
@@ -1168,8 +1245,9 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
             (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF, sender.port);
         approval_gate_->notify_pending(
             host::HostApprovalGate::make_key(sender.ip, sender.port),
-            peer_code, pubkey_hex, ip, client_name);
-        log::info("HostSession", "Client %s awaiting approval", ip);
+            peer_code, pubkey_hex, ip, client_name, client.view_only_requested);
+        log::info("HostSession", "Client %s awaiting approval%s", ip,
+                  client.view_only_requested ? " (asks to view only)" : "");
     }
 
     // BW probe is delayed by ~250ms (see poll()).  Sending it here would
@@ -1268,6 +1346,56 @@ void HostSession::send_codec(ClientInfo& client) {
     pkt.header.timestamp   = 0;
     pkt.header.flags       = 0;
     pkt.payload.assign(1, static_cast<uint8_t>(codec_));
+    pkt.header.payload_len = 1;
+    auto wire = pkt.serialize();
+    send_sealed(client, wire);
+}
+
+void HostSession::send_chat_payload(ClientInfo& client,
+                                    const std::vector<uint8_t>& payload) {
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::Chat;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = 0;
+    pkt.header.flags       = 0;
+    pkt.payload            = payload;
+    pkt.header.payload_len = static_cast<uint16_t>(payload.size());
+    auto wire = pkt.serialize();
+    send_sealed(client, wire);
+}
+
+void HostSession::send_chat(const std::string& text) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+    size_t n = 0;
+    for (auto& [addr, client] : clients_) {
+        if (!client.handshake_complete || !client.approved) continue;
+        const auto payload = client.chat.send(text, now_ms);
+        if (payload.empty()) continue;
+        send_chat_payload(client, payload);
+        ++n;
+    }
+    log::info("HostSession", "Chat sent to %zu viewer(s) (%zu bytes)", n, text.size());
+}
+
+std::vector<IncomingChat> HostSession::take_chat() {
+    std::vector<IncomingChat> out;
+    out.swap(chat_inbox_);
+    return out;
+}
+
+void HostSession::send_grant(ClientInfo& client) {
+    uint8_t bits = 0;
+    if (client.grant.input)         bits |= protocol::GRANT_BIT_INPUT;
+    if (client.grant.clipboard)     bits |= protocol::GRANT_BIT_CLIPBOARD;
+    if (client.grant.audio)         bits |= protocol::GRANT_BIT_AUDIO;
+    if (client.grant.file_transfer) bits |= protocol::GRANT_BIT_FILE;
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::SessionGrant;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = 0;
+    pkt.header.flags       = 0;
+    pkt.payload.assign(1, bits);
     pkt.header.payload_len = 1;
     auto wire = pkt.serialize();
     send_sealed(client, wire);

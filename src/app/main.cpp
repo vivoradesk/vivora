@@ -58,6 +58,9 @@ int main(int argc, char* argv[]) {
          || std::strcmp(argv[i], "--view") == 0
          || std::strcmp(argv[i], "--set-access-password") == 0
          || std::strcmp(argv[i], "--clear-access-password") == 0
+         || std::strcmp(argv[i], "--wake") == 0        // VIV-153
+         || std::strncmp(argv[i], "--wake=", 7) == 0
+         || std::strcmp(argv[i], "--wake-info") == 0
          || std::strcmp(argv[i], "--help") == 0
          || std::strcmp(argv[i], "-h")     == 0
          || std::strcmp(argv[i], "--agent") == 0

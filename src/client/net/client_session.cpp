@@ -933,6 +933,13 @@ void ClientSession::poll() {
             }
         }
 
+        // VIV-153: resend chat messages the host hasn't acked yet.
+        if (chat_.pending() > 0) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            for (const auto& p : chat_.due(now_ms)) send_chat_payload(p);
+        }
+
         // VIV-22: one delayed clipboard re-send for UDP-loss resilience.
         // The host dedups by clip_id, so the repeat is idempotent.
         if (clip_resend_pending_) {
@@ -1078,6 +1085,33 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
                               c == VideoCodec::HEVC ? "HEVC" : "H.264");
                     host_codec_ = c;
                 }
+            }
+            break;
+        case protocol::PacketType::Chat: {
+            // VIV-153: a message from the person at the host, one the host
+            // relayed from another viewer, or an ack.
+            std::vector<uint8_t> reply;
+            ChatLine line;
+            const bool fresh = chat_.receive(payload, payload_len, reply, line.text, &line.from);
+            if (!reply.empty()) send_chat_payload(reply);
+            if (fresh) {
+                log::info("ClientSession", "Chat from %s (%zu bytes)",
+                          line.from.empty() ? "host" : "another viewer", line.text.size());
+                if (chat_inbox_.size() < 256) chat_inbox_.push_back(std::move(line));
+            }
+            break;
+        }
+        case protocol::PacketType::SessionGrant:
+            // VIV-153: what the host granted this session.  Repeated on every
+            // IdrRequest, so log only a change.
+            if (payload_len >= 1 && payload[0] != grant_bits_) {
+                grant_bits_ = payload[0];
+                log::info("ClientSession",
+                          "Host grant: input=%d clipboard=%d audio=%d file=%d",
+                          (grant_bits_ & protocol::GRANT_BIT_INPUT) ? 1 : 0,
+                          (grant_bits_ & protocol::GRANT_BIT_CLIPBOARD) ? 1 : 0,
+                          (grant_bits_ & protocol::GRANT_BIT_AUDIO) ? 1 : 0,
+                          (grant_bits_ & protocol::GRANT_BIT_FILE) ? 1 : 0);
             }
             break;
         case protocol::PacketType::HostStats:
@@ -1381,6 +1415,11 @@ void ClientSession::send_hello() {
     inner[inner_len++] = 1;                                   // caps_len
     inner[inner_len++] = decode_caps_;                        // caps[0]
 
+    // VIV-153 flags field: flags_len(1) | flags.  Always sent (zero = ask for
+    // full control) so the layout stays fixed; an older host ignores it.
+    inner[inner_len++] = 1;                                   // flags_len
+    inner[inner_len++] = view_only_request_ ? protocol::HELLO_FLAG_VIEW_ONLY : 0;
+
     uint8_t msg1[256];
     size_t msg1_len = handshake_.write_message(inner, inner_len,
                                                msg1, sizeof(msg1));
@@ -1431,6 +1470,8 @@ VideoCodec ClientSession::request_codec_downgrade() {
 
 void ClientSession::send_input(const protocol::InputEvent& event) {
     if (state_ != SessionState::Connected || !socket_) return;
+    // VIV-153: the host would drop it anyway; don't put it on the wire.
+    if (view_only_request_ || !host_allows_input()) return;
 
     auto payload = event.serialize();
 
@@ -1515,8 +1556,38 @@ void ClientSession::select_monitor(uint8_t index) {
     log::info("ClientSession", "Requested host display switch -> %u", index);
 }
 
+void ClientSession::send_chat_payload(const std::vector<uint8_t>& payload) {
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::Chat;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = 0;
+    pkt.header.flags       = 0;
+    pkt.payload            = payload;
+    pkt.header.payload_len = static_cast<uint16_t>(payload.size());
+    auto wire = pkt.serialize();
+    send_sealed(wire);
+}
+
+bool ClientSession::send_chat(const std::string& text) {
+    if (state_ != SessionState::Connected || !socket_) return false;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+    const auto payload = chat_.send(text, now_ms);
+    if (payload.empty()) return false;
+    send_chat_payload(payload);
+    log::info("ClientSession", "Chat sent (%zu bytes)", text.size());
+    return true;
+}
+
+std::vector<ClientSession::ChatLine> ClientSession::take_chat() {
+    std::vector<ChatLine> out;
+    out.swap(chat_inbox_);
+    return out;
+}
+
 void ClientSession::send_clipboard(const protocol::ClipboardMessage& msg) {
     if (state_ != SessionState::Connected || !socket_) return;
+    if (view_only_request_ || !host_allows_clipboard()) return;   // VIV-153
 
     const auto frags = protocol::fragment_clipboard(msg, ++clip_tx_id_);
     if (frags.empty()) {

@@ -38,6 +38,7 @@ add_executable(vivora
     legacy_cli.cpp
     host_loop.cpp
     view_loop.cpp
+    chat_sound.cpp
 )
 if(WIN32)
     # Build as a /SUBSYSTEM:WINDOWS exe so launching the GUI from
@@ -147,6 +148,7 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         gui/settings.cpp
         gui/address_book.cpp
         gui/cloud_client.cpp
+        gui/wake_on_lan.cpp
         gui/device_mesh_model.cpp
         gui/update_checker.cpp
         gui/announcements_client.cpp
@@ -249,6 +251,9 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/PasswordPromptDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RelayProDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RemoveDeviceDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/HostChatDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/ChatView.qml
+        ${CMAKE_SOURCE_DIR}/qml/ViewerChat.qml
         ${CMAKE_SOURCE_DIR}/qml/ScreenRecordingPermissionDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDeviceRow.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDialog.qml
@@ -366,6 +371,8 @@ target_sources(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src/client/render/stream_menu.cpp
     # "Switch monitor…" panel (VIV-50) — pure Qt Widgets, same hosting.
     ${CMAKE_SOURCE_DIR}/src/client/render/monitor_panel.cpp
+    # Text chat window over the stream (VIV-153) — pure Qt Widgets.
+    ${CMAKE_SOURCE_DIR}/src/client/render/chat_panel.cpp
 )
 target_include_directories(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src

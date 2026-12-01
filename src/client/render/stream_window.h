@@ -96,6 +96,9 @@ private:
     // Apply shape+visibility → setCursor().  Called from the two hooks above
     // whenever either half changes.
     void refresh_cursor();
+    // View-only (VIV-153): no input reaches the host, so keep the local
+    // cursor visible and free -- no relative mode, no ClipCursor.
+    void set_view_only(bool on);
 
     // Relative mode (cursor hidden on host, e.g. game/3D app).  The local
     // cursor is clipped to the window, warped back to centre after every
@@ -127,6 +130,7 @@ private:
     std::unordered_map<uint32_t, QCursor> cursor_cache_;
     uint32_t active_shape_id_ = 0;
     bool host_cursor_visible_ = true;
+    bool view_only_ = false;
     bool have_active_shape_ = false;
     // True once a host-provided shape has actually been applied, so a
     // not-yet-arrived id can hold the current cursor instead of reverting.

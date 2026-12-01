@@ -34,6 +34,7 @@ QVariant DeviceMeshModel::data(const QModelIndex& index, int role) const {
         // shows this instead of a fake IP).
         case HostRole:     return d.peerCode;
         case PubkeyRole:   return d.pubkey;
+        case WakeableRole: return d.wakeable;
         default:           return {};
     }
 }
@@ -50,6 +51,7 @@ QHash<int, QByteArray> DeviceMeshModel::roleNames() const {
         {PeerCodeRole, "peerCode"},
         {HostRole,     "host"},
         {PubkeyRole,   "pubkey"},
+        {WakeableRole, "wakeable"},
     };
 }
 
@@ -67,6 +69,7 @@ QVariantMap DeviceMeshModel::get(int row) const {
     m["peerCode"] = d.peerCode;
     m["host"]     = d.peerCode;
     m["pubkey"]   = d.pubkey;
+    m["wakeable"] = d.wakeable;
     return m;
 }
 
@@ -128,6 +131,7 @@ void DeviceMeshModel::setDevices(const QJsonArray& devices) {
         d.pubkey   = o.value("pubkey").toString();
         d.peerCode = o.value("peer_code").toString();
         d.online   = o.value("online").toBool();
+        d.wakeable = o.value("wakeable").toBool();   // VIV-153; absent = false
         d.current  = o.value("is_current").toBool();
         d.warned   = o.value("key_changed").toBool();
         d.seen     = d.current ? QStringLiteral("now")

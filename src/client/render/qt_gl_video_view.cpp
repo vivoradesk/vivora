@@ -724,6 +724,7 @@ void QtGlVideoView::keyPressEvent(QKeyEvent* e)   {
 
 void QtGlVideoView::update_stats(const StatsView& stats) {
     last_stats_ = stats;
+    set_view_only(stats.view_only != 0);
     if (hud_visible_) {
         rebuild_hud_text();
         position_hud();
@@ -809,6 +810,7 @@ void QtGlVideoView::feed_menu_info() {
     mi.decoder         = QString::fromUtf8(last_stats_.decoder);
     mi.session_seconds = last_stats_.session_seconds;
     mi.connected       = last_stats_.width > 0;
+    mi.view_only       = last_stats_.view_only;
     menu_->set_info(mi);
 }
 
@@ -869,7 +871,7 @@ void QtGlVideoView::upload_cursor_shape(const protocol::CursorShapeMessage& shap
 
     if (have_active_shape_ && shape.shape_id == active_shape_id_) {
         auto it = cursor_cache_.find(active_shape_id_);
-        if (it != cursor_cache_.end()) setCursor(it->second);
+        if (it != cursor_cache_.end() && !view_only_) setCursor(it->second);
     }
 }
 
@@ -924,7 +926,7 @@ bool QtGlVideoView::is_x11_session() const {
 }
 
 void QtGlVideoView::enter_relative_mode() {
-    if (relative_mode_) return;
+    if (relative_mode_ || view_only_) return;
     if (!is_x11_session()) {
         log::warn("CURSOR", "relative mode requested but session is not X11 (%s) — ignoring",
                   QGuiApplication::platformName().toUtf8().constData());
@@ -952,7 +954,21 @@ void QtGlVideoView::exit_relative_mode() {
               saved_global_pos_.x(), saved_global_pos_.y());
 }
 
+void QtGlVideoView::set_view_only(bool on) {
+    if (view_only_ == on) return;
+    view_only_ = on;
+    if (on)                                       exit_relative_mode();
+    else if (!host_cursor_visible_ && hasFocus()) enter_relative_mode();
+    refresh_cursor();
+}
+
 void QtGlVideoView::refresh_cursor() {
+    // View-only: the local pointer is the viewer's own, not the host's, so
+    // show a plain arrow rather than the host's shape (or nothing).
+    if (view_only_) {
+        setCursor(Qt::ArrowCursor);
+        return;
+    }
     if (!host_cursor_visible_) {
         setCursor(Qt::BlankCursor);
         return;

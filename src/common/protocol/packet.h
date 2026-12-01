@@ -51,6 +51,32 @@ enum class PacketType : uint8_t {
                                 // in answer to each IdrRequest so a lost
                                 // announcement heals.  Clients older than this
                                 // ignore the unknown direction.
+    SessionGrant       = 0x1D,  // Host → client: what this session may do
+                                // (VIV-153).  Payload: one byte of
+                                // SessionGrantBits.  Sent when the session is
+                                // approved and again with every IdrRequest
+                                // answer, so a lost one heals.  An older host
+                                // never sends it and the client then assumes
+                                // everything is allowed; an older client
+                                // ignores it.
+    Chat               = 0x1E,  // Both ways: one ChatChannel payload, a text
+                                // message or its ack (VIV-153).  Only
+                                // between approved sessions.
+};
+
+// Bits of the SessionGrant payload byte.
+enum SessionGrantBits : uint8_t {
+    GRANT_BIT_INPUT     = 0x01,  // keyboard and mouse reach the host
+    GRANT_BIT_CLIPBOARD = 0x02,  // clipboard sync in both directions
+    GRANT_BIT_AUDIO     = 0x04,  // host audio is streamed
+    GRANT_BIT_FILE      = 0x08,  // file transfer (VIV-39)
+};
+
+// Bits of the optional HELLO flags field (VIV-153), which follows the codec
+// caps field:  flags_len(1) | flags(flags_len).  A host that predates it stops
+// reading after the caps and treats the viewer as asking for full control.
+enum HelloFlagBits : uint8_t {
+    HELLO_FLAG_VIEW_ONLY = 0x01,  // viewer asks to watch only: no input, no clipboard
 };
 
 // Reason carried in a Disconnect packet's single-byte payload.  Lets the
