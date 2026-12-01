@@ -62,6 +62,12 @@ enum class PacketType : uint8_t {
     Chat               = 0x1E,  // Both ways: one ChatChannel payload, a text
                                 // message or its ack (VIV-153).  Only
                                 // between approved sessions.
+    FileTransfer       = 0x1F,  // Both ways: one FileTransferEngine message
+                                // (VIV-39): offer / accept / data / ack / done
+                                // / cancel.  Only between approved sessions;
+                                // the receiving side also needs the
+                                // file-transfer grant.  0x1D/0x1E are taken
+                                // by VIV-153 (SessionGrant, Chat).
 };
 
 // Bits of the SessionGrant payload byte.

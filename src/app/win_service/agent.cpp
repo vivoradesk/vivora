@@ -94,7 +94,8 @@ bool AgentContext::begin() {
 
     gate_ = std::make_shared<host::HostApprovalGate>();
     gate_->set_callback([this](uint64_t key, const std::string&, const std::string& pubkey_hex,
-                               const std::string& ip_port, const std::string&) {
+                               const std::string& ip_port, const std::string&,
+                               bool /*view_only*/) {
         decide(key, pubkey_hex, ip_port);
     });
     return true;

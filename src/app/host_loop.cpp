@@ -109,6 +109,7 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     if (cfg.approval_gate) session.set_approval_gate(cfg.approval_gate);
     if (!cfg.host_identity_path.empty())
         session.set_host_identity_path(cfg.host_identity_path);
+    if (!cfg.file_receive_dir.empty()) session.set_file_receive_dir(cfg.file_receive_dir);
     if (cfg.stun_server && *cfg.stun_server) {
         net::SocketAddr stun = net::resolve_host_port(cfg.stun_server);
         if (stun.ip == 0) {
@@ -360,6 +361,29 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             for (auto& text : cfg.chat->take_outbound()) session.send_chat(text);
             for (auto& in : session.take_chat())
                 cfg.chat->push_inbound({std::move(in.from), std::move(in.text)});
+        }
+
+        // VIV-39 file transfer: GUI commands in, events out.  The CLI has no
+        // GUI, so it just logs how each transfer ended.
+        {
+            if (cfg.files) {
+                for (auto& c : cfg.files->take_commands()) {
+                    if (c.type == FileBridge::Command::Send) session.send_file(c.path);
+                    else session.cancel_file(c.client_key, c.id, c.incoming);
+                }
+            }
+            auto evs = session.take_file_events();
+            for (const auto& he : evs) {
+                using E = protocol::FileTransferEngine::Event;
+                const auto& e = he.ev;
+                if (e.type == E::Completed || e.type == E::Failed || e.type == E::Cancelled)
+                    log::info("HOST", "File %s %s %s: %s%s%s",
+                              e.incoming ? "from" : "to", he.from.c_str(), e.name.c_str(),
+                              e.type == E::Completed ? "done" : e.type == E::Failed ? "failed" : "cancelled",
+                              (e.path.empty() && e.error.empty()) ? "" : " - ",
+                              !e.path.empty() ? e.path.c_str() : e.error.c_str());
+            }
+            if (cfg.files) cfg.files->push_events(std::move(evs));
         }
 
         // Auto-exit on "all clients disconnected" is CLI-only behaviour:

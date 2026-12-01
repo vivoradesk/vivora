@@ -51,7 +51,7 @@ Dialog {
     property bool   grantInput:     true
     property bool   grantClipboard: true
     property bool   grantAudio:     true
-    property bool   grantFile:      false
+    property bool   grantFile:      true
     // The viewer connected view-only (VIV-153).  The host enforces it, so the
     // control and clipboard rows show off and can't be switched on.
     property bool   viewOnlyRequested: false
@@ -79,7 +79,7 @@ Dialog {
         dialog.grantClipboard = true
         // Audio defaults from the "Audio on by default" setting (VIV-65).
         dialog.grantAudio = dialog.audioDefaultOn
-        dialog.grantFile = false
+        dialog.grantFile = true
     }
 
     // Transport hint derived from the source IP — LAN for RFC1918 /
@@ -326,8 +326,9 @@ Dialog {
             }
             GrantRow {
                 glyph: "🗀"; label: "File transfer"
-                on: dialog.grantFile
-                interactive: false
+                on: dialog.grantFile && !dialog.viewOnlyRequested
+                interactive: !dialog.viewOnlyRequested
+                onToggled: dialog.grantFile = !dialog.grantFile
             }
         }
 

@@ -4,6 +4,7 @@
 #ifdef VIVORA_LINUX
 
 #include "app/linux_view_platform.h"
+#include "client/render/file_drop_filter.h"
 #include "common/utils/log.h"
 
 #include <QString>
@@ -158,6 +159,10 @@ void LinuxViewPlatform::set_status(const char* text) {
 }
 
 QWidget* LinuxViewPlatform::overlay_anchor() { return window_.get(); }
+
+void LinuxViewPlatform::set_file_drop_callback(FileDropCallback cb) {
+    vivora::FileDropFilter::install(view_, std::move(cb));   // VIV-39
+}
 
 void LinuxViewPlatform::set_menu_actions(const vivora::MenuActions& actions) {
     if (view_) view_->set_menu_actions(actions);

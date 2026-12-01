@@ -500,6 +500,9 @@ void ClientSession::recv_thread_proc() {
 }
 
 void ClientSession::stop() {
+    // VIV-39: end transfers while the socket can still say so; part files of
+    // incoming ones stay for a resume.
+    if (files_) files_->cancel_all("Disconnected");
     stop_audio();
     // Stop the receive thread before closing the socket it reads (VIV-81).
     if (recv_running_.exchange(false)) {
@@ -940,6 +943,13 @@ void ClientSession::poll() {
             for (const auto& p : chat_.due(now_ms)) send_chat_payload(p);
         }
 
+        // VIV-39: drive file transfers (pacing, acks, retransmits).
+        if (files_) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            files_->tick(now_ms);
+        }
+
         // VIV-22: one delayed clipboard re-send for UDP-loss resilience.
         // The host dedups by clip_id, so the repeat is idempotent.
         if (clip_resend_pending_) {
@@ -1114,6 +1124,12 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
                           (grant_bits_ & protocol::GRANT_BIT_FILE) ? 1 : 0);
             }
             break;
+        case protocol::PacketType::FileTransfer: {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now().time_since_epoch()).count();
+            files().on_packet(payload, payload_len, now_ms);
+            break;
+        }
         case protocol::PacketType::HostStats:
             // Host's current encoder target bitrate (kbps, u32 LE) — for the
             // "encoding (actual)" HUD readout (VIV-82).
@@ -1583,6 +1599,53 @@ std::vector<ClientSession::ChatLine> ClientSession::take_chat() {
     std::vector<ChatLine> out;
     out.swap(chat_inbox_);
     return out;
+}
+
+protocol::FileTransferEngine& ClientSession::files() {
+    if (!files_) {
+        files_ = std::make_unique<protocol::FileTransferEngine>(
+            [this](const std::vector<uint8_t>& payload) {
+                if (state_ != SessionState::Connected || !socket_) return;
+                protocol::Packet pkt;
+                pkt.header.type        = protocol::PacketType::FileTransfer;
+                pkt.header.seq_no      = 0;
+                pkt.header.timestamp   = 0;
+                pkt.header.flags       = 0;
+                pkt.payload            = payload;
+                pkt.header.payload_len = static_cast<uint16_t>(payload.size());
+                auto wire = pkt.serialize();
+                send_sealed(wire);
+            });
+        files_->set_receive_dir(file_receive_dir_.empty()
+            ? protocol::FileTransferEngine::default_download_dir() : file_receive_dir_);
+        // The user chose to connect to this host; take what it sends.
+        files_->set_allow_receive(true);
+    }
+    return *files_;
+}
+
+uint32_t ClientSession::send_file(const std::string& utf8_path, std::string* error) {
+    if (state_ != SessionState::Connected) {
+        if (error) *error = "Not connected";
+        return 0;
+    }
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+    return files().send_file(utf8_path, now_ms, error);
+}
+
+void ClientSession::cancel_file(uint32_t id, bool incoming) {
+    if (files_) files_->cancel(id, incoming);
+}
+
+void ClientSession::set_file_receive_dir(const std::string& utf8_dir) {
+    file_receive_dir_ = utf8_dir;
+    if (files_) files_->set_receive_dir(utf8_dir);
+}
+
+std::vector<protocol::FileTransferEngine::Event> ClientSession::take_file_events() {
+    if (!files_) return {};
+    return files_->take_events();
 }
 
 void ClientSession::send_clipboard(const protocol::ClipboardMessage& msg) {

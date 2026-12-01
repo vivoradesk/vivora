@@ -139,6 +139,8 @@ void HostWorker::runOnWorkerThread() {
     lcfg.approval_gate      = cfg_.approval_gate;
     lcfg.clipboard          = cfg_.clipboard;   // VIV-22
     lcfg.chat               = cfg_.chat;        // VIV-153
+    lcfg.file_receive_dir   = cfg_.file_receive_dir;   // VIV-39
+    lcfg.files              = cfg_.files;
     lcfg.rendezvous_refresh_flag = &rendezvous_refresh_flag_;
     lcfg.access_password_reload_flag = &access_password_reload_flag_;
     // Bounce the idle warning through a queued connection so the toast

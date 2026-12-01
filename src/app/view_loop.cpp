@@ -4,6 +4,10 @@
 #include "app/view_loop.h"
 #include "app/chat_sound.h"
 #include "client/render/chat_panel.h"
+#include "client/render/file_transfer_panel.h"
+#include <QApplication>
+#include <QFileDialog>
+#include <QStandardPaths>
 #include "common/crypto/host_identity.h"
 #include "common/net/socket.h"
 #include "common/protocol/cursor_message.h"
@@ -85,6 +89,7 @@ void ViewLoopState::teardown() {
     if (torn_down_) return;
     torn_down_ = true;
     chat_panel_.reset();   // a Qt window: drop it before the platform goes
+    file_panel_.reset();   // a Qt window: drop it before the platform goes
     // Stop the decode thread before the session/platform (and the pipeline it
     // drives) are torn down (VIV-81).
     if (decode_running_.exchange(false)) {
@@ -128,6 +133,65 @@ uint8_t ViewLoopState::view_only_state(const client::ClientSession& session) con
     if (session.view_only_requested()) return VIEW_ONLY_REQUESTED;
     if (!session.host_allows_input())  return VIEW_ONLY_BY_HOST;
     return view_only_.load(std::memory_order_relaxed) ? VIEW_ONLY_LOCAL : VIEW_ONLY_OFF;
+}
+
+void ViewLoopState::open_file_panel(bool activate) {
+    if (!file_panel_) {
+        file_panel_ = std::make_unique<FileTransferPanel>();
+        QObject::connect(file_panel_.get(), &FileTransferPanel::cancelRequested,
+                         [this](uint32_t id, bool incoming) { session_.cancel_file(id, incoming); });
+        QObject::connect(file_panel_.get(), &FileTransferPanel::sendFilesRequested,
+                         [this]() { pick_and_send_files(); });
+    }
+    file_panel_->show_near(platform_ ? platform_->overlay_anchor() : nullptr, activate);
+}
+
+void ViewLoopState::send_files(const std::vector<std::string>& paths) {
+    for (const auto& p : paths) {
+        std::string err;
+        if (session_.send_file(p, &err) == 0)
+            log::warn("VIEW", "Can't send %s: %s", p.c_str(), err.c_str());
+        else
+            log::info("VIEW", "Sending %s", p.c_str());
+    }
+    pump_files(session_);   // show the rows right away
+}
+
+void ViewLoopState::pick_and_send_files() {
+    const QStringList picked = QFileDialog::getOpenFileNames(
+        platform_ ? platform_->overlay_anchor() : nullptr, "Send files to the host",
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
+    std::vector<std::string> paths;
+    for (const QString& f : picked) paths.push_back(f.toStdString());
+    if (!paths.empty()) send_files(paths);
+}
+
+void ViewLoopState::pump_files(client::ClientSession& session) {
+    // CLI --send-file: queue once the session is up.
+    if (!cli_files_sent_ && cfg_ && !cfg_->send_files.empty()
+        && session.state() == client::SessionState::Connected) {
+        cli_files_sent_ = true;
+        send_files(cfg_->send_files);
+        return;
+    }
+    auto events = session.take_file_events();
+    if (events.empty()) return;
+    for (const auto& e : events) {
+        using E = protocol::FileTransferEngine::Event;
+        if (e.type == E::Completed || e.type == E::Failed || e.type == E::Cancelled
+            || e.type == E::Started) {
+            log::info("VIEW", "File %s %s: %s%s%s", e.incoming ? "from host" : "to host",
+                      e.name.c_str(),
+                      e.type == E::Completed ? "done" : e.type == E::Started ? "started"
+                      : e.type == E::Failed ? "failed" : "cancelled",
+                      e.path.empty() && e.error.empty() ? "" : " - ",
+                      !e.path.empty() ? e.path.c_str() : e.error.c_str());
+        }
+    }
+    // Only the GUI gets a panel; a headless CLI session just logs.
+    if (!platform_ || (!platform_->overlay_anchor() && !QApplication::instance())) return;
+    if (!file_panel_ || !file_panel_->isVisible()) open_file_panel(/*activate=*/false);
+    for (const auto& e : events) file_panel_->on_event(e);
 }
 
 static bool ftrace() {
@@ -293,6 +357,7 @@ bool ViewLoopState::iter_threaded() {
     if (!platform.pump_events()) return false;
     session.poll();
     pump_chat(session);   // VIV-153
+    pump_files(session);   // VIV-39
 
     // VIV-54: while reconnecting, show the banner and hold the window open,
     // skipping normal frame handling.  Also fires the resume IDR on success.
@@ -895,6 +960,11 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     // callbacks fire from Qt's event pump inside pump_events()).
     actions.request_monitors = [this]() { session_.request_monitor_list(); };
     actions.open_chat        = [this]() { open_chat(/*activate=*/true); };   // VIV-153
+    actions.send_files       = [this]() { pick_and_send_files(); };   // VIV-39
+    platform.set_file_drop_callback([this](const std::vector<std::string>& files) {
+        open_file_panel(/*activate=*/false);
+        send_files(files);
+    });
     actions.select_monitor   = [this](uint32_t idx) {
         session_.select_monitor(static_cast<uint8_t>(idx));
     };
@@ -944,6 +1014,7 @@ bool ViewLoopState::iter() {
 
     session.poll();
     pump_chat(session);   // VIV-153
+    pump_files(session);   // VIV-39
 
     // VIV-54: while reconnecting, show the banner and hold the window open,
     // skipping normal frame handling.  Also fires the resume IDR on success.

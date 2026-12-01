@@ -4,6 +4,7 @@
 #ifdef VIVORA_WINDOWS
 
 #include "app/windows_view_platform.h"
+#include "client/render/file_drop_filter.h"
 #include <windows.h>
 #include "common/utils/log.h"
 #include <utility>
@@ -148,6 +149,10 @@ void WindowsViewPlatform::set_status(const char* text) {
 }
 
 QWidget* WindowsViewPlatform::overlay_anchor() { return window_.get(); }
+
+void WindowsViewPlatform::set_file_drop_callback(FileDropCallback cb) {
+    vivora::FileDropFilter::install(window_.get(), std::move(cb));   // VIV-39
+}
 
 void WindowsViewPlatform::set_menu_actions(const vivora::MenuActions& actions) {
     if (window_) window_->set_menu_actions(actions);

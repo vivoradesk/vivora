@@ -72,6 +72,13 @@ QPixmap draw_icon(int kind, QColor c, int sz = 16) {
         p.drawPath(path);
         p.drawLine(QPointF(5, s - 4), QPointF(4.5, s - 1.2));
         p.drawLine(QPointF(4.5, s - 1.2), QPointF(8, s - 4));
+    } else if (kind == 4) {                // upload: arrow into a tray
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2, s - 6));
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2 - 3.5, 5.5));
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2 + 3.5, 5.5));
+        p.drawLine(QPointF(2.5, s - 5), QPointF(2.5, s - 2));
+        p.drawLine(QPointF(2.5, s - 2), QPointF(s - 2.5, s - 2));
+        p.drawLine(QPointF(s - 2.5, s - 2), QPointF(s - 2.5, s - 5));
     }
     p.end();
     return pm;
@@ -332,6 +339,11 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
     chat_btn_ = make_button(3, "Chat with host…", kIconLight,
                             QColor("#e6e8ec"), nullptr, false);
     root->addWidget(chat_btn_);
+    // VIV-39: send files to the host (drag-and-drop onto the stream works too).
+    root->addSpacing(10);
+    files_btn_ = make_button(4, "Send files…", kIconLight,
+                             QColor("#e6e8ec"), nullptr, false);
+    root->addWidget(files_btn_);
 
     root->addSpacing(10);
     fullscreen_btn_ = make_button(1, "Toggle fullscreen (F11)", kIconLight,
@@ -405,6 +417,10 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
     connect(chat_btn_, &QPushButton::clicked, this, [this]() {
         close_menu();
         if (actions_.open_chat) actions_.open_chat();
+    });
+    connect(files_btn_, &QPushButton::clicked, this, [this]() {
+        close_menu();
+        if (actions_.send_files) actions_.send_files();
     });
     connect(fullscreen_btn_, &QPushButton::clicked, this,
             [this]() { emit fullscreenToggled(); });

@@ -5,6 +5,7 @@
 
 #include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
+#include "app/file_bridge.h"
 #include "app/host_platform.h"
 #include "host/encode/video_encoder.h"
 #include "host/session/host_approval_gate.h"
@@ -52,6 +53,9 @@ struct HostWorkerConfig {
     std::shared_ptr<vivora::ClipboardBridge> clipboard;
     // Optional chat bridge (VIV-153).
     std::shared_ptr<vivora::ChatBridge> chat;
+    // VIV-39 file transfer: where viewers' files go, and the GUI handoff.
+    std::string                         file_receive_dir;
+    std::shared_ptr<vivora::FileBridge> files;
 };
 
 // Owns a HostPlatform and runs run_host_loop on its own QThread.  The GUI

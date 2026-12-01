@@ -86,6 +86,8 @@ struct MenuActions {
     std::function<void(uint32_t)>  set_bitrate_cap_kbps;
     // VIV-153: "Chat with host…" — the view loop opens its chat panel.
     std::function<void()>          open_chat;
+    // VIV-39: "Send files…" — the view loop opens a file picker.
+    std::function<void()>          send_files;
     // Initial control state for the menu combos: the persisted Settings
     // values the session was started with.
     uint16_t initial_fps_cap          = 0;
@@ -160,6 +162,11 @@ struct ViewPlatform {
     // panel (VIV-153).  nullptr when the stream is not a QWidget (macOS
     // Cocoa view); overlays then centre on the primary screen.
     virtual QWidget* overlay_anchor() { return nullptr; }
+
+    // VIV-39: files dropped on the stream window (UTF-8 paths).  Platforms
+    // without drop support ignore it; "Send files…" in the menu still works.
+    using FileDropCallback = std::function<void(const std::vector<std::string>&)>;
+    virtual void set_file_drop_callback(FileDropCallback /*cb*/) {}
 };
 
 } // namespace vivora

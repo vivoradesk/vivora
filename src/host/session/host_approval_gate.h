@@ -25,14 +25,15 @@ enum class ApprovalState : int {
 //   audio         — stream host audio to this viewer (enforced, VIV-65 —
 //                   when false the viewer's audio destination is never
 //                   registered with AudioSender, so no audio is sent)
-//   file_transfer — accept file-transfer offers (honoured once VIV-39 lands)
-// input/clipboard/audio are enforced today; file_transfer flag is carried +
-// stored so the feature can gate on it when implemented.
+//   file_transfer — accept files this viewer sends (enforced, VIV-39).  On
+//                   by default like input: a viewer with keyboard control
+//                   can already put any file on the machine.
+// All four are enforced.
 struct CapabilityGrant {
     bool input         = true;
     bool clipboard     = true;
     bool audio         = true;
-    bool file_transfer = false;
+    bool file_transfer = true;
 };
 
 // Shared object that gates incoming host connections behind a user
@@ -53,6 +54,13 @@ public:
         const std::string& ip_port,
         const std::string& device_name,
         bool view_only_requested)>;
+    // A viewer got in with the access password (VIV-151): nobody was asked.
+    using PasswordLoginCallback = std::function<void(
+        uint64_t key,
+        const std::string& peer_code,
+        const std::string& pubkey_hex,
+        const std::string& ip_port,
+        const std::string& device_name)>;
 
     // Address-key helper.  Stable per (ip, port) tuple.
     static uint64_t make_key(uint32_t ip_be, uint16_t port) {
@@ -68,7 +76,7 @@ public:
     // password and so skipped the prompt (VIV-151).  Same arguments as the
     // pending callback.  The GUI uses it to tell the user someone connected
     // and, if enabled, to remember the viewer as trusted.
-    void set_password_login_callback(OnPendingCallback cb) {
+    void set_password_login_callback(PasswordLoginCallback cb) {
         std::lock_guard<std::mutex> lock(mu_);
         password_cb_ = std::move(cb);
     }
@@ -77,7 +85,7 @@ public:
                                const std::string& pubkey_hex,
                                const std::string& ip_port,
                                const std::string& device_name) {
-        OnPendingCallback cb_copy;
+        PasswordLoginCallback cb_copy;
         {
             std::lock_guard<std::mutex> lock(mu_);
             states_[key] = ApprovalState::Approved;
@@ -184,7 +192,7 @@ private:
     std::unordered_map<uint64_t, CapabilityGrant> grants_;
     std::unordered_set<std::string> kick_pubkeys_;
     OnPendingCallback cb_;
-    OnPendingCallback password_cb_;
+    PasswordLoginCallback password_cb_;
     std::function<void(uint64_t)> ended_cb_;
 };
 

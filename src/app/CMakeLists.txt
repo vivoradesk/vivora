@@ -254,6 +254,7 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/HostChatDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/ChatView.qml
         ${CMAKE_SOURCE_DIR}/qml/ViewerChat.qml
+        ${CMAKE_SOURCE_DIR}/qml/HostFilesDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/ScreenRecordingPermissionDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDeviceRow.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDialog.qml
@@ -373,6 +374,9 @@ target_sources(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src/client/render/monitor_panel.cpp
     # Text chat window over the stream (VIV-153) — pure Qt Widgets.
     ${CMAKE_SOURCE_DIR}/src/client/render/chat_panel.cpp
+    # File transfer list + drop target over the stream (VIV-39).
+    ${CMAKE_SOURCE_DIR}/src/client/render/file_transfer_panel.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/render/file_drop_filter.cpp
 )
 target_include_directories(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src

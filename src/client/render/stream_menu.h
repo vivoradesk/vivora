@@ -103,6 +103,7 @@ private:
     QPushButton* monitor_btn_    = nullptr;
     QPushButton* fullscreen_btn_ = nullptr;
     QPushButton* chat_btn_       = nullptr;   // VIV-153
+    QPushButton* files_btn_      = nullptr;   // VIV-39
     QPushButton* disconnect_btn_ = nullptr;
 
     // Guards the valueChanged/toggled handlers while we seed control state.

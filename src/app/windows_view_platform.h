@@ -32,6 +32,7 @@ public:
     void set_status(const char* text) override;
     void set_menu_actions(const vivora::MenuActions& actions) override;
     QWidget* overlay_anchor() override;
+    void set_file_drop_callback(FileDropCallback cb) override;
     vivora::IVideoPipeline* video_pipeline() override;
     void set_monitor_list(const std::vector<vivora::protocol::MonitorDesc>& monitors) override;
     void shutdown() override;

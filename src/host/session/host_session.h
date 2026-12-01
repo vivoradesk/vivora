@@ -10,6 +10,7 @@
 #include "common/net/socket.h"
 #include "common/protocol/chat_channel.h"
 #include "common/protocol/clipboard_message.h"
+#include "common/protocol/file_transfer.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/monitor_info.h"
 #include "common/protocol/stream_info.h"
@@ -123,12 +124,23 @@ struct ClientInfo {
     // (labels its messages for the person at the host).
     protocol::ChatChannel chat;
     std::string           device_name;
+
+    // VIV-39 file transfer with this viewer, created at handshake.  Its
+    // transfers are labelled with device_name above.
+    std::unique_ptr<protocol::FileTransferEngine> files;
 };
 
 // A chat message from a viewer, handed to the GUI (VIV-153).
 struct IncomingChat {
     std::string from;   // the viewer's device name, or its address
     std::string text;
+};
+
+// A file-transfer event for the GUI, tagged with which viewer (VIV-39).
+struct HostFileEvent {
+    uint64_t                              client_key = 0;   // HostApprovalGate::make_key
+    std::string                           from;             // viewer device name / address
+    protocol::FileTransferEngine::Event   ev;
 };
 
 class HostSession {
@@ -405,6 +417,14 @@ public:
     // enabled; the prepared wires are re-broadcast once ~150ms later from
     // poll() for UDP-loss resilience (receiver dedups by clip_id).
     void send_clipboard(const protocol::ClipboardMessage& msg);
+
+    // VIV-39 file transfer.  Files viewers send land in `dir` (UTF-8),
+    // provided their grant allows it.  send_file() offers a file to every
+    // approved viewer and returns how many it went to.
+    void set_file_receive_dir(const std::string& dir);
+    int  send_file(const std::string& utf8_path);
+    void cancel_file(uint64_t client_key, uint32_t id, bool incoming);
+    std::vector<HostFileEvent> take_file_events();
     // Pop the latest fully-reassembled clipboard received from any approved
     // viewer since the last call (latest wins).  Returns false if none.
     bool take_new_clipboard(protocol::ClipboardMessage& out);
@@ -569,6 +589,12 @@ private:
     // VIV-153: chat from viewers, waiting for take_chat().
     std::vector<IncomingChat> chat_inbox_;
     void send_chat_payload(ClientInfo& client, const std::vector<uint8_t>& payload);
+    // VIV-39 file transfer.
+    std::string                file_receive_dir_;
+    std::vector<HostFileEvent> file_events_;
+    void setup_files(ClientInfo& client, const net::SocketAddr& addr);
+    void drain_files(ClientInfo& client, const char* end_reason);
+    static std::string client_label(const ClientInfo& client);
 
     // STUN discovery: target server (zeroed = disabled) and the result
     // captured at start() for external signaling to pick up.
