@@ -10,6 +10,7 @@
 #include "client/net/ltr_receiver.h"
 #include "common/utils/spsc_ring.h"
 #include "common/utils/types.h"
+#include <QPointer>
 #include <atomic>
 #include <mutex>
 #include <cstdint>
@@ -17,6 +18,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+class QFileDialog;
 
 namespace vivora {
 
@@ -219,6 +222,11 @@ private:
     // Qt) thread; pump_files() feeds it the session's events once per iter.
     std::unique_ptr<FileTransferPanel> file_panel_;
     bool cli_files_sent_ = false;
+    // The "Send files" picker.  Non-modal: a modal one would run its own event
+    // loop inside this loop's tick, and the stream would freeze (then time
+    // out) for as long as it stays open.  Owned here, deleted in teardown().
+    // QPointer: it is parented to the stream window and may die with it.
+    QPointer<QFileDialog> file_dialog_;
     void open_file_panel(bool activate);
     void send_files(const std::vector<std::string>& paths);
     void pick_and_send_files();

@@ -7,6 +7,8 @@
 #include <QDropEvent>
 #include <QFileInfo>
 #include <QMimeData>
+#include <QMetaObject>
+#include <QThread>
 #include <QUrl>
 #include <QWidget>
 
@@ -30,6 +32,18 @@ FileDropFilter::FileDropFilter(QObject* parent, Callback cb)
 
 void FileDropFilter::install(QWidget* target, Callback cb) {
     if (!target) return;
+    // The Windows GUI runs the viewer's connect (and so this call) on a worker
+    // thread.  Qt refuses to parent an object to, or filter events of, a
+    // widget that lives on another thread -- it only logs a warning, and the
+    // window never accepts a drop.  Install on the widget's own thread; the
+    // callback then fires there too, which is where the view loop's tick and
+    // menu callbacks already run.
+    if (target->thread() != QThread::currentThread()) {
+        QMetaObject::invokeMethod(target, [target, cb = std::move(cb)]() mutable {
+            install(target, std::move(cb));
+        }, Qt::QueuedConnection);
+        return;
+    }
     target->setAcceptDrops(true);
     target->installEventFilter(new FileDropFilter(target, std::move(cb)));
 }
