@@ -94,6 +94,8 @@ void ViewLoopState::teardown() {
     torn_down_ = true;
     chat_panel_.reset();   // a Qt window: drop it before the platform goes
     file_panel_.reset();   // a Qt window: drop it before the platform goes
+    delete file_dialog_;   // its callbacks capture this; parented to the window
+    file_dialog_ = nullptr;
     // Stop the decode thread before the session/platform (and the pipeline it
     // drives) are torn down (VIV-81).
     if (decode_running_.exchange(false)) {
@@ -162,12 +164,31 @@ void ViewLoopState::send_files(const std::vector<std::string>& paths) {
 }
 
 void ViewLoopState::pick_and_send_files() {
-    const QStringList picked = QFileDialog::getOpenFileNames(
-        platform_ ? platform_->overlay_anchor() : nullptr, "Send files to the host",
-        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
-    std::vector<std::string> paths;
-    for (const QString& f : picked) paths.push_back(f.toStdString());
-    if (!paths.empty()) send_files(paths);
+    if (file_dialog_) {   // already open: bring it forward instead of a second one
+        file_dialog_->raise();
+        file_dialog_->activateWindow();
+        return;
+    }
+    // Non-modal on purpose (see file_dialog_).  On Windows Qt runs a
+    // non-modal native dialog on its own thread, so the tick keeps going.
+    file_dialog_ = new QFileDialog(platform_ ? platform_->overlay_anchor() : nullptr,
+                                   "Send files to the host",
+                                   QStandardPaths::writableLocation(
+                                       QStandardPaths::DocumentsLocation));
+    file_dialog_->setFileMode(QFileDialog::ExistingFiles);
+    file_dialog_->setAcceptMode(QFileDialog::AcceptOpen);
+    file_dialog_->setWindowModality(Qt::NonModal);
+    QObject::connect(file_dialog_, &QFileDialog::filesSelected, file_dialog_,
+                     [this](const QStringList& picked) {
+        std::vector<std::string> paths;
+        for (const QString& f : picked) paths.push_back(f.toStdString());
+        if (!paths.empty()) send_files(paths);
+    });
+    QObject::connect(file_dialog_, &QFileDialog::finished, file_dialog_, [this](int) {
+        if (file_dialog_) file_dialog_->deleteLater();
+        file_dialog_ = nullptr;
+    });
+    file_dialog_->show();
 }
 
 void ViewLoopState::pump_files(client::ClientSession& session) {
