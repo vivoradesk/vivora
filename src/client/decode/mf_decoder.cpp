@@ -4,6 +4,7 @@
 #ifdef VIVORA_WINDOWS
 
 #include "client/decode/mf_decoder.h"
+#include "common/codec/h264_sps.h"
 #include "common/utils/log.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -358,10 +359,25 @@ bool MfDecoder::decode(const uint8_t* data, size_t len, uint64_t pts) {
         started_ = true;
     }
 
+    // An H.264 SPS without bitstream_restriction makes the MFT hold up to
+    // MaxDpbFrames pictures (9 at 2880x1792 L5.2, ~190 ms) whatever
+    // MF_LOW_LATENCY says.  We never send B-frames, so say so (VIV-190).
+    // Only keyframes carry an SPS; other pictures pass through untouched.
+    if (codec_ == VideoCodec::H264 &&
+        codec::h264_force_no_reorder(data, len, sps_fix_buf_)) {
+        if (!sps_fix_logged_) {
+            log::info("DECODE", "H.264 SPS had no bitstream_restriction -- marked no-reorder");
+            sps_fix_logged_ = true;
+        }
+        data = sps_fix_buf_.data();
+        len  = sps_fix_buf_.size();
+    }
+
     HRESULT hr = S_OK;
     IMFSample* sample = acquire_input_sample(data, len);
     if (!sample) return false;
     sample->SetSampleTime(static_cast<LONGLONG>(pts) * 10);
+    note_fed(pts);
 
     if (!seh_process_input(transform_, sample, &hr)) {
         log::error("DECODE", "SEH in ProcessInput — marking decoder dead");
@@ -457,6 +473,7 @@ void MfDecoder::drain_output() {
                     frame.width = desc.Width;
                     frame.height = desc.Height;
                     frame.pts = static_cast<uint64_t>(sample_time / 10);
+                    note_out(frame.pts);
 
                     output_frames_.push(std::move(frame));
                 }
@@ -467,6 +484,33 @@ void MfDecoder::drain_output() {
 
         output.pSample->Release();
         if (output.pEvents) output.pEvents->Release();
+    }
+}
+
+void MfDecoder::note_fed(uint64_t pts) {
+    fed_.emplace_back(pts, std::chrono::steady_clock::now());
+    if (fed_.size() > 64) fed_.pop_front();
+}
+
+void MfDecoder::note_out(uint64_t pts) {
+    const auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < fed_.size(); ++i) {
+        if (fed_[i].first != pts) continue;
+        // Inputs still queued behind this one = pictures the MFT holds back.
+        const uint32_t depth = static_cast<uint32_t>(fed_.size() - 1 - i);
+        const double ms = std::chrono::duration<double, std::milli>(now - fed_[i].second).count();
+        hold_sum_ms_ += ms;
+        if (ms > hold_max_ms_) hold_max_ms_ = ms;
+        if (depth > hold_depth_max_) hold_depth_max_ = depth;
+        ++hold_n_;
+        fed_.erase(fed_.begin(), fed_.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+        break;
+    }
+    if (hold_window_ == std::chrono::steady_clock::time_point{}) hold_window_ = now;
+    if (now - hold_window_ >= std::chrono::seconds(2) && hold_n_) {
+        log::info("DECODE", "Decoder hold: avg %.1f ms, max %.1f ms, max depth %u frames over %u",
+                  hold_sum_ms_ / hold_n_, hold_max_ms_, hold_depth_max_, hold_n_);
+        hold_sum_ms_ = hold_max_ms_ = 0; hold_n_ = hold_depth_max_ = 0; hold_window_ = now;
     }
 }
 

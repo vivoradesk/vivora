@@ -9,6 +9,10 @@
 #include <wrl/client.h>
 #include <d3d11.h>
 #include <queue>
+#include <vector>
+#include <chrono>
+#include <deque>
+#include <utility>
 
 struct IMFTransform;
 struct IMFDXGIDeviceManager;
@@ -65,8 +69,19 @@ private:
     int next_input_slot_ = 0;
     IMFSample* acquire_input_sample(const uint8_t* data, size_t len);
     VideoCodec codec_ = VideoCodec::HEVC;
+    std::vector<uint8_t> sps_fix_buf_;   // keyframe with a rewritten SPS (VIV-190)
+    bool sps_fix_logged_ = false;
 
     std::queue<DecodedFrame> output_frames_;
+
+    // Decoder hold-back diagnostics: how long (and how many inputs) a
+    // picture sits inside the MFT between ProcessInput and its output.
+    void note_fed(uint64_t pts);
+    void note_out(uint64_t pts);
+    std::deque<std::pair<uint64_t, std::chrono::steady_clock::time_point>> fed_;
+    double   hold_sum_ms_ = 0, hold_max_ms_ = 0;
+    uint32_t hold_n_ = 0, hold_depth_max_ = 0;
+    std::chrono::steady_clock::time_point hold_window_{};
 };
 
 } // namespace vivora

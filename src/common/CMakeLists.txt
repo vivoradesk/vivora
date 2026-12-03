@@ -33,6 +33,7 @@ add_library(vivora_common STATIC
     crypto/license_token.cpp
     crypto/packet_crypto.cpp
     crypto/peer_pin.cpp
+    codec/h264_sps.cpp
 )
 
 target_link_libraries(vivora_common PUBLIC opus speex_resampler monocypher)
