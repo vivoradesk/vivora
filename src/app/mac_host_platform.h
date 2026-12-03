@@ -8,6 +8,7 @@
 #include "host/capture/mac_screen_capture.h"
 #include "host/encode/mac_videotoolbox_encoder.h"
 #include "host/encode/video_encoder.h"
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -102,6 +103,30 @@ private:
     uint32_t manual_bitrate_bps_    = 0;     // user-pinned bitrate (0 = auto)
     uint16_t stream_fps_            = 60;    // VIV-67 framerate cap
     std::string init_error_;                 // reason on init() failure (VIV-111)
+    // VIV-188: presentation times handed to VideoToolbox.  Captured frames
+    // carry ScreenCaptureKit's time (host clock, which stops while the Mac
+    // sleeps); the heartbeat and force re-encodes used to carry
+    // steady_clock (which doesn't).  After any sleep the two were seconds
+    // apart, every re-encode jumped the timeline forward and the next
+    // capture jumped it back, and VT answered each jump with a keyframe --
+    // 30 keyframes/s whenever capture ran below the target rate.  Now a
+    // re-encode is placed on the capture timeline (last capture's pts plus
+    // the wall time since it arrived) and every pts is strictly increasing.
+    uint64_t last_sent_pts_us_    = 0;
+    uint64_t last_capture_pts_us_ = 0;
+    std::chrono::steady_clock::time_point last_capture_wall_{};
+    // Capture-age diagnostics (see note_capture_age).
+    void note_capture_age(uint64_t pts_us);
+    double   age_sum_ms_ = 0;
+    double   age_max_ms_ = 0;
+    uint32_t age_n_      = 0;
+    void note_output_age(uint64_t pts_us);
+    double   out_sum_ms_ = 0;
+    double   out_max_ms_ = 0;
+    uint32_t out_n_      = 0;
+    std::chrono::steady_clock::time_point age_window_start_{};
+    uint64_t next_pts(uint64_t want_us);      // strictly increasing
+    uint64_t synthetic_pts();                 // a re-encode's place on the timeline
     // Negotiated wire codec (VIV-7). HEVC by default; a viewer whose decoder
     // can't init HEVC negotiates H.264, and start_encoder() honours it.
     vivora::VideoCodec codec_       = vivora::VideoCodec::HEVC;
