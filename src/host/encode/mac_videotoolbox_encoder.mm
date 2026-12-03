@@ -4,6 +4,7 @@
 #ifdef VIVORA_MACOS
 
 #include "host/encode/mac_videotoolbox_encoder.h"
+#include "common/codec/h264_sps.h"
 #include "common/utils/log.h"
 
 #import <VideoToolbox/VideoToolbox.h>
@@ -141,6 +142,13 @@ static void vt_output_callback(void* outputCallbackRefCon,
                 vivora::log::warn(TAG, "Failed to extract %s parameter sets",
                                   impl->is_hevc ? "HEVC" : "H.264");
             }
+            // VT's H.264 SPS has no bitstream_restriction, so decoders
+            // assume reordering and hold up to MaxDpbFrames pictures
+            // (~190 ms on Windows).  We never emit B-frames (VIV-190).
+            std::vector<uint8_t> fixed;
+            if (ok && !impl->is_hevc &&
+                vivora::codec::h264_force_no_reorder(pkt.data.data(), pkt.data.size(), fixed))
+                pkt.data = std::move(fixed);
         }
     }
 

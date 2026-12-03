@@ -31,6 +31,12 @@ target_link_libraries(fec_test PRIVATE vivora_common)
 target_include_directories(fec_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME fec_test COMMAND fec_test)
 
+# H.264 SPS no-reorder rewrite (VIV-190).
+add_executable(h264_sps_test h264_sps_test.cpp)
+target_link_libraries(h264_sps_test PRIVATE vivora_common)
+target_include_directories(h264_sps_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME h264_sps_test COMMAND h264_sps_test)
+
 # Disconnect control packet + reason enum (VIV-52).
 add_executable(disconnect_test disconnect_test.cpp)
 target_link_libraries(disconnect_test PRIVATE vivora_common)
