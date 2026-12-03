@@ -396,6 +396,9 @@ bool MacHostPlatform::capture_and_encode(uint64_t& pts_us,
     CVPixelBufferRef pb = capture_->try_get_frame(&pts_us);
     if (pb) {
         content_changed = true;
+        last_capture_pts_us_ = pts_us;
+        last_capture_wall_   = std::chrono::steady_clock::now();
+        pts_us = next_pts(pts_us);
         encoder_.encode(pb, pts_us);  // encoder takes ownership + CFReleases
         return true;
     }
@@ -408,11 +411,30 @@ bool MacHostPlatform::capture_and_encode(uint64_t& pts_us,
     pb = capture_->get_last_frame_for_force(&pts_us);
     if (!pb) return false;
     content_changed = false;  // refresh of last frame, not new content.
+    // Not the cached frame's own pts: that one was already encoded (VIV-188).
+    pts_us = synthetic_pts();
     encoder_.encode(pb, pts_us);  // encoder takes ownership + CFReleases
     return true;
 }
 
-bool MacHostPlatform::re_encode_last(uint64_t pts_us) {
+uint64_t MacHostPlatform::next_pts(uint64_t want_us) {
+    if (last_sent_pts_us_ != 0 && want_us <= last_sent_pts_us_)
+        want_us = last_sent_pts_us_ + 1;
+    last_sent_pts_us_ = want_us;
+    return want_us;
+}
+
+uint64_t MacHostPlatform::synthetic_pts() {
+    uint64_t want = last_sent_pts_us_ + 1;
+    if (last_capture_pts_us_ != 0) {
+        const auto since = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - last_capture_wall_).count();
+        want = last_capture_pts_us_ + static_cast<uint64_t>(since > 0 ? since : 0);
+    }
+    return next_pts(want);
+}
+
+bool MacHostPlatform::re_encode_last(uint64_t /*pts_us*/) {
     // Host_loop's heartbeat path — invoked when capture stays silent for
     // longer than min_frame_interval (static screen with no SCK dirty
     // rect emission).  Re-feed the cached last frame so the wire
@@ -422,7 +444,8 @@ bool MacHostPlatform::re_encode_last(uint64_t pts_us) {
     uint64_t cached_pts = 0;
     CVPixelBufferRef pb = capture_->get_last_frame_for_force(&cached_pts);
     if (!pb) return false;
-    encoder_.encode(pb, pts_us);  // encoder takes ownership + CFReleases
+    // host_loop's pts is steady_clock; VT must see the capture timeline (VIV-188).
+    encoder_.encode(pb, synthetic_pts());  // encoder takes ownership + CFReleases
     return true;
 }
 
