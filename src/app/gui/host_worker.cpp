@@ -46,8 +46,20 @@ void HostWorker::start(const HostWorkerConfig& cfg) {
     // thread that switches between sessions creates ordering hazards
     // around platform_ lifetime.  Cost of thread create/destroy is in
     // single-digit ms which is irrelevant compared to encoder init.
+    //
+    // A thread that ended on its own (init failure) never went through
+    // stop(), so its connections are still here; drop them or the next
+    // session would run runOnWorkerThread twice (VIV-189).
+    thread_.disconnect();
     QObject::connect(&thread_, &QThread::started, this, [this] {
         runOnWorkerThread();
+        // QThread's default run() enters exec() after `started`, so the
+        // thread does not end when the host loop does.  A worker whose init
+        // failed then sat in that event loop forever: `finished` never fired,
+        // running_ stayed true, and every later Start sharing was ignored as
+        // "already running" (VIV-189).  quit() before exec() makes exec()
+        // return at once.
+        thread_.quit();
     }, Qt::DirectConnection);
     QObject::connect(&thread_, &QThread::finished, this, [this] {
         running_.store(false, std::memory_order_release);
@@ -59,7 +71,7 @@ void HostWorker::start(const HostWorkerConfig& cfg) {
 void HostWorker::stop() {
     if (!running_.load(std::memory_order_acquire)) return;
     stop_flag_.store(true, std::memory_order_release);
-    thread_.quit();        // no-op — we don't run an event loop, but cheap.
+    thread_.quit();        // ends the thread's exec() once the loop returns
     thread_.wait();        // blocks until runOnWorkerThread returns.
     // Drop the QThread::started/finished connections so a subsequent
     // start() can re-bind cleanly.
