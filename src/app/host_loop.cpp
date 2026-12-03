@@ -329,6 +329,110 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     uint32_t last_sent_ts        = 0;
     auto last_fec_flush_time     = TimePoint{};
 
+    // Sends whatever the encoder has finished.  Runs on every pass of the
+    // loop, not only right after a capture: VideoToolbox and the Linux
+    // PipeWire thread encode asynchronously, so a picture that is not ready
+    // the instant it was submitted used to wait for the next capture before
+    // it left -- a whole frame interval or more of latency (VIV-191).
+    auto drain_encoded = [&]() {
+        HostPlatform::EncodedPacketView pkt;
+        while (platform.get_encoded_packet(pkt)) {
+            uint32_t timestamp = static_cast<uint32_t>(pkt.pts & 0xFFFFFFFF);
+
+            // VIV-119: what the encoder did with long-term references, both
+            // for the bookkeeping and for the viewers, ahead of the picture.
+            ltr.on_picture(timestamp, pkt.keyframe, pkt.ltr_marked, pkt.ltr_refs);
+            if (pkt.keyframe) {
+                const int lsb = codec::hevc_log2_max_poc_lsb(pkt.data, pkt.len);
+                const int w = lsb > 0 ? (1 << (lsb - 1)) : 0;
+                if (w != poc_window)
+                    log::info("HOST", "POC window for long-term recovery: %d pictures", w);
+                poc_window = w;
+            }
+            recent_pictures.emplace_back(timestamp, picture_index++);
+            if (recent_pictures.size() > 64) recent_pictures.pop_front();
+            // Diagnostic (VIV-119): VIVORA_LTR_DUMP=<file> appends every
+            // encoded picture as  ts(4) len(4) kf(1) marked(1) refs(1) data,
+            // for offline bitstream inspection.
+            static std::FILE* ltr_dump = [] {
+                const char* f = std::getenv("VIVORA_LTR_DUMP");
+                return f ? std::fopen(f, "wb") : nullptr;
+            }();
+            if (ltr_dump) {
+                const uint32_t n = static_cast<uint32_t>(pkt.len);
+                const uint8_t meta[3] = { static_cast<uint8_t>(pkt.keyframe),
+                                          static_cast<uint8_t>(pkt.ltr_marked),
+                                          static_cast<uint8_t>(pkt.ltr_refs) };
+                std::fwrite(&timestamp, 4, 1, ltr_dump);
+                std::fwrite(&n, 4, 1, ltr_dump);
+                std::fwrite(meta, 1, 3, ltr_dump);
+                std::fwrite(pkt.data, 1, pkt.len, ltr_dump);
+                std::fflush(ltr_dump);
+            }
+            if (session.state() == host::SessionState::Connected
+                && (pkt.ltr_marked >= 0 || pkt.ltr_refs != 0)) {
+                uint8_t flags = 0;
+                if (pkt.ltr_marked >= 0) flags |= protocol::RefInfoMessage::MARK;
+                if (pkt.ltr_refs != 0)   flags |= protocol::RefInfoMessage::RECOVERY;
+                // Twice: it travels without FEC, and a lost one turns a
+                // recovery into a 250 ms re-request.  Both copies go ahead
+                // of the picture, because the viewer looks it up the moment
+                // the picture completes.
+                for (int copy = 0; copy < 2; ++copy)
+                    session.send_ref_info(timestamp, flags,
+                                          pkt.ltr_refs != 0 ? pending_recovery_ts : 0);
+            }
+
+            if (session.state() == host::SessionState::Connected) {
+                if (pkt.keyframe) {
+                    // Re-send StreamInfo on every keyframe so the client
+                    // catches up quickly after a lost initial packet or
+                    // a mid-session reconnect.
+                    session.send_stream_info(static_cast<uint16_t>(cap_w),
+                                             static_cast<uint16_t>(cap_h),
+                                             applied_target_fps);
+                }
+                session.send_frame(pkt.data, pkt.len,
+                                   frame_seq, timestamp, pkt.keyframe,
+                                   /*fec_enabled=*/!pkt.heartbeat);
+                last_send_time = Clock::now();
+                last_sent_seq  = frame_seq;
+                last_sent_ts   = timestamp;
+            }
+
+            frame_seq++;
+            total_frames++;
+
+            const auto now_log = Clock::now();
+            const double window_sec = std::chrono::duration<double>(now_log - last_log_time).count();
+            if (window_sec >= 1.0) {
+                const double inst_fps = (total_frames - last_log_frames) / window_sec;
+                last_log_time   = now_log;
+                last_log_frames = total_frames;
+                const uint64_t retx = session.sender() ? session.sender()->retransmits() : 0;
+                const uint8_t  fec_k = session.sender() ? session.sender()->fec_group_size() : 0;
+                const double avg_ms = enc_count > 0 ? enc_sum_ms / static_cast<double>(enc_count) : 0.0;
+                const double min_ms = enc_count > 0 ? enc_min_ms : 0.0;
+                const double cap_avg = cap_count > 0
+                                     ? cap_sum_ms / static_cast<double>(cap_count) : 0.0;
+                log::info("HOST",
+                    "Frames: %llu, FPS: %.1f, capture: %.2f/%.2f ms (avg/max), "
+                    "encode: %.2f/%.2f/%.2f ms (min/avg/max), "
+                    "RTT: %.1fms, retx: %llu, fec_k: %d, clients: %zu",
+                    (unsigned long long)total_frames,
+                    inst_fps,
+                    cap_avg, cap_max_ms,
+                    min_ms, avg_ms, enc_max_ms,
+                    session.rtt_ms(),
+                    (unsigned long long)retx,
+                    (int)fec_k,
+                    session.client_count());
+                enc_min_ms = 1e9; enc_max_ms = 0.0; enc_sum_ms = 0.0; enc_count = 0;
+                cap_max_ms = 0.0; cap_sum_ms = 0.0; cap_count = 0;
+            }
+        }
+    };
+
     while (true) {
         // Drain the next chunk of any keyframe being send-paced (VIV-82 B).
         // The loop spins fast between captures, so this clock-gated call spreads
@@ -979,6 +1083,7 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             auto since_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 Clock::now() - last_capture_time).count();
             if (since_us < min_frame_interval_us) {
+                drain_encoded();
                 platform.on_idle();
                 continue;
             }
@@ -1115,108 +1220,8 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             }
         }
 
-        if (!got_frame) {
-            platform.on_idle();
-            continue;
-        }
-
-        // Drain encoded packets and send.
-        HostPlatform::EncodedPacketView pkt;
-        while (platform.get_encoded_packet(pkt)) {
-            uint32_t timestamp = static_cast<uint32_t>(pkt.pts & 0xFFFFFFFF);
-
-            // VIV-119: what the encoder did with long-term references, both
-            // for the bookkeeping and for the viewers, ahead of the picture.
-            ltr.on_picture(timestamp, pkt.keyframe, pkt.ltr_marked, pkt.ltr_refs);
-            if (pkt.keyframe) {
-                const int lsb = codec::hevc_log2_max_poc_lsb(pkt.data, pkt.len);
-                const int w = lsb > 0 ? (1 << (lsb - 1)) : 0;
-                if (w != poc_window)
-                    log::info("HOST", "POC window for long-term recovery: %d pictures", w);
-                poc_window = w;
-            }
-            recent_pictures.emplace_back(timestamp, picture_index++);
-            if (recent_pictures.size() > 64) recent_pictures.pop_front();
-            // Diagnostic (VIV-119): VIVORA_LTR_DUMP=<file> appends every
-            // encoded picture as  ts(4) len(4) kf(1) marked(1) refs(1) data,
-            // for offline bitstream inspection.
-            static std::FILE* ltr_dump = [] {
-                const char* f = std::getenv("VIVORA_LTR_DUMP");
-                return f ? std::fopen(f, "wb") : nullptr;
-            }();
-            if (ltr_dump) {
-                const uint32_t n = static_cast<uint32_t>(pkt.len);
-                const uint8_t meta[3] = { static_cast<uint8_t>(pkt.keyframe),
-                                          static_cast<uint8_t>(pkt.ltr_marked),
-                                          static_cast<uint8_t>(pkt.ltr_refs) };
-                std::fwrite(&timestamp, 4, 1, ltr_dump);
-                std::fwrite(&n, 4, 1, ltr_dump);
-                std::fwrite(meta, 1, 3, ltr_dump);
-                std::fwrite(pkt.data, 1, pkt.len, ltr_dump);
-                std::fflush(ltr_dump);
-            }
-            if (session.state() == host::SessionState::Connected
-                && (pkt.ltr_marked >= 0 || pkt.ltr_refs != 0)) {
-                uint8_t flags = 0;
-                if (pkt.ltr_marked >= 0) flags |= protocol::RefInfoMessage::MARK;
-                if (pkt.ltr_refs != 0)   flags |= protocol::RefInfoMessage::RECOVERY;
-                // Twice: it travels without FEC, and a lost one turns a
-                // recovery into a 250 ms re-request.  Both copies go ahead
-                // of the picture, because the viewer looks it up the moment
-                // the picture completes.
-                for (int copy = 0; copy < 2; ++copy)
-                    session.send_ref_info(timestamp, flags,
-                                          pkt.ltr_refs != 0 ? pending_recovery_ts : 0);
-            }
-
-            if (session.state() == host::SessionState::Connected) {
-                if (pkt.keyframe) {
-                    // Re-send StreamInfo on every keyframe so the client
-                    // catches up quickly after a lost initial packet or
-                    // a mid-session reconnect.
-                    session.send_stream_info(static_cast<uint16_t>(cap_w),
-                                             static_cast<uint16_t>(cap_h),
-                                             applied_target_fps);
-                }
-                session.send_frame(pkt.data, pkt.len,
-                                   frame_seq, timestamp, pkt.keyframe,
-                                   /*fec_enabled=*/!pkt.heartbeat);
-                last_send_time = Clock::now();
-                last_sent_seq  = frame_seq;
-                last_sent_ts   = timestamp;
-            }
-
-            frame_seq++;
-            total_frames++;
-
-            const auto now_log = Clock::now();
-            const double window_sec = std::chrono::duration<double>(now_log - last_log_time).count();
-            if (window_sec >= 1.0) {
-                const double inst_fps = (total_frames - last_log_frames) / window_sec;
-                last_log_time   = now_log;
-                last_log_frames = total_frames;
-                const uint64_t retx = session.sender() ? session.sender()->retransmits() : 0;
-                const uint8_t  fec_k = session.sender() ? session.sender()->fec_group_size() : 0;
-                const double avg_ms = enc_count > 0 ? enc_sum_ms / static_cast<double>(enc_count) : 0.0;
-                const double min_ms = enc_count > 0 ? enc_min_ms : 0.0;
-                const double cap_avg = cap_count > 0
-                                     ? cap_sum_ms / static_cast<double>(cap_count) : 0.0;
-                log::info("HOST",
-                    "Frames: %llu, FPS: %.1f, capture: %.2f/%.2f ms (avg/max), "
-                    "encode: %.2f/%.2f/%.2f ms (min/avg/max), "
-                    "RTT: %.1fms, retx: %llu, fec_k: %d, clients: %zu",
-                    (unsigned long long)total_frames,
-                    inst_fps,
-                    cap_avg, cap_max_ms,
-                    min_ms, avg_ms, enc_max_ms,
-                    session.rtt_ms(),
-                    (unsigned long long)retx,
-                    (int)fec_k,
-                    session.client_count());
-                enc_min_ms = 1e9; enc_max_ms = 0.0; enc_sum_ms = 0.0; enc_count = 0;
-                cap_max_ms = 0.0; cap_sum_ms = 0.0; cap_count = 0;
-            }
-        }
+        drain_encoded();
+        if (!got_frame) platform.on_idle();
     }
 
     if (audio_capture) audio_capture->stop();
