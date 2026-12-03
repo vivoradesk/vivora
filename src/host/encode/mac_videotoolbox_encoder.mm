@@ -13,6 +13,8 @@
 #include <mutex>
 #include <deque>
 #include <cstring>
+#include <cstdlib>
+#include <chrono>
 
 namespace vivora::host {
 
@@ -108,10 +110,37 @@ struct MacVideoToolboxEncoder::Impl {
     // keyframes (VPS/SPS/PPS for HEVC vs SPS/PPS for H.264). Set once in
     // init() before the session starts emitting frames (VIV-7).
     bool is_hevc = true;
+
+    // Submit-to-output time inside VT (VIV-191).  The submit time rides in
+    // as the frame's sourceFrameRefCon.  Touched only by the output
+    // callback, which VT serialises per session.
+    double   lat_sum_ms = 0, lat_max_ms = 0;
+    uint32_t lat_n = 0;
+    std::chrono::steady_clock::time_point lat_window{};
 };
 
+static uint64_t steady_us() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void note_vt_latency(MacVideoToolboxEncoder::Impl* impl, void* refcon) {
+    if (!refcon) return;
+    const double ms = (double)(steady_us() - (uint64_t)(uintptr_t)refcon) / 1000.0;
+    impl->lat_sum_ms += ms;
+    if (ms > impl->lat_max_ms) impl->lat_max_ms = ms;
+    ++impl->lat_n;
+    const auto t = std::chrono::steady_clock::now();
+    if (impl->lat_window == std::chrono::steady_clock::time_point{}) impl->lat_window = t;
+    if (t - impl->lat_window >= std::chrono::seconds(2)) {
+        vivora::log::info(TAG, "VT encode latency: avg %.1f ms, max %.1f ms over %u frames",
+                          impl->lat_sum_ms / impl->lat_n, impl->lat_max_ms, impl->lat_n);
+        impl->lat_sum_ms = 0; impl->lat_max_ms = 0; impl->lat_n = 0; impl->lat_window = t;
+    }
+}
+
 static void vt_output_callback(void* outputCallbackRefCon,
-                               void* /*sourceFrameRefCon*/,
+                               void* sourceFrameRefCon,
                                OSStatus status,
                                VTEncodeInfoFlags /*infoFlags*/,
                                CMSampleBufferRef sampleBuffer) {
@@ -120,6 +149,7 @@ static void vt_output_callback(void* outputCallbackRefCon,
         vivora::log::warn(TAG, "Encoder output status=%d", (int)status);
         return;
     }
+    note_vt_latency(impl, sourceFrameRefCon);
     if (!CMSampleBufferDataIsReady(sampleBuffer)) return;
 
     bool keyframe = sample_is_keyframe(sampleBuffer);
@@ -195,17 +225,49 @@ bool MacVideoToolboxEncoder::init(const MacEncoderConfig& config) {
         kCFBooleanTrue);
 #endif
 
-    OSStatus st = VTCompressionSessionCreate(
-        kCFAllocatorDefault,
-        (int32_t)config.width,
-        (int32_t)config.height,
-        codec_type,
-        encoder_specs,
-        nullptr, // source pixel buffer attributes (nil = accept what we give)
-        nullptr,
-        vt_output_callback,
-        impl_,
-        &impl_->session);
+    // VIV-191: the default VT session keeps ~2 frames in flight (35-40 ms
+    // at 60 fps measured on an M-series Mac).  Apple's low-latency rate
+    // control -- built for video calls, H.264 only -- emits each frame
+    // straight away.  VIVORA_VT_LOW_LATENCY=0 turns it off for A/B runs.
+    const char* ll_env = std::getenv("VIVORA_VT_LOW_LATENCY");
+    bool low_latency = !is_hevc && !(ll_env && ll_env[0] == '0');
+#if TARGET_OS_OSX
+    if (low_latency) {
+        if (@available(macOS 11.3, *)) {
+            CFDictionarySetValue(encoder_specs,
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                kCFBooleanTrue);
+        } else {
+            low_latency = false;
+        }
+    }
+#endif
+
+    auto create_session = [&]() {
+        return VTCompressionSessionCreate(
+            kCFAllocatorDefault,
+            (int32_t)config.width,
+            (int32_t)config.height,
+            codec_type,
+            encoder_specs,
+            nullptr, // source pixel buffer attributes (nil = accept what we give)
+            nullptr,
+            vt_output_callback,
+            impl_,
+            &impl_->session);
+    };
+    OSStatus st = create_session();
+#if TARGET_OS_OSX
+    if (low_latency && (st != noErr || !impl_->session)) {
+        log::warn(TAG, "Low-latency VT session refused (%d) -- using the default one", (int)st);
+        if (@available(macOS 11.3, *))
+            CFDictionaryRemoveValue(encoder_specs,
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+        low_latency = false;
+        impl_->session = nullptr;
+        st = create_session();
+    }
+#endif
 
     if (encoder_specs) CFRelease(encoder_specs);
 
@@ -219,6 +281,16 @@ bool MacVideoToolboxEncoder::init(const MacEncoderConfig& config) {
     set_prop_bool(impl_->session, kVTCompressionPropertyKey_AllowFrameReordering, false);
     if (@available(macOS 11.0, *)) {
         VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+    }
+    // Never hold a submitted frame back waiting for later ones.
+    {
+        int32_t zero = 0;
+        CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &zero);
+        const OSStatus ds = VTSessionSetProperty(impl_->session,
+            kVTCompressionPropertyKey_MaxFrameDelayCount, n);
+        CFRelease(n);
+        log::info(TAG, "VT low-latency rate control: %s; MaxFrameDelayCount=0 %s",
+                  low_latency ? "on" : "off", ds == noErr ? "accepted" : "refused");
     }
 
     // Profile / color.
@@ -327,7 +399,8 @@ bool MacVideoToolboxEncoder::encode(CVPixelBufferRef frame, uint64_t pts_us) {
 
     VTEncodeInfoFlags flags = 0;
     OSStatus st = VTCompressionSessionEncodeFrame(
-        impl_->session, frame, pts, dur, frame_props, nullptr, &flags);
+        impl_->session, frame, pts, dur, frame_props,
+        reinterpret_cast<void*>((uintptr_t)steady_us()), &flags);
 
     if (frame_props) CFRelease(frame_props);
     CFRelease(frame); // take ownership as documented
