@@ -115,6 +115,16 @@ private:
     uint64_t last_sent_pts_us_    = 0;
     uint64_t last_capture_pts_us_ = 0;
     std::chrono::steady_clock::time_point last_capture_wall_{};
+    // Capture-age diagnostics (see note_capture_age).
+    void note_capture_age(uint64_t pts_us);
+    double   age_sum_ms_ = 0;
+    double   age_max_ms_ = 0;
+    uint32_t age_n_      = 0;
+    void note_output_age(uint64_t pts_us);
+    double   out_sum_ms_ = 0;
+    double   out_max_ms_ = 0;
+    uint32_t out_n_      = 0;
+    std::chrono::steady_clock::time_point age_window_start_{};
     uint64_t next_pts(uint64_t want_us);      // strictly increasing
     uint64_t synthetic_pts();                 // a re-encode's place on the timeline
     // Negotiated wire codec (VIV-7). HEVC by default; a viewer whose decoder
