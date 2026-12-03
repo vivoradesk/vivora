@@ -1467,7 +1467,9 @@ bool ViewLoopState::iter() {
         if (ms > render_max_ms_) render_max_ms_ = ms;
         ++render_count_;
     }
-    frames_decoded_ += rendered > 0 ? rendered : frames_fed;
+    // Platforms whose render() never reports a count fall back to frames fed.
+    if (rendered > 0) render_reports_ = true;
+    frames_decoded_ += render_reports_ ? rendered : frames_fed;
 
     // FPS logging + HUD stats update.  Runs once per second by wall clock.
     auto now_check = Clock::now();

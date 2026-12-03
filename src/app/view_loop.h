@@ -182,6 +182,10 @@ public:
     static constexpr int RECOVERY_WATCH_FRAMES = 6;
 private:
     uint64_t  frames_decoded_    = 0;
+    // True once platform.render() has reported a frame.  From then on only
+    // rendered frames are counted: a frame fed this tick and shown the next
+    // would otherwise count twice and the HUD would read ~50% high.
+    bool      render_reports_    = false;
     uint64_t  last_drops_        = 0;
     TimePoint last_idr_request_{};
     TimePoint last_log_time_{};
