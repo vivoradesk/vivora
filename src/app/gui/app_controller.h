@@ -20,6 +20,7 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -338,6 +339,18 @@ private:
     // only while sharing_ is true.
     std::shared_ptr<vivora::ClipboardBridge> hostClipboardBridge_;
     std::unique_ptr<ClipboardSync>           hostClipboardSync_;
+
+    // VIV-192: sharing restarts itself when screen capture dies under it
+    // (the Linux screencast after a suspend).  restartPending_ is armed by
+    // captureLost (or a failed automatic start) and consumed by stopped();
+    // a user Pause/Stop disarms it.  autoRestarts_ caps the attempts per
+    // user-started share so a capture that dies every time cannot loop.
+    bool restartPending_  = false;
+    bool autoRestarting_  = false;
+    int  autoRestarts_    = 0;
+    int  restartDelayMs_  = 2000;
+    std::chrono::steady_clock::time_point lastAutoRestart_{};
+    void scheduleSharingRestart();
     // Pending approval prompts: key -> (pubkeyHex, peerCode).  Lets
     // approveConnection() record/pin the viewer in the address book once
     // the user decides (VIV-61).  Cleared on approve/reject.

@@ -132,6 +132,14 @@ struct PipeWireCapture::Impl {
     uint32_t                      next_shape_id = 1;
     uint64_t                      last_shape_hash = 0;
 
+    // Stream health (VIV-192).  Written by the PipeWire thread's
+    // state_changed callback, read by the host loop.  left_streaming_ms is
+    // the steady-clock time the stream last dropped out of STREAMING after
+    // having streamed, 0 while it is streaming (or has never streamed).
+    std::atomic<bool>    streamed_once{false};
+    std::atomic<bool>    stream_failed{false};
+    std::atomic<int64_t> left_streaming_ms{0};
+
     ~Impl() {
         if (stream) {
             pw_stream_disconnect(stream);
@@ -334,11 +342,41 @@ bool extract_first_stream_node(DBusMessage* msg, uint32_t& node_id_out) {
 static void on_pw_state_changed(void* userdata, pw_stream_state old_state,
                                 pw_stream_state new_state, const char* error)
 {
-    (void)userdata; (void)old_state;
+    (void)old_state;
     log::info(TAG, "PipeWire stream state: %s%s%s",
               pw_stream_state_as_string(new_state),
               error ? " — error: " : "",
               error ? error : "");
+    // VIV-192: remember when the stream stops delivering, so the host can
+    // tell a dead screencast (suspend/resume, portal session closed) from
+    // a quiet screen.  Brief PAUSED blips during renegotiation are fine --
+    // stream_lost() only fires after a grace period.
+    auto* impl = static_cast<PipeWireCapture::Impl*>(userdata);
+    if (!impl) return;
+    if (new_state == PW_STREAM_STATE_STREAMING) {
+        impl->streamed_once.store(true, std::memory_order_release);
+        impl->left_streaming_ms.store(0, std::memory_order_release);
+        return;
+    }
+    if (new_state == PW_STREAM_STATE_ERROR) {
+        impl->stream_failed.store(true, std::memory_order_release);
+    }
+    if (impl->streamed_once.load(std::memory_order_acquire)
+        && impl->left_streaming_ms.load(std::memory_order_acquire) == 0) {
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        impl->left_streaming_ms.store(now > 0 ? now : 1, std::memory_order_release);
+    }
+}
+
+bool PipeWireCapture::stream_lost(int grace_ms) const {
+    if (!impl_) return false;
+    if (impl_->stream_failed.load(std::memory_order_acquire)) return true;
+    const int64_t left = impl_->left_streaming_ms.load(std::memory_order_acquire);
+    if (left == 0) return false;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now - left >= grace_ms;
 }
 
 static void on_pw_param_changed(void* userdata, uint32_t id, const struct spa_pod* param)

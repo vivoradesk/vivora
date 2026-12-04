@@ -73,6 +73,11 @@ public:
     // its own when the picked output changes mode.
     bool poll_display_change() override;
 
+    // VIV-192: the screencast stream stopped and is not coming back (seen
+    // after suspend/resume).  The portal session has to be redone, which
+    // only a fresh platform does, so host_loop exits and the GUI restarts.
+    bool capture_lost() override { return cap_.stream_lost(); }
+
     // PipeWire is event-driven — capture happens on its own thread and
     // encoded packets land in queued_pkts_.  capture_and_encode() returns
     // true if any new packets accumulated since the last call (so the

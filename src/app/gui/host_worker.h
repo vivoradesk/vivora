@@ -92,6 +92,10 @@ signals:
     void stopped();
     // Platform init failed (no DXGI device, encoder unavailable, etc.).
     void initFailed(QString reason);
+    // Screen capture died while sharing (VIV-192: the Linux screencast
+    // stream after a suspend).  stopped() follows; restarting sharing
+    // from scratch is expected to bring capture back.
+    void captureLost();
     // Sharing started, but something the user should know about is degraded --
     // today: remote input will not work because /dev/uinput is not writable.
     // Not a failure: the video stream is fine, which is exactly why this has
