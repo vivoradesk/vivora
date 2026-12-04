@@ -1103,9 +1103,14 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
         const auto enc_start = Clock::now();
         bool got_frame = platform.capture_and_encode(pts_us, content_changed, force_encode);
         if (got_frame) {
-            last_capture_time = Clock::now();
+            // Pace from when this capture began, not from when the encode
+            // call returned.  VideoToolbox's low-latency mode encodes inside
+            // the call (~15 ms at 2880x1792); counting the interval from its
+            // end made each frame cost encode + interval and halved the
+            // frame rate to 30 fps (VIV-191).
+            last_capture_time = enc_start;
             const double total_ms = std::chrono::duration<double, std::milli>(
-                last_capture_time - enc_start).count();
+                Clock::now() - enc_start).count();
             // What the platform spent getting the frame, and what is left --
             // which is the encode.  Platforms that do not measure capture
             // report 0, and then this reads exactly as it did before.
