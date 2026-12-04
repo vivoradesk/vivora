@@ -111,8 +111,15 @@ struct HostLoopConfig {
     std::shared_ptr<FileBridge> files;
 };
 
+// run_host_loop's return value when screen capture died under it
+// (HostPlatform::capture_lost).  Sharing can be restarted from scratch;
+// the GUI does that on its own (VIV-192).
+constexpr int kHostLoopCaptureLost = 2;
+
 // Run the host main loop.  Blocks until the client disconnects.
 // All platform-specific work is delegated to |platform|.
+// Returns 0 on a normal stop, kHostLoopCaptureLost when capture died,
+// any other non-zero value when the loop could not start.
 int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg);
 
 } // namespace vivora

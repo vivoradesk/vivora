@@ -329,6 +329,19 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         emit clientCountChanged();
         if (tray_) tray_->setSharing(sharing_, clientCount_);
         log::info("AppController", "Host worker stopped");
+        autoRestarting_ = false;   // that share is over, however it started
+        if (restartPending_) {
+            restartPending_ = false;
+            scheduleSharingRestart();
+        }
+    });
+    connect(hostWorker_.get(), &HostWorker::captureLost, this, [this] {
+        // VIV-192: the share is ending because capture died, not because
+        // anyone asked.  Start it again once the worker has unwound --
+        // the same thing a manual Pause + Resume does.
+        log::warn("AppController", "Screen capture lost -- sharing will restart");
+        restartPending_ = true;
+        restartDelayMs_ = 2000;
     });
     connect(hostWorker_.get(), &HostWorker::initWarning, this,
             [this](QString reason) {
@@ -342,6 +355,22 @@ AppController::AppController(QObject* parent) : QObject(parent) {
             [this](QString reason) {
         log::error("AppController", "Host init failed: %s",
                    reason.toUtf8().constData());
+        // VIV-192: an automatic restart that failed (say the portal is not
+        // ready yet right after resume) keeps trying, quietly and slower.
+        if (autoRestarting_) {
+            autoRestarting_ = false;
+            restartPending_ = true;
+            restartDelayMs_ = 10000;
+            pollTimer_.stop();
+            if (sharing_) {
+                sharing_     = false;
+                clientCount_ = 0;
+                emit sharingChanged();
+                emit clientCountChanged();
+            }
+            if (tray_) tray_->setSharing(false, 0);
+            return;
+        }
         // VIV-111: roll the advertised state back to "not sharing" so the UI /
         // tray never claim an active share the host can't actually serve.  The
         // stopped() signal also clears this once the worker thread unwinds, but
@@ -733,12 +762,47 @@ void AppController::dismissPasswordSession(const QString& key) {
     }
 }
 
+void AppController::scheduleSharingRestart() {
+    // A restart that then ran for a good while used none of the budget:
+    // the next suspend, days later, starts counting from zero again.
+    const auto now = std::chrono::steady_clock::now();
+    if (lastAutoRestart_ != std::chrono::steady_clock::time_point{}
+        && now - lastAutoRestart_ > std::chrono::minutes(10))
+        autoRestarts_ = 0;
+    lastAutoRestart_ = now;
+    if (autoRestarts_ >= 30) {
+        log::warn("AppController", "Sharing restart gave up after %d attempts",
+                  autoRestarts_);
+        emit toastRequested(QStringLiteral(
+            "Screen sharing stopped and could not be restarted. Resume it to try again."));
+        if (tray_) tray_->notify("Vivora: sharing stopped",
+                                 "Screen capture stopped. Resume sharing to try again.");
+        return;
+    }
+    ++autoRestarts_;
+    log::info("AppController", "Restarting sharing in %d ms (attempt %d)",
+              restartDelayMs_, autoRestarts_);
+    restartPending_ = true;   // a Pause before the timer fires cancels it
+    QTimer::singleShot(restartDelayMs_, this, [this] {
+        if (!restartPending_ || sharing_) return;
+        restartPending_ = false;
+        autoRestarting_ = true;
+        startSharing();
+    });
+}
+
 void AppController::startSharing() {
     if (sharing_) return;
     if (machineService_) {
         // VIV-152: the service already hosts this machine on the same port.
         log::info("AppController", "Not sharing from the app: the Vivora service hosts this machine");
         return;
+    }
+    // A start the user asked for resets the automatic-restart budget
+    // (VIV-192); an automatic one spends it.
+    if (!autoRestarting_) {
+        autoRestarts_   = 0;
+        restartPending_ = false;
     }
 
 #ifdef VIVORA_MACOS
@@ -820,6 +884,9 @@ void AppController::startSharing() {
 }
 
 void AppController::stopSharing() {
+    // A Pause also cancels a pending automatic restart (VIV-192).
+    restartPending_ = false;
+    autoRestarting_ = false;
     if (!sharing_) return;
     log::info("AppController", "Stop sharing requested");
     pollTimer_.stop();

@@ -170,7 +170,11 @@ void HostWorker::runOnWorkerThread() {
     std::string loop_error;
     lcfg.error_out = &loop_error;
     const int rc = vivora::run_host_loop(*platform_, lcfg);
-    if (rc != 0 && !loop_error.empty()) {
+    if (rc == vivora::kHostLoopCaptureLost) {
+        // Not a failure to report: capture died mid-share (VIV-192) and
+        // the controller restarts sharing once stopped() arrives.
+        emit captureLost();
+    } else if (rc != 0 && !loop_error.empty()) {
         // The return code used to be dropped on the floor, so a loop that
         // gave up before it ever ran looked exactly like a normal stop.
         emit initFailed(QString::fromStdString(loop_error));

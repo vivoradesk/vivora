@@ -328,6 +328,8 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     uint16_t last_sent_seq       = 0;
     uint32_t last_sent_ts        = 0;
     auto last_fec_flush_time     = TimePoint{};
+    auto last_capture_check      = TimePoint{};
+    int  exit_rc                 = 0;
 
     // Sends whatever the encoder has finished.  Runs on every pass of the
     // loop, not only right after a capture: VideoToolbox and the Linux
@@ -445,6 +447,25 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
         if (cfg.stop_flag && cfg.stop_flag->load(std::memory_order_relaxed)) {
             log::info("HOST", "Stop requested by controller");
             break;
+        }
+
+        // VIV-192: screen capture that died for good (the Linux screencast
+        // stream after a suspend) leaves a host that still answers the
+        // rendezvous but has nothing to show.  Checked before the zero-client
+        // gate below, because that is exactly when nobody would notice.
+        {
+            const auto now_cc = Clock::now();
+            if (now_cc - last_capture_check >= std::chrono::seconds(1)) {
+                last_capture_check = now_cc;
+                if (platform.capture_lost()) {
+                    log::warn("HOST", "Screen capture stopped and did not come back -- "
+                                      "ending this share so it can be restarted");
+                    if (cfg.error_out)
+                        *cfg.error_out = "Screen capture stopped.";
+                    exit_rc = kHostLoopCaptureLost;
+                    break;
+                }
+            }
         }
 
         // GUI Refresh button → force rendezvous re-register on next poll.
@@ -1232,7 +1253,7 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     if (audio_capture) audio_capture->stop();
     session.stop();
     platform.shutdown();
-    return 0;
+    return exit_rc;
 }
 
 } // namespace vivora

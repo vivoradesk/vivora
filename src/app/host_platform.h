@@ -75,6 +75,12 @@ struct HostPlatform {
     // push a fresh StreamInfo + keyframe.
     virtual bool refresh_capture() { return false; }
 
+    // True when screen capture has died for good and only a fresh start can
+    // bring it back (VIV-192: the Linux screencast stream after a suspend).
+    // host_loop polls it about once a second, also with no viewer attached,
+    // and exits with kHostLoopCaptureLost so the GUI can restart sharing.
+    virtual bool capture_lost() { return false; }
+
     // The codec the encoder actually produces.  May differ from what the
     // caller requested if the backend had to fall back (e.g. NVENC refusing
     // H.264 and using HEVC instead).  Defaults to HEVC.

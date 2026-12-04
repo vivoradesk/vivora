@@ -108,6 +108,14 @@ public:
     uint32_t width()  const;
     uint32_t height() const;
 
+    // True once a stream that was delivering frames has been out of the
+    // STREAMING state for grace_ms, or has hit an error (VIV-192).  That is
+    // what a suspend/resume or a screencast stopped from the GNOME indicator
+    // looks like: the stream drops to PAUSED/UNCONNECTED and never comes
+    // back, while the rest of the host keeps advertising itself.  Cheap;
+    // safe to poll from the host loop.
+    bool stream_lost(int grace_ms = 5000) const;
+
     // True once at least one valid SPA_META_Cursor has been observed.
     // Until that happens cursor_state() returns the default (visible=false)
     // value, which the host_loop must NOT publish — clients would
