@@ -220,7 +220,7 @@ static void test_sanitize() {
 // arrive every millisecond.  Prints MB/s; returns it for the checks.
 static double bench(const fs::path& root, const char* label, double link_mbps,
                     int64_t delay_ms, int64_t jitter_ms, double loss, int64_t tick_ms,
-                    double video_mbps = 0, size_t size = 48u << 20) {
+                    double video_mbps = 0, size_t size = 48u << 20, int64_t air_ms = 0) {
     const fs::path src = root / "bench", dst = root / "bench_in";
     fs::create_directories(src);
     if (!fs::exists(src / "b.bin") || fs::file_size(src / "b.bin") != size)
@@ -232,6 +232,10 @@ static double bench(const fs::path& root, const char* label, double link_mbps,
         int64_t free_at = 0;           // when the bottleneck is next idle (us)
         size_t  queue_cap_us;          // drop-tail: max queueing delay
         int64_t delay, jitter; double loss;
+        // Wi-Fi-like delay: wanders between 0 and air_max and now and then
+        // jumps (contention, power save), but keeps packets in order -- so
+        // whole stretches of acks come late, not single ones.
+        int64_t air_max = 0, air = 0, last_at = 0;
         std::mt19937 rng{77};
         void push(const std::vector<uint8_t>& d, int64_t now_ms) {
             const int64_t now_us = now_ms * 1000;
@@ -241,7 +245,14 @@ static double bench(const fs::path& root, const char* label, double link_mbps,
             std::uniform_real_distribution<double> u(0.0, 1.0);
             if (u(rng) < loss) return;
             const int64_t j = jitter ? static_cast<int64_t>(rng() % (jitter + 1)) : 0;
-            wire.push_back({free_at / 1000 + delay + j, d});
+            int64_t at = free_at / 1000 + delay + j;
+            if (air_max) {
+                if (rng() % 300 == 0) air = static_cast<int64_t>(rng() % (air_max + 1));
+                else air = std::clamp<int64_t>(air + static_cast<int64_t>(rng() % 3) - 1, 0, air_max);
+                at = std::max(at + air, last_at);
+                last_at = at;
+            }
+            wire.push_back({at, d});
         }
         void deliver(int64_t now, const std::function<void(const std::vector<uint8_t>&)>& f) {
             std::stable_sort(wire.begin(), wire.end(), [](const P& a, const P& b) { return a.at < b.at; });
@@ -251,6 +262,7 @@ static double bench(const fs::path& root, const char* label, double link_mbps,
     const double bpm = link_mbps * 1e6 / 8 / 1000;
     Q ab{{}, bpm, 0, 20000, delay_ms, jitter_ms, loss};
     Q ba{{}, bpm, 0, 20000, delay_ms, jitter_ms, 0.0};
+    ab.air_max = ba.air_max = air_ms;
     int64_t now = 0;
     FileTransferEngine a([&](const std::vector<uint8_t>& d) { ab.push(d, now); });
     FileTransferEngine b([&](const std::vector<uint8_t>& d) { ba.push(d, now); });
@@ -294,6 +306,10 @@ static void test_throughput(const fs::path& root) {
     bench(root, "1 Gbit + 30 Mbit video, tick 16",       1000, 1, 0, 0.0, 16, 30);
     bench(root, "Wi-Fi 300 Mbit + 30 Mbit video, tick 16", 300, 10, 15, 0.005, 16, 30);
     bench(root, "100 Mbit + 30 Mbit video, tick 16",      100, 2, 0, 0.0, 16, 30, 16u << 20);
+    // What a real home Wi-Fi did on the VIV-194 retest: 7 ms floor, smoothed
+    // RTT around 25 ms, 1-2% resent.
+    bench(root, "Wi-Fi wandering delay 0-25 ms, 1.5% loss", 300, 3, 0, 0.015, 2, 0, 48u << 20, 25);
+    bench(root, "  same + 20 Mbit video, tick 2",          300, 3, 0, 0.015, 2, 20, 48u << 20, 25);
 }
 
 int main() {

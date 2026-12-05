@@ -123,6 +123,9 @@ struct FileTransferEngine::Outgoing {
     double        min_rtt = -1;     // ms
     int64_t       min_rtt_ms = 0;   // when min_rtt was taken
     double        srtt = 0;         // ms
+    double        rttvar = 0;       // ms, mean deviation from srtt
+    // What stopped the send loop, per tick since the last stats line.
+    int           lim_pace = 0, lim_cwnd = 0, lim_rwnd = 0;
     bool          startup = true;
     double        round_bw = 0;
     int           flat_rounds = 0;
@@ -130,7 +133,6 @@ struct FileTransferEngine::Outgoing {
     int           phase = 0;
     int64_t       phase_start_ms = 0;
     double        phase_rtt_min = -1;   // best RTT since this phase/round began
-    double        last_phase_rtt_min = -1;   // ... over the previous one
 
     uint64_t      sent_bytes = 0;
     uint64_t      retx_bytes = 0;
@@ -370,6 +372,7 @@ void FileTransferEngine::handle_ack(uint32_t id, const uint8_t* p, size_t n, int
         o.sent.erase(o.sent.begin(), o.sent.begin() + static_cast<std::ptrdiff_t>(idx) + 1);
 
         const double rtt = static_cast<double>(now_ms - s.send_ms);
+        if (o.srtt > 0) o.rttvar = o.rttvar * 0.75 + std::abs(rtt - o.srtt) * 0.25;
         o.srtt = o.srtt > 0 ? o.srtt * 0.875 + rtt * 0.125 : rtt;
         if (o.min_rtt < 0 || rtt <= o.min_rtt || now_ms - o.min_rtt_ms > 10000) {
             o.min_rtt = rtt;
@@ -414,7 +417,6 @@ void FileTransferEngine::pace(Outgoing& o, int64_t now_ms) {
                 o.startup = false;
                 o.phase = 1;                 // drain what startup queued first
                 o.phase_start_ms = now_ms;
-                o.last_phase_rtt_min = -1;
             }
         }
         o.rate = o.bw > 0 ? std::max(RATE_START, o.bw * kStartupGain) : RATE_START;
@@ -423,16 +425,14 @@ void FileTransferEngine::pace(Outgoing& o, int64_t now_ms) {
         if (now_ms - o.phase_start_ms >= phase_len) {
             o.phase = (o.phase + 1) % 8;
             o.phase_start_ms = now_ms;
-            o.last_phase_rtt_min = o.phase_rtt_min;
             o.phase_rtt_min = -1;
         }
-        double gain = kGains[o.phase];
-        // Even the best RTT of the last phase sat well above the floor:
-        // there is a standing queue, ours or the video's.  Give way.
-        const double best = o.phase_rtt_min >= 0 ? o.phase_rtt_min : o.last_phase_rtt_min;
-        if (best >= 0 && o.min_rtt >= 0 && best > o.min_rtt + std::max(5.0, o.min_rtt * 0.25))
-            gain = std::min(gain, 0.8);
-        o.rate = o.bw * gain;
+        // No backing off on a high RTT alone: on Wi-Fi the delay wanders by
+        // tens of milliseconds on its own, and a sender that reads that as
+        // its own queue gives way for good and sinks to a crawl (VIV-194
+        // retest: 1 MB/s on a gigabit LAN).  The 0.75 phase drains what the
+        // probe queued, and the window below bounds the rest.
+        o.rate = o.bw * kGains[o.phase];
     }
     o.rate = std::clamp(o.rate, RATE_MIN, RATE_MAX);
 }
@@ -772,9 +772,11 @@ void FileTransferEngine::tick(int64_t now_ms) {
                 o.tokens = std::min(o.tokens + o.rate * dt / 1000.0, bucket);
                 // In flight: one bandwidth-delay product plus 20 ms for acks
                 // that arrive in batches once per owner tick (twice that in
-                // startup).  Anything more only sits in a queue in front of
-                // the video.
-                const double bdp_s = std::max(o.min_rtt, 0.0) / 1000.0 + 0.02;
+                // startup).  The delay is the smoothed RTT when that is
+                // higher: a window sized for the floor alone starves itself
+                // whenever Wi-Fi delay wanders up, each smaller delivery
+                // sample then shrinking the window further.
+                const double bdp_s = std::max(std::max(o.min_rtt, 0.0) + 20.0, o.srtt + 10.0) / 1000.0;
                 double cwnd = o.bw > 0 ? o.bw * bdp_s * (o.startup ? 2.0 : 1.0) + 16.0 * CHUNK
                                        : 256.0 * 1024;
                 cwnd = std::max(cwnd, 64.0 * 1024);
@@ -827,16 +829,23 @@ void FileTransferEngine::tick(int64_t now_ms) {
                     o.tokens -= static_cast<double>(len);
                 }
                 if (o.read_error) break;
+                if (o.next < o.size) {
+                    if (o.next + CHUNK - o.acked > RECV_WINDOW) ++o.lim_rwnd;
+                    else if (static_cast<double>(o.next - std::min(o.have, o.next)) >= cwnd) ++o.lim_cwnd;
+                    else ++o.lim_pace;
+                }
 
                 if (now_ms - o.last_log_ms >= STATS_LOG_MS) {
                     o.last_log_ms = now_ms;
                     log::info("FileXfer",
                               "send %08x: %.1f%% done, pacing %.1f MB/s, bw %.1f MB/s, "
-                              "rtt %.0f/%.0f ms, resent %.1f%%%s",
+                              "rtt %.0f/%.0f+-%.0f ms, resent %.1f%%, ticks limited by "
+                              "pace/cwnd/rwnd %d/%d/%d%s",
                               o.id, o.size ? 100.0 * static_cast<double>(o.acked) / static_cast<double>(o.size) : 100.0,
-                              o.rate / 1e6, o.bw / 1e6, std::max(0.0, o.min_rtt), o.srtt,
+                              o.rate / 1e6, o.bw / 1e6, std::max(0.0, o.min_rtt), o.srtt, o.rttvar,
                               o.sent_bytes ? 100.0 * static_cast<double>(o.retx_bytes) / static_cast<double>(o.sent_bytes) : 0.0,
-                              o.startup ? ", startup" : "");
+                              o.lim_pace, o.lim_cwnd, o.lim_rwnd, o.startup ? ", startup" : "");
+                    o.lim_pace = o.lim_cwnd = o.lim_rwnd = 0;
                 }
                 break;
             }
