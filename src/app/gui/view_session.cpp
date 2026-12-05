@@ -212,6 +212,14 @@ void ViewSession::onTick() {
         // every 2 ms while a transfer runs.
         const int want = loop_->files_active() ? 2 : 16;
         if (tick_.interval() != want) tick_.setInterval(want);
+        const bool offered = loop_->password_offered();
+        if (offered != passwordOffered_) {
+            passwordOffered_ = offered;
+            emit passwordOfferChanged(offered);
+        }
+    } else if (passwordOffered_) {
+        passwordOffered_ = false;
+        emit passwordOfferChanged(false);
     }
     if (!keep_going) {
         // VIV-54: a live session can end mid-flight because the host's key

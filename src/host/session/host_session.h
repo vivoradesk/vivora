@@ -133,6 +133,9 @@ struct ClientInfo {
     // the grant: whatever the host user ticks, input and clipboard stay off.
     bool view_only_requested = false;
 
+    // VIV-196: when the viewer was last told it is waiting for approval.
+    std::chrono::steady_clock::time_point last_pending_note{};
+
     // VIV-153 text chat with this viewer, and the name it gave in its HELLO
     // (labels its messages for the person at the host).
     protocol::ChatChannel chat;

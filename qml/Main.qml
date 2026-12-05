@@ -138,8 +138,16 @@ ApplicationWindow {
             window.raise()
         }
         // VIV-151: the host refused our access password; ask again.
-        function onPasswordRequired(peer, message) {
-            window.askPassword(peer, message)
+        function onPasswordRequired(peer, message, viewOnly) {
+            window.askPassword(peer, message, viewOnly, false)
+        }
+        // VIV-196: a connect waits for approval; the password would do too.
+        function onPasswordOffered(peer, viewOnly) {
+            window.askPassword(peer, "", viewOnly, true)
+        }
+        function onPasswordOfferEnded(peer) {
+            if (passwordLoader.active && passwordLoader.waiting && passwordLoader.peer === peer)
+                passwordLoader.active = false
         }
         function onShowWindowRequested() {
             window.show()
@@ -264,11 +272,15 @@ ApplicationWindow {
         active: false
         property string peer: ""
         property string message: ""
+        property bool   viewOnly: false
+        property bool   waiting: false
         sourceComponent: PasswordPromptDialog {
             visible: true
             peer: passwordLoader.peer
             message: passwordLoader.message
-            onSubmitted: (pw) => App.connectWithPassword(passwordLoader.peer, pw)
+            waiting: passwordLoader.waiting
+            onSubmitted: (pw) => App.connectWithPassword(passwordLoader.peer, pw,
+                                                         passwordLoader.viewOnly)
             onClosed: passwordLoader.active = false
         }
     }
@@ -1365,6 +1377,50 @@ ApplicationWindow {
                             onClicked: dialPeer()
                         }
                     }
+                    // More ways to connect.  The password is not one of them:
+                    // Connect asks for it when the host wants it.
+                    Rectangle {
+                        id: connectMore
+                        Layout.preferredHeight: 36
+                        Layout.preferredWidth: 28
+                        Layout.leftMargin: -4
+                        radius: 8
+                        enabled: peerInput.looksValid
+                        opacity: enabled ? 1 : 0.45
+                        color: (connectMoreHover.containsMouse || connectMenu.opened) && enabled
+                               ? theme.inkMid : theme.ink
+                        Label {
+                            anchors.centerIn: parent
+                            text: "▾"
+                            color: theme.paper
+                            font.pixelSize: 13
+                        }
+                        MouseArea {
+                            id: connectMoreHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: peerInput.looksValid
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: connectMenu.popup(connectMore,
+                                                         connectMore.width - connectMenu.width,
+                                                         connectMore.height + 2)
+                        }
+                        Menu {
+                            id: connectMenu
+                            width: 200
+                            padding: 6
+                            background: Rectangle {
+                                color: "#f6f3ec"
+                                radius: 11
+                                border.color: "#dcd6c5"
+                                border.width: 1
+                            }
+                            MenuItem {
+                                text: "Connect view-only"
+                                onTriggered: dialPeer(true)
+                            }
+                        }
+                    }
                 }
 
                 Label {
@@ -1373,25 +1429,6 @@ ApplicationWindow {
                     text: "Peer codes look like swift-tiger-4271."
                     color: theme.red
                     font.pixelSize: 11
-                }
-                // Unattended access: dial with the host's password instead of
-                // waiting for someone there to accept.
-                Label {
-                    visible: peerInput.looksValid
-                    text: "Connect with password…"
-                    color: pwLinkHover.containsMouse ? theme.ink : theme.inkMid
-                    font.pixelSize: 11
-                    font.underline: pwLinkHover.containsMouse
-                    MouseArea {
-                        id: pwLinkHover
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            window.askPassword(peerInput.trimmed, "")
-                            peerInput.text = ""
-                        }
-                    }
                 }
 
                 // Divider — sets the Recent list (which mixes outgoing ↑ and
@@ -1485,17 +1522,20 @@ ApplicationWindow {
     // otherwise give no visual feedback (copy, refresh).  showToast(text)
     // pops it for ~1.6s then fades.
     // Dial whatever is in the peer input, if it looks dialable.
-    function dialPeer() {
+    // viewOnly: from the ▾ menu next to Connect.
+    function dialPeer(viewOnly) {
         var code = peerInput.trimmed
         if (code.length === 0 || !peerInput.looksValid) return
-        App.connectToPeer(code)
+        App.connectToPeer(code, "", !!viewOnly)
         peerInput.text = ""
     }
 
     // Opens the access-password prompt for `peer`; `message` explains a retry.
-    function askPassword(peer, message) {
+    function askPassword(peer, message, viewOnly, waiting) {
         passwordLoader.peer = peer
         passwordLoader.message = message
+        passwordLoader.viewOnly = !!viewOnly
+        passwordLoader.waiting = !!waiting
         passwordLoader.active = true
     }
 

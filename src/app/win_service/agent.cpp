@@ -123,8 +123,10 @@ void AgentContext::decide(uint64_t key, const std::string& pubkey_hex,
         log::info(TAG, "Trusted viewer %.16s… from %s let in", pubkey_hex.c_str(), ip_port.c_str());
     } else {
         // Nobody is guaranteed to be at the machine to approve, so an unknown
-        // viewer is refused outright.
-        gate_->set_state(key, host::ApprovalState::Rejected);
+        // viewer is refused outright -- told to bring the access password
+        // when there is one (VIV-196), so its window can ask for it.
+        gate_->set_state(key, psk_stamp_ != 0 ? host::ApprovalState::PasswordRequired
+                                              : host::ApprovalState::Rejected);
         log::warn(TAG, "Unknown viewer %s from %s refused (not in trusted_peers.txt)",
                   pubkey_hex.c_str(), ip_port.c_str());
     }

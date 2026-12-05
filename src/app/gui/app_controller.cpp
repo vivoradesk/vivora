@@ -678,8 +678,16 @@ void AppController::finishMachinePasswordChange(machine_install::ElevatedResult 
 }
 
 void AppController::connectWithPassword(const QString& peerCodeOrHex,
-                                        const QString& password) {
-    connectToPeer(peerCodeOrHex, QString(), false, password);
+                                        const QString& password,
+                                        bool viewOnly) {
+    // VIV-196: entered while the plain connect still waits for someone to
+    // accept -- that one is no longer wanted.
+    if (ViewSession* waiting = offeredViews_.take(peerCodeOrHex)) {
+        log::info("AppController", "Password entered while waiting; replacing that session");
+        waiting->supersede();
+        emit passwordOfferEnded(peerCodeOrHex);
+    }
+    connectToPeer(peerCodeOrHex, QString(), viewOnly, password);
 }
 
 QVariantList AppController::passwordSessions() const {
@@ -922,8 +930,24 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
 
     auto vs = std::make_unique<ViewSession>(this);
     ViewSession* vs_ptr = vs.get();
+    // VIV-196: offer the password while this waits for approval.
+    connect(vs_ptr, &ViewSession::passwordOfferChanged, this,
+            [this, vs_ptr, dial = peerCodeOrHex, viewOnly](bool offered) {
+        if (offered) {
+            offeredViews_.insert(dial, vs_ptr);
+            emit passwordOffered(dial, viewOnly);
+            emit showWindowRequested();
+        } else if (offeredViews_.value(dial) == vs_ptr) {
+            offeredViews_.remove(dial);
+            emit passwordOfferEnded(dial);
+        }
+    });
     connect(vs_ptr, &ViewSession::finished, this,
             [this, vs_ptr, dial = peerCodeOrHex, relayGatedThisDial, viewOnly] {
+        if (offeredViews_.value(dial) == vs_ptr) {   // VIV-196
+            offeredViews_.remove(dial);
+            emit passwordOfferEnded(dial);
+        }
         // VIV-54: capture a pending TOFU trust question (host key changed during
         // an auto-reconnect) BEFORE the session is destroyed by erase().
         const bool trustBroken = vs_ptr->trustPromptPending();
@@ -945,9 +969,13 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
             relayGatedThisDial &&
             vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::HostUnreachable;
         // VIV-151: the host refused our password -- ask again rather than toast.
+        // VIV-196: or it wants one we did not give.
         const bool passwordRefused =
             vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::WrongPassword
-            || vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::PasswordLocked;
+            || vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::PasswordLocked
+            || vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::PasswordRequired;
+        // VIV-196: replaced by a password dial; nothing to tell the user.
+        const bool superseded = vs_ptr->superseded();
         // VIV-143: the relay rejected the token we hold.  Pull a fresh one now
         // rather than at the next hourly check, so a retry can succeed.
         if (vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::RelayRefused
@@ -981,7 +1009,9 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
                   static_cast<int>(vs_ptr->connectFailure()));
         // Raise the same VIV-23 dialog the initial-connect path uses; on
         // consent resolveTrustPrompt() re-pins and re-dials `dial`.
-        if (trustBroken) {
+        if (superseded) {
+            // fall through to nothing: the password session took over
+        } else if (trustBroken) {
             trustDial_   = dial;
             trustViewOnly_ = viewOnly;
             trustCode_   = code;
@@ -993,7 +1023,7 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
             emit trustPromptRequested(code, newFp, oldFp, mismatch);
             emit showWindowRequested();
         } else if (passwordRefused) {
-            emit passwordRequired(dial, failReason);
+            emit passwordRequired(dial, failReason, viewOnly);
             emit showWindowRequested();
         } else if (neverConnected) {
             // Say WHY.  This used to be one balloon reading "Could not connect

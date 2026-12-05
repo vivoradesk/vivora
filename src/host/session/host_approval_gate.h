@@ -17,6 +17,9 @@ enum class ApprovalState : int {
     Pending  = 0,
     Approved = 1,
     Rejected = 2,
+    // Refused, but the access password would let this viewer in (VIV-196):
+    // the Windows service, where nobody is there to accept.
+    PasswordRequired = 3,
 };
 
 // Per-connection capabilities granted when the user accepts (VIV-60).

@@ -216,8 +216,11 @@ public slots:
                        const QString& accessPassword = QString());
     // VIV-151: dial with the host's unattended-access password.  A wrong or
     // locked-out password comes back as passwordRequired().
+    // VIV-196: a session to the same peer still waiting for approval is
+    // replaced by the password one.
     Q_INVOKABLE void connectWithPassword(const QString& peerCodeOrHex,
-                                         const QString& password);
+                                         const QString& password,
+                                         bool viewOnly = false);
     // VIV-52: connect to one of our own account devices.  Pre-pins the
     // device's known mesh key (when it's a current active member) so the
     // viewer skips the first-connect TOFU dialog, then dials its peer code.
@@ -343,8 +346,15 @@ signals:
     // VIV-151 unattended-access password state changed.
     void accessPasswordChanged();
     // VIV-151: dialling `peer` needs a (different) password.  `message` says
-    // why ("Wrong password", locked out) and is empty for a first ask.
-    void passwordRequired(const QString& peer, const QString& message);
+    // why ("Wrong password", locked out, VIV-196: "needs its access
+    // password") and is empty for a first ask.  viewOnly: what the user had
+    // asked for, kept for the retry.
+    void passwordRequired(const QString& peer, const QString& message, bool viewOnly);
+    // VIV-196: a connect to `peer` waits for the person there to accept, and
+    // that host also takes its access password: offer to enter it.  Ended
+    // once the session was accepted, superseded or gone.
+    void passwordOffered(const QString& peer, bool viewOnly);
+    void passwordOfferEnded(const QString& peer);
     // A connection failed in the one way the Vivora-operated relay would have
     // fixed -- the peer was found, the direct path did not come up -- and the
     // relay was skipped for want of a Pro licence.  QML turns this into an
@@ -479,6 +489,9 @@ private:
     // One ViewSession per "Connect to peer" click.  Owned here so the
     // stream window survives even when QML drops its reference.
     std::vector<std::unique_ptr<ViewSession>> viewSessions_;
+    // VIV-196: sessions waiting for approval at a host that also takes its
+    // password, by the peer they dialled.
+    QHash<QString, ViewSession*>              offeredViews_;
     Tray*                        tray_ = nullptr;
 
     // Polls hostWorker_'s atomic counters into Q_PROPERTYs.  Cheap
