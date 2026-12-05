@@ -409,6 +409,9 @@ signals:
                                      int     seenCount,
                                      QString deviceName,
                                      bool    viewOnlyRequested);
+    // The viewer behind a pending prompt is gone -- it left, timed out, or
+    // came back with the access password (VIV-196).  QML drops the prompt.
+    void connectionApprovalWithdrawn(QString key);
     // VIV-23: outgoing connect paused on a TOFU trust question.  QML shows
     // TrustPromptDialog; mismatch=false is the friendly first-connect
     // variant, mismatch=true is the red key-changed (possible MITM) one.

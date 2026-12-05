@@ -307,6 +307,14 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     });
     approvalGate_->set_ended_callback([this](uint64_t key) {
         QMetaObject::invokeMethod(this, [this, key] {
+            // Still waiting for an answer: there is nobody left to answer
+            // for, so take the question down (VIV-196).
+            const QString k = QString::number(key);
+            if (pendingApprovals_.remove(k)) {
+                log::info("AppController", "Viewer at key=%llu left before an answer; prompt withdrawn",
+                          static_cast<unsigned long long>(key));
+                emit connectionApprovalWithdrawn(k);
+            }
             bool changed = false;
             for (PasswordSession& ps : passwordSessions_) {
                 if (!ps.active || ps.gateKey != key) continue;
