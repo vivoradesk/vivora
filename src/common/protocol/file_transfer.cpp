@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "common/protocol/file_transfer.h"
+#include "common/utils/log.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <random>
 #include <system_error>
@@ -54,8 +56,15 @@ std::string hex64(uint64_t v) {
 }
 
 constexpr int64_t PROGRESS_EVERY_MS = 250;
-constexpr int64_t ACK_DELAY_MS      = 20;
-constexpr int     ACK_EVERY_CHUNKS  = 8;
+constexpr int64_t ACK_DELAY_MS      = 10;
+// Acked straight from the receive path every this many chunks, so the
+// sender's rate samples do not depend on how often the owner ticks.
+constexpr int     ACK_EVERY_CHUNKS  = 16;
+constexpr int64_t STATS_LOG_MS      = 2000;
+// Probe cycle: one phase above the measured rate, one below to drain what
+// the probe queued, then six at it.
+constexpr double  kGains[8] = {1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+constexpr double  kStartupGain = 2.5;
 
 } // namespace
 
@@ -73,16 +82,62 @@ struct FileTransferEngine::Outgoing {
     int64_t       offered_ms = 0;
     int64_t       last_offer_ms = 0;
     uint64_t      acked = 0;        // peer has everything below this
-    uint64_t      next  = 0;        // next offset to send
+    uint64_t      next  = 0;        // next new offset to send
+    uint64_t      base  = 0;        // where sending started (resume point)
+    uint64_t      have  = 0;        // peer's unique bytes, in order or not
     double        rate  = RATE_START;
     double        tokens = 0;
     int64_t       last_tick_ms = 0;
     int64_t       last_progress_ms = 0;   // acked last moved
-    int64_t       last_rate_up_ms = 0;
-    int64_t       last_loss_ms = 0;
+    int64_t       last_rto_ms = 0;
     int64_t       last_event_ms = 0;
     int64_t       last_finish_poke_ms = 0;
-    int           dup_acks = 0;
+    int64_t       last_log_ms = 0;
+    bool          read_error = false;
+
+    // One record per DATA packet still unanswered, by seq (contiguous).
+    // delivered/delivered_ms/first_sent_ms are the connection's delivery
+    // state when it was sent; the ack that echoes it turns them into a
+    // delivery-rate sample.
+    struct Sent {
+        uint32_t seq;
+        int64_t  send_ms;
+        uint64_t delivered;
+        int64_t  delivered_ms;
+        int64_t  first_sent_ms;
+    };
+    std::deque<Sent> sent;
+    uint32_t      next_seq = 1;
+    uint64_t      c_delivered = 0;
+    int64_t       c_delivered_ms = 0;
+    int64_t       c_first_sent_ms = 0;
+
+    // When each chunk in the window was last sent, so a reported hole is
+    // resent only once the copy already on its way had time to arrive.
+    std::vector<int64_t> chunk_sent_ms;
+    std::vector<std::pair<uint64_t, uint64_t>> holes;   // from the last ACK
+
+    // Delivery-rate and RTT estimates.
+    std::deque<std::pair<int64_t, double>> bw_samples;   // (ms, bytes/s)
+    double        bw = 0;
+    double        min_rtt = -1;     // ms
+    int64_t       min_rtt_ms = 0;   // when min_rtt was taken
+    double        srtt = 0;         // ms
+    bool          startup = true;
+    double        round_bw = 0;
+    int           flat_rounds = 0;
+    int64_t       round_start_ms = 0;
+    int           phase = 0;
+    int64_t       phase_start_ms = 0;
+    double        phase_rtt_min = -1;   // best RTT since this phase/round began
+    double        last_phase_rtt_min = -1;   // ... over the previous one
+
+    uint64_t      sent_bytes = 0;
+    uint64_t      retx_bytes = 0;
+
+    size_t ring_index(uint64_t offset) const {
+        return static_cast<size_t>(((offset - base) / CHUNK) % chunk_sent_ms.size());
+    }
 };
 
 struct FileTransferEngine::Incoming {
@@ -99,6 +154,7 @@ struct FileTransferEngine::Incoming {
     int64_t       last_event_ms = 0;
     int           unacked = 0;
     bool          ack_now = false;
+    uint32_t      last_seq = 0;    // latest DATA that arrived, echoed in ACKs
 };
 
 FileTransferEngine::FileTransferEngine(SendFn send) : send_(std::move(send)) {
@@ -185,12 +241,22 @@ void FileTransferEngine::send_msg(Kind kind, uint32_t id, const uint8_t* body, s
     send_(m);
 }
 
-void FileTransferEngine::send_data(Outgoing& o, uint64_t offset) {
+void FileTransferEngine::send_data(Outgoing& o, uint64_t offset, int64_t now_ms) {
     const uint64_t len = std::min<uint64_t>(CHUNK, o.size - std::min(offset, o.size));
+    // Nothing in flight: the delivery clock restarts here, or the first
+    // sample after an idle gap would average the gap in.
+    if (o.sent.empty()) o.c_first_sent_ms = o.c_delivered_ms = now_ms;
+    const uint32_t seq = o.next_seq++;
+    o.sent.push_back({seq, now_ms, o.c_delivered, o.c_delivered_ms, o.c_first_sent_ms});
+    if (o.sent.size() > 200000) o.sent.pop_front();   // acks stopped coming; keep it bounded
+    if (!o.chunk_sent_ms.empty() && offset >= o.base) o.chunk_sent_ms[o.ring_index(offset)] = now_ms;
+    o.sent_bytes += len;
+
     std::vector<uint8_t> m;
-    m.reserve(13 + len);
+    m.reserve(17 + len);
     m.push_back(DATA);
     put_u32(m, o.id);
+    put_u32(m, seq);
     put_u64(m, offset);
     if (len) {
         const size_t at = m.size();
@@ -199,7 +265,9 @@ void FileTransferEngine::send_data(Outgoing& o, uint64_t offset) {
         o.file.seekg(static_cast<std::streamoff>(offset));
         o.file.read(reinterpret_cast<char*>(m.data() + at), static_cast<std::streamsize>(len));
         if (o.file.gcount() != static_cast<std::streamsize>(len)) {
-            fail_out(o.id, "Couldn't read the file", false);
+            // Reported by the caller: failing here would erase `o` while
+            // tick() is iterating the table.
+            o.read_error = true;
             return;
         }
     }
@@ -266,33 +334,121 @@ void FileTransferEngine::fail_out(uint32_t id, const std::string& why, bool canc
     out_.erase(it);
 }
 
-void FileTransferEngine::handle_ack(uint32_t id, uint64_t received, int64_t now_ms) {
+void FileTransferEngine::handle_ack(uint32_t id, const uint8_t* p, size_t n, int64_t now_ms) {
     auto it = out_.find(id);
     if (it == out_.end()) return;
     Outgoing& o = *it->second;
-    if (o.state == Outgoing::Offering) return;
-    received = std::min(received, o.size);
+    if (o.state == Outgoing::Offering || n < 21) return;
+    const uint64_t received = std::min(get_u64(p), o.size);
+    const uint64_t have     = std::min(get_u64(p + 8), o.size);
+    const uint32_t echo     = get_u32(p + 16);
+    const size_t   nholes   = std::min<size_t>(p[20], MAX_HOLES);
+
     if (received > o.acked) {
         o.acked = received;
         o.last_progress_ms = now_ms;
-        o.dup_acks = 0;
         if (o.next < o.acked) o.next = o.acked;
         if (o.acked == o.size) {
             o.state = Outgoing::Finishing;
             o.last_finish_poke_ms = now_ms;
         }
-    } else if (received == o.acked && o.next > o.acked) {
-        // A duplicate ack: the receiver has a hole at `acked`.  Three in a
-        // row means that chunk was lost: resend it now instead of waiting
-        // for the timeout, and slow down.
-        if (++o.dup_acks == 3) {
-            send_data(o, o.acked);
-            if (now_ms - o.last_loss_ms > 200) {
-                o.rate = std::max(RATE_MIN, o.rate * 0.7);
-                o.last_loss_ms = now_ms;
+    }
+    if (have > o.have) o.have = have;
+
+    o.holes.clear();
+    for (size_t i = 0; i < nholes && 21 + (i + 1) * 16 <= n; ++i) {
+        const uint64_t s = get_u64(p + 21 + i * 16);
+        const uint64_t e = std::min(get_u64(p + 29 + i * 16), o.next);
+        if (s < e && s >= o.acked) o.holes.emplace_back(s, e);
+    }
+
+    // RTT and delivery-rate sample from the packet this ack echoes.  Seqs
+    // are contiguous, so its record sits at a fixed distance from the front.
+    if (!o.sent.empty() && echo >= o.sent.front().seq && echo <= o.sent.back().seq) {
+        const size_t idx = echo - o.sent.front().seq;
+        const Outgoing::Sent s = o.sent[idx];
+        o.sent.erase(o.sent.begin(), o.sent.begin() + static_cast<std::ptrdiff_t>(idx) + 1);
+
+        const double rtt = static_cast<double>(now_ms - s.send_ms);
+        o.srtt = o.srtt > 0 ? o.srtt * 0.875 + rtt * 0.125 : rtt;
+        if (o.min_rtt < 0 || rtt <= o.min_rtt || now_ms - o.min_rtt_ms > 10000) {
+            o.min_rtt = rtt;
+            o.min_rtt_ms = now_ms;
+        }
+        if (o.phase_rtt_min < 0 || rtt < o.phase_rtt_min) o.phase_rtt_min = rtt;
+
+        const int64_t interval = std::max(s.send_ms - s.first_sent_ms, now_ms - s.delivered_ms);
+        if (o.have > s.delivered && interval >= 2) {
+            const double sample = static_cast<double>(o.have - s.delivered) * 1000.0
+                                / static_cast<double>(interval);
+            o.bw_samples.emplace_back(now_ms, sample);
+        }
+        o.c_delivered    = o.have;
+        o.c_delivered_ms = now_ms;
+        o.c_first_sent_ms = s.send_ms;
+    }
+}
+
+void FileTransferEngine::pace(Outgoing& o, int64_t now_ms) {
+    // Bandwidth: the best delivery rate seen over the last few round trips
+    // (at least 200 ms, at most a second), so one slow sample does not drag
+    // the rate down and a real drop is believed within a second.
+    const int64_t window = std::clamp<int64_t>(static_cast<int64_t>(o.min_rtt * 10), 200, 1000);
+    while (!o.bw_samples.empty() && now_ms - o.bw_samples.front().first > window)
+        o.bw_samples.pop_front();
+    o.bw = 0;
+    for (const auto& s : o.bw_samples) o.bw = std::max(o.bw, s.second);
+
+    const int64_t round = std::max<int64_t>(static_cast<int64_t>(o.srtt), 20);
+    if (o.startup) {
+        // Grow until three rounds in a row bring no 25% gain (the pipe is
+        // full), or a whole round never saw the RTT near its floor (we are
+        // already queueing).
+        if (now_ms - o.round_start_ms >= round) {
+            o.round_start_ms = now_ms;
+            const bool queued = o.phase_rtt_min >= 0 && o.min_rtt >= 0
+                             && o.phase_rtt_min > o.min_rtt + std::max(10.0, o.min_rtt * 0.5);
+            o.phase_rtt_min = -1;
+            if (!queued && o.bw > o.round_bw * 1.25) { o.round_bw = o.bw; o.flat_rounds = 0; }
+            else if (o.bw > 0 && (queued || ++o.flat_rounds >= 3)) {
+                o.startup = false;
+                o.phase = 1;                 // drain what startup queued first
+                o.phase_start_ms = now_ms;
+                o.last_phase_rtt_min = -1;
             }
         }
+        o.rate = o.bw > 0 ? std::max(RATE_START, o.bw * kStartupGain) : RATE_START;
+    } else {
+        const int64_t phase_len = std::max<int64_t>(static_cast<int64_t>(o.min_rtt), 25);
+        if (now_ms - o.phase_start_ms >= phase_len) {
+            o.phase = (o.phase + 1) % 8;
+            o.phase_start_ms = now_ms;
+            o.last_phase_rtt_min = o.phase_rtt_min;
+            o.phase_rtt_min = -1;
+        }
+        double gain = kGains[o.phase];
+        // Even the best RTT of the last phase sat well above the floor:
+        // there is a standing queue, ours or the video's.  Give way.
+        const double best = o.phase_rtt_min >= 0 ? o.phase_rtt_min : o.last_phase_rtt_min;
+        if (best >= 0 && o.min_rtt >= 0 && best > o.min_rtt + std::max(5.0, o.min_rtt * 0.25))
+            gain = std::min(gain, 0.8);
+        o.rate = o.bw * gain;
     }
+    o.rate = std::clamp(o.rate, RATE_MIN, RATE_MAX);
+}
+
+bool FileTransferEngine::send_stats(uint32_t id, SendStats& out) const {
+    auto it = out_.find(id);
+    if (it == out_.end()) return false;
+    const Outgoing& o = *it->second;
+    out.pacing_bps = o.rate;
+    out.bw_bps     = o.bw;
+    out.min_rtt_ms = std::max(0.0, o.min_rtt);
+    out.srtt_ms    = o.srtt;
+    out.sent_bytes = o.sent_bytes;
+    out.retx_bytes = o.retx_bytes;
+    out.startup    = o.startup;
+    return true;
 }
 
 // ── receiving ─────────────────────────────────────────────────────────────────
@@ -395,13 +551,15 @@ void FileTransferEngine::handle_data(uint32_t id, const uint8_t* p, size_t n, in
         send_msg(CANCEL_RECV, id, nullptr, 0);
         return;
     }
-    if (n < 8) return;
+    if (n < 12) return;
     Incoming& in = *it->second;
-    const uint64_t offset = get_u64(p);
-    const uint8_t* bytes  = p + 8;
-    const size_t   len    = n - 8;
+    const uint32_t seq    = get_u32(p);
+    const uint64_t offset = get_u64(p + 4);
+    const uint8_t* bytes  = p + 12;
+    const size_t   len    = n - 12;
     in.last_data_ms = now_ms;
     if (offset + len > in.size) return;   // malformed
+    in.last_seq = seq;
 
     if (offset + len <= in.received) {
         in.ack_now = true;                // a resend of something we have
@@ -411,21 +569,43 @@ void FileTransferEngine::handle_data(uint32_t id, const uint8_t* p, size_t n, in
                       static_cast<std::streamsize>(len - skip));
         in.received = offset + len;
         flush_in_order(in);
-        if (++in.unacked >= ACK_EVERY_CHUNKS) in.ack_now = true;
-    } else {
-        // Ahead of a hole: keep it if it fits the window, and ack at once so
-        // the sender sees the duplicate and fills the hole.
-        if (offset + len - in.received <= RECV_WINDOW && !in.ooo.count(offset)) {
-            in.ooo.emplace(offset, std::vector<uint8_t>(bytes, bytes + len));
-            in.ooo_bytes += len;
-        }
-        in.ack_now = true;
+    } else if (offset + len - in.received <= RECV_WINDOW && !in.ooo.count(offset)) {
+        // Ahead of a hole: keep it; the next ack lists the hole.
+        in.ooo.emplace(offset, std::vector<uint8_t>(bytes, bytes + len));
+        in.ooo_bytes += len;
     }
     if (!in.file) {
         fail_in(id, "Couldn't write the file", false, true);
         return;
     }
-    if (in.received == in.size) finish_in(id);
+    if (in.received == in.size) { finish_in(id); return; }
+    if (++in.unacked >= ACK_EVERY_CHUNKS) send_ack(in, now_ms);
+}
+
+void FileTransferEngine::send_ack(Incoming& in, int64_t now_ms) {
+    std::vector<uint8_t> b;
+    b.reserve(21 + MAX_HOLES * 16);
+    put_u64(b, in.received);
+    put_u64(b, in.received + in.ooo_bytes);
+    put_u32(b, in.last_seq);
+    const size_t count_at = b.size();
+    b.push_back(0);
+    uint8_t holes = 0;
+    uint64_t at = in.received;
+    for (const auto& kv : in.ooo) {
+        if (holes >= MAX_HOLES) break;
+        if (kv.first > at) {
+            put_u64(b, at);
+            put_u64(b, kv.first);
+            ++holes;
+        }
+        at = std::max(at, kv.first + kv.second.size());
+    }
+    b[count_at] = holes;
+    send_msg(ACK, in.id, b.data(), b.size());
+    in.ack_now = false;
+    in.unacked = 0;
+    in.last_ack_ms = now_ms;
 }
 
 void FileTransferEngine::finish_in(uint32_t id) {
@@ -441,9 +621,7 @@ void FileTransferEngine::finish_in(uint32_t id) {
     finished_in_[id] = status;
     if (finished_in_.size() > 256) finished_in_.erase(finished_in_.begin());
 
-    std::vector<uint8_t> b;
-    put_u64(b, in.size);
-    send_msg(ACK, id, b.data(), b.size());
+    send_ack(in, in.last_data_ms);
     send_msg(DONE, id, &status, 1);
 
     Event e;
@@ -514,16 +692,19 @@ void FileTransferEngine::on_packet(const uint8_t* data, size_t len, int64_t now_
             if (it == out_.end() || n < 8) break;
             Outgoing& o = *it->second;
             if (o.state != Outgoing::Offering) break;
-            o.acked = o.next = std::min(get_u64(p), o.size);
+            o.acked = o.next = o.base = o.have = std::min(get_u64(p), o.size);
             o.state = o.acked == o.size ? Outgoing::Finishing : Outgoing::Sending;
-            o.last_progress_ms = o.last_rate_up_ms = o.last_tick_ms = now_ms;
-            o.last_finish_poke_ms = now_ms;
+            o.last_progress_ms = o.last_tick_ms = o.round_start_ms = now_ms;
+            o.last_finish_poke_ms = o.last_log_ms = now_ms;
+            o.c_delivered = o.have;
+            o.c_delivered_ms = o.c_first_sent_ms = now_ms;
+            o.chunk_sent_ms.assign(RECV_WINDOW / CHUNK + 2, 0);
             o.tokens = 0;
             Event e;
             e.type = Event::Started; e.id = id; e.incoming = false;
             e.name = o.name; e.size = o.size; e.done = o.acked;
             push(e);
-            if (o.state == Outgoing::Finishing) send_data(o, o.size);
+            if (o.state == Outgoing::Finishing) send_data(o, o.size, now_ms);
             break;
         }
         case REJECT:
@@ -531,7 +712,7 @@ void FileTransferEngine::on_packet(const uint8_t* data, size_t len, int64_t now_
                            : std::string("Refused"), false);
             break;
         case ACK:
-            if (n >= 8) handle_ack(id, get_u64(p), now_ms);
+            handle_ack(id, p, n, now_ms);
             break;
         case DONE: {
             auto it = out_.find(id);
@@ -582,32 +763,80 @@ void FileTransferEngine::tick(int64_t now_ms) {
             case Outgoing::Sending: {
                 const int64_t dt = std::max<int64_t>(0, now_ms - o.last_tick_ms);
                 o.last_tick_ms = now_ms;
-                // Pace: earn tokens at the current rate, allow ~20 ms of burst.
-                o.tokens = std::min(o.tokens + o.rate * dt / 1000.0,
-                                    std::max(o.rate * 0.02, 4.0 * CHUNK));
-                const double cwnd = std::max(64.0 * 1024, o.rate * 0.25);
+                pace(o, now_ms);
+                // Earn tokens at the pacing rate.  The bucket holds one tick's
+                // worth (up to 40 ms): owners tick every frame or so, and a
+                // smaller bucket would silently cap the rate below `rate`.
+                const double bucket = std::max(o.rate * std::clamp<int64_t>(dt, 5, 40) / 1000.0,
+                                               8.0 * CHUNK);
+                o.tokens = std::min(o.tokens + o.rate * dt / 1000.0, bucket);
+                // In flight: one bandwidth-delay product plus 20 ms for acks
+                // that arrive in batches once per owner tick (twice that in
+                // startup).  Anything more only sits in a queue in front of
+                // the video.
+                const double bdp_s = std::max(o.min_rtt, 0.0) / 1000.0 + 0.02;
+                double cwnd = o.bw > 0 ? o.bw * bdp_s * (o.startup ? 2.0 : 1.0) + 16.0 * CHUNK
+                                       : 256.0 * 1024;
+                cwnd = std::max(cwnd, 64.0 * 1024);
 
-                // Retransmission timeout: nothing acked for a while although
-                // data is out.  Go back to the first gap and slow down hard.
-                if (o.next > o.acked && now_ms - o.last_progress_ms > RTO_MS) {
-                    o.next = o.acked;
-                    o.rate = std::max(RATE_MIN, o.rate * 0.5);
-                    o.last_loss_ms = now_ms;
-                    o.last_progress_ms = now_ms - RTO_MS / 2;   // don't fire every tick
-                    o.dup_acks = 0;
+                // Nothing acked for a long while although data is out: the
+                // acks themselves may be lost, or the path died.  Resend the
+                // first missing chunk and measure again from scratch.
+                const int64_t rto = std::clamp<int64_t>(static_cast<int64_t>(o.srtt * 3) + 50, 200, 1000);
+                const bool rto_fired = o.next > o.acked && now_ms - o.last_progress_ms > rto
+                                    && now_ms - o.last_rto_ms > rto;
+                if (rto_fired) {
+                    o.last_rto_ms = now_ms;
+                    o.holes.assign(1, {o.acked, std::min(o.acked + CHUNK, o.next)});
+                    o.bw_samples.clear();
+                    o.bw = 0;
+                    o.startup = true;
+                    o.round_bw = 0;
+                    o.flat_rounds = 0;
+                    o.rate = RATE_START;
+                    o.tokens = std::max(o.tokens, static_cast<double>(CHUNK));
                 }
-                while (o.next < o.size && static_cast<double>(o.next - o.acked) < cwnd
-                       && o.tokens >= 1.0) {
+
+                // Resend holes the receiver reported, once the copy already
+                // sent had time to arrive (reordering is not loss).
+                const int64_t reorder = static_cast<int64_t>(o.srtt * 1.25) + 10;
+                for (const auto& h : o.holes) {
+                    uint64_t off = o.base + (h.first - o.base) / CHUNK * CHUNK;
+                    for (; off < h.second && o.tokens >= 1.0; off += CHUNK) {
+                        const int64_t last = o.chunk_sent_ms[o.ring_index(off)];
+                        if (!rto_fired && now_ms - last < reorder) continue;
+                        const uint64_t len = std::min<uint64_t>(CHUNK, o.size - off);
+                        send_data(o, off, now_ms);
+                        if (o.read_error) break;
+                        o.retx_bytes += len;
+                        o.tokens -= static_cast<double>(len);
+                    }
+                    if (o.read_error || o.tokens < 1.0) break;
+                }
+                if (o.read_error) break;
+
+                // New data, within the congestion window and the receiver's
+                // out-of-order buffer.
+                while (o.next < o.size && o.tokens >= 1.0
+                       && static_cast<double>(o.next - std::min(o.have, o.next)) < cwnd
+                       && o.next + CHUNK - o.acked <= RECV_WINDOW) {
                     const uint64_t len = std::min<uint64_t>(CHUNK, o.size - o.next);
-                    send_data(o, o.next);
-                    if (!out_.count(kv.first)) break;
+                    send_data(o, o.next, now_ms);
+                    if (o.read_error) break;
                     o.next += len;
                     o.tokens -= static_cast<double>(len);
                 }
-                // Probe for more bandwidth while nothing is being lost.
-                if (now_ms - o.last_rate_up_ms >= 100 && now_ms - o.last_loss_ms > 300) {
-                    o.rate = std::min(RATE_MAX, o.rate * 1.12 + 64.0 * 1024);
-                    o.last_rate_up_ms = now_ms;
+                if (o.read_error) break;
+
+                if (now_ms - o.last_log_ms >= STATS_LOG_MS) {
+                    o.last_log_ms = now_ms;
+                    log::info("FileXfer",
+                              "send %08x: %.1f%% done, pacing %.1f MB/s, bw %.1f MB/s, "
+                              "rtt %.0f/%.0f ms, resent %.1f%%%s",
+                              o.id, o.size ? 100.0 * static_cast<double>(o.acked) / static_cast<double>(o.size) : 100.0,
+                              o.rate / 1e6, o.bw / 1e6, std::max(0.0, o.min_rtt), o.srtt,
+                              o.sent_bytes ? 100.0 * static_cast<double>(o.retx_bytes) / static_cast<double>(o.sent_bytes) : 0.0,
+                              o.startup ? ", startup" : "");
                 }
                 break;
             }
@@ -616,11 +845,12 @@ void FileTransferEngine::tick(int64_t now_ms) {
                 // Everything is acked; waiting for DONE.  Poke with the last
                 // chunk so a lost DONE gets repeated.
                 if (now_ms - o.last_finish_poke_ms >= OFFER_RESEND_MS) {
-                    send_data(o, o.size > CHUNK ? o.size - CHUNK : 0);
+                    send_data(o, o.size > CHUNK ? o.size - CHUNK : 0, now_ms);
                     o.last_finish_poke_ms = now_ms;
                 }
                 break;
         }
+        if (o.read_error) { failed.emplace_back(o.id, "Couldn't read the file"); continue; }
         if (o.state != Outgoing::Offering && now_ms - o.last_progress_ms > STALL_TIMEOUT_MS)
             failed.emplace_back(o.id, "The connection stalled");
         if (o.state == Outgoing::Sending && now_ms - o.last_event_ms >= PROGRESS_EVERY_MS) {
@@ -640,14 +870,8 @@ void FileTransferEngine::tick(int64_t now_ms) {
     std::vector<uint32_t> stalled;
     for (auto& kv : in_) {
         Incoming& in = *kv.second;
-        if (in.ack_now || (in.unacked > 0 && now_ms - in.last_ack_ms >= ACK_DELAY_MS)) {
-            std::vector<uint8_t> b;
-            put_u64(b, in.received);
-            send_msg(ACK, in.id, b.data(), b.size());
-            in.ack_now = false;
-            in.unacked = 0;
-            in.last_ack_ms = now_ms;
-        }
+        if (in.ack_now || (in.unacked > 0 && now_ms - in.last_ack_ms >= ACK_DELAY_MS))
+            send_ack(in, now_ms);
         if (now_ms - in.last_data_ms > STALL_TIMEOUT_MS) stalled.push_back(in.id);
         if (now_ms - in.last_event_ms >= PROGRESS_EVERY_MS) {
             in.last_event_ms = now_ms;
