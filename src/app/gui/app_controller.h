@@ -36,6 +36,7 @@ class HostWorker;
 class NetworkChangeWatcher;
 class ViewSession;
 class ClipboardSync;
+class ServiceLink;
 
 // Top-level QML bridge.  Owns the Settings, AddressBook, Tray and (in
 // Phase A.1) the actual host / view session workers.  Exposed to QML as
@@ -76,6 +77,9 @@ class AppController : public QObject {
     // viewers use to reach it ("" until the service has run once).
     Q_PROPERTY(bool    machineService  READ machineService  CONSTANT)
     Q_PROPERTY(QString machinePeerCode READ machinePeerCode NOTIFY machinePeerCodeChanged)
+    // VIV-195: this window is talking to the service, so chat and files with
+    // the service's viewers work from here (clientCount is theirs then).
+    Q_PROPERTY(bool    serviceLinked   READ serviceLinked   NOTIFY serviceLinkedChanged)
     Q_PROPERTY(QString myPubkeyHex   READ myPubkeyHex   NOTIFY identityChanged)
     // VIV-23: this device's key fingerprint (canonical short form) —
     // read-only, shown in Settings for out-of-band comparison.
@@ -150,6 +154,7 @@ public:
     QString myPeerCode() const  { return myPeerCode_; }
     bool    machineService() const  { return machineService_; }
     QString machinePeerCode() const { return machinePeerCode_; }
+    bool    serviceLinked() const;
     QString myPubkeyHex() const { return myPubkeyHex_; }
     QString myFingerprint() const { return myFingerprint_; }
     int     activeViews() const { return activeViews_; }
@@ -327,6 +332,7 @@ public slots:
 
 signals:
     void machinePeerCodeChanged();
+    void serviceLinkedChanged();
     // Transient, in-window message.  main.qml turns this into the same toast
     // the copy/rename actions use.  Anything a user needs to READ has to come
     // through here rather than a tray balloon: on Linux the tray may be absent
@@ -442,6 +448,11 @@ private:
     // VIV-39 file transfer while sharing; drained by pollTimer_.
     std::shared_ptr<vivora::FileBridge>      hostFileBridge_;
     std::unique_ptr<ClipboardSync>           hostClipboardSync_;
+    // VIV-195: with the service hosting, its viewers' chat and files come
+    // through here instead of the two bridges above.
+    std::unique_ptr<ServiceLink>             serviceLink_;
+    void deliverHostChat(const QString& from, const QString& text);
+    void deliverHostFileEvent(const vivora::host::HostFileEvent& he);
 
     // VIV-192: sharing restarts itself when screen capture dies under it
     // (the Linux screencast after a suspend).  restartPending_ is armed by

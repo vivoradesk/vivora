@@ -634,6 +634,10 @@ private:
     void send_chat_payload(ClientInfo& client, const std::vector<uint8_t>& payload);
     // VIV-39 file transfer.
     std::string                file_receive_dir_;
+    // Set once anyone chose the directory; then an empty one means "take no
+    // files" rather than "the default Downloads" (VIV-195: the service as
+    // SYSTEM must never fall back to the system profile's folder).
+    bool                       file_receive_dir_set_ = false;
     std::vector<HostFileEvent> file_events_;
     void setup_files(ClientInfo& client, const net::SocketAddr& addr);
     void drain_files(ClientInfo& client, const char* end_reason);

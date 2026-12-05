@@ -70,6 +70,11 @@ target_link_libraries(file_transfer_test PRIVATE vivora_common)
 target_include_directories(file_transfer_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME file_transfer_test COMMAND file_transfer_test)
 
+# Service <-> window pipe protocol (VIV-195), header-only.
+add_executable(service_link_protocol_test service_link_protocol_test.cpp)
+target_include_directories(service_link_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME service_link_protocol_test COMMAND service_link_protocol_test)
+
 # Monitor-selection wire messages (VIV-50) — header-only protocol structs.
 add_executable(monitor_info_test monitor_info_test.cpp)
 target_link_libraries(monitor_info_test PRIVATE vivora_common)

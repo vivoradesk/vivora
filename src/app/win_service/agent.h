@@ -5,6 +5,7 @@
 
 #ifdef VIVORA_WINDOWS
 
+#include "app/win_service/agent_link.h"
 #include "app/win_service/desktop_follower.h"
 #include "host/session/host_approval_gate.h"
 
@@ -55,6 +56,19 @@ private:
     uint64_t psk_stamp_ = 0;
     uint64_t last_psk_check_ms_ = 0;
     std::atomic<bool> psk_reload_{false};
+
+    // VIV-195: chat and file transfers reach the signed-in user's window
+    // through link_; their files go to that user's Downloads, and nowhere
+    // while nobody is signed in.  Re-checked every few seconds, because a
+    // sign-in or sign-out happens inside our session without restarting us.
+    void follow_user();
+    std::shared_ptr<ChatBridge> chat_;
+    std::shared_ptr<FileBridge> files_;
+    std::atomic<int>            viewers_{0};
+    std::unique_ptr<AgentLink>  link_;
+    std::wstring                user_sid_;
+    bool                        user_known_ = false;
+    uint64_t                    last_user_check_ms_ = 0;
 };
 
 } // namespace vivora::win

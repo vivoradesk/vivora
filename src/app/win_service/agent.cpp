@@ -8,6 +8,7 @@
 #include "app/win_service/machine_store.h"
 #include "app/win_service/provisioning.h"
 #include "app/win_service/service.h"
+#include "app/win_service/user_session.h"
 #include "common/crypto/access_password.h"
 #include "common/crypto/host_identity.h"
 #include "common/utils/log.h"
@@ -23,6 +24,7 @@ constexpr const char* TAG = "Agent";
 // shows up within this long; the check itself costs microseconds.
 constexpr uint64_t kDesktopPollMs = 100;
 constexpr uint64_t kPskPollMs     = 2000;
+constexpr uint64_t kUserPollMs    = 2000;
 // The same managed endpoints the GUI defaults to (settings.cpp).
 constexpr const char* kDefaultRendezvous = "rdv.vivora.dev:7000";
 constexpr const char* kDefaultRelay      = "relay.vivora.dev:7100";
@@ -92,6 +94,15 @@ bool AgentContext::begin() {
         CloseHandle(ev);
     });
 
+    // VIV-195: the pipe to the signed-in user's window, and their Downloads.
+    chat_  = std::make_shared<ChatBridge>();
+    files_ = std::make_shared<FileBridge>();
+    link_  = std::make_unique<AgentLink>(chat_, files_, &viewers_);
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    follow_user();
+    link_->start(session);
+
     gate_ = std::make_shared<host::HostApprovalGate>();
     gate_->set_callback([this](uint64_t key, const std::string&, const std::string& pubkey_hex,
                                const std::string& ip_port, const std::string&,
@@ -119,8 +130,34 @@ void AgentContext::decide(uint64_t key, const std::string& pubkey_hex,
     }
 }
 
+void AgentContext::follow_user() {
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    SessionUser u;
+    const bool signed_in = session_user(session, u);
+    const std::wstring sid = signed_in ? u.sid : std::wstring();
+    if (user_known_ && sid == user_sid_) return;
+    user_known_ = true;
+    user_sid_   = sid;
+    if (link_) link_->set_user(sid);
+    if (files_) {
+        FileBridge::Command c;
+        c.type = FileBridge::Command::SetReceiveDir;
+        c.path = signed_in ? u.downloads : std::string();
+        files_->push_command(std::move(c));
+    }
+    if (signed_in)
+        log::info(TAG, "Signed-in user found; their files go to %s",
+                  u.downloads.empty() ? "(no Downloads folder: refused)" : u.downloads.c_str());
+    else
+        log::info(TAG, "Nobody signed in; files from viewers are refused");
+}
+
 void AgentContext::apply(HostLoopConfig& cfg) {
     cfg.host_identity_path = identity_path_;
+    cfg.chat               = chat_;
+    cfg.files              = files_;
+    cfg.client_count_out   = &viewers_;
     cfg.approval_gate      = gate_;
     cfg.stop_flag          = &stop_;
     cfg.access_password_reload_flag = &psk_reload_;
@@ -153,6 +190,10 @@ void AgentContext::apply(HostLoopConfig& cfg) {
                 publish_access_password_state(stamp != 0);
                 log::info(TAG, "access_psk changed; reloading the access password");
             }
+        }
+        if (now - last_user_check_ms_ >= kUserPollMs) {
+            last_user_check_ms_ = now;
+            follow_user();
         }
         if (now - last_sync_ms_ < kDesktopPollMs) return;
         last_sync_ms_ = now;

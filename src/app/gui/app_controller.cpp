@@ -8,6 +8,7 @@
 #include <thread>
 #include "app/gui/app_controller.h"
 #include "app/gui/machine_install.h"
+#include "app/gui/service_link.h"
 #include "app/chat_sound.h"
 #include "app/gui/wake_on_lan.h"
 #include <QFileDialog>
@@ -153,6 +154,21 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         log::info("AppController", "Vivora service present (code %s); app sharing disabled",
                   machinePeerCode_.isEmpty() ? "not yet published"
                                              : machinePeerCode_.toUtf8().constData());
+        // VIV-195: the service's viewers reach the person here through this.
+        serviceLink_ = std::make_unique<ServiceLink>(this);
+        serviceLink_->onChat = [this](const QString& from, const QString& text) {
+            deliverHostChat(from, text);
+        };
+        serviceLink_->onFileEvent = [this](const vivora::host::HostFileEvent& he) {
+            deliverHostFileEvent(he);
+        };
+        connect(serviceLink_.get(), &ServiceLink::connectedChanged,
+                this, &AppController::serviceLinkedChanged);
+        connect(serviceLink_.get(), &ServiceLink::viewersChanged, this, [this] {
+            clientCount_ = serviceLink_->viewers();
+            emit clientCountChanged();
+        });
+        serviceLink_->start();
         if (machinePeerCode_.isEmpty()) {
             // A service installed a moment ago publishes its code on its
             // first start; look again for a while.
@@ -421,45 +437,12 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         if (!hostWorker_->running()) return;
         // VIV-153: chat from viewers.
         if (hostChatBridge_) {
-            auto lines = hostChatBridge_->take_inbound();
-            for (auto& line : lines) {
-                const QString from = QString::fromStdString(line.from);
-                const QString text = QString::fromStdString(line.text);
-                emit hostChatReceived(from, text);
-                if (tray_) tray_->notify(QStringLiteral("Message from %1").arg(from), text);
-            }
-            if (!lines.empty()) play_chat_sound(/*with_tray_balloon=*/tray_ != nullptr);
+            for (auto& line : hostChatBridge_->take_inbound())
+                deliverHostChat(QString::fromStdString(line.from), QString::fromStdString(line.text));
         }
         // VIV-39: file transfers with viewers.
         if (hostFileBridge_) {
-            using E = vivora::protocol::FileTransferEngine::Event;
-            for (const auto& he : hostFileBridge_->take_events()) {
-                const E& e = he.ev;
-                static const char* const kState[] = {
-                    "offered", "started", "progress", "completed", "failed", "cancelled"};
-                QVariantMap t;
-                t["key"]      = QString::number(he.client_key);
-                t["id"]       = static_cast<int>(e.id);
-                t["incoming"] = e.incoming;
-                t["from"]     = QString::fromStdString(he.from);
-                t["name"]     = QString::fromStdString(e.name);
-                t["size"]     = static_cast<double>(e.size);
-                t["done"]     = static_cast<double>(e.done);
-                t["state"]    = QString(kState[e.type]);
-                t["path"]     = QString::fromStdString(e.path);
-                t["error"]    = QString::fromStdString(e.error);
-                emit hostFileEvent(t);
-                // The person at the host should know a file arrived: it may
-                // have come from a session they didn't start.
-                if (e.incoming && e.type == E::Started)
-                    emit toastRequested(QString("Receiving %1 from %2")
-                                            .arg(t["name"].toString(), t["from"].toString()));
-                if (e.incoming && e.type == E::Completed && tray_)
-                    tray_->notify(QString("File from %1").arg(t["from"].toString()),
-                                  QString("%1 saved to %2").arg(
-                                      t["name"].toString(),
-                                      QFileInfo(t["path"].toString()).absolutePath()));
-            }
+            for (const auto& he : hostFileBridge_->take_events()) deliverHostFileEvent(he);
         }
         const int n = hostWorker_->clientCount();
         if (n != clientCount_) {
@@ -1087,9 +1070,50 @@ void AppController::wakeDevice(const QString& deviceId, const QString& deviceNam
     cloud_.wakeDevice(deviceId);
 }
 
+void AppController::deliverHostChat(const QString& from, const QString& text) {
+    emit hostChatReceived(from, text);
+    if (tray_) tray_->notify(QStringLiteral("Message from %1").arg(from), text);
+    play_chat_sound(/*with_tray_balloon=*/tray_ != nullptr);
+}
+
+void AppController::deliverHostFileEvent(const vivora::host::HostFileEvent& he) {
+    using E = vivora::protocol::FileTransferEngine::Event;
+    const E& e = he.ev;
+    static const char* const kState[] = {
+        "offered", "started", "progress", "completed", "failed", "cancelled"};
+    QVariantMap t;
+    t["key"]      = QString::number(he.client_key);
+    t["id"]       = static_cast<int>(e.id);
+    t["incoming"] = e.incoming;
+    t["from"]     = QString::fromStdString(he.from);
+    t["name"]     = QString::fromStdString(e.name);
+    t["size"]     = static_cast<double>(e.size);
+    t["done"]     = static_cast<double>(e.done);
+    t["state"]    = QString(kState[e.type]);
+    t["path"]     = QString::fromStdString(e.path);
+    t["error"]    = QString::fromStdString(e.error);
+    emit hostFileEvent(t);
+    // The person at the host should know a file arrived: it may have come
+    // from a session they didn't start.
+    if (e.incoming && e.type == E::Started)
+        emit toastRequested(QString("Receiving %1 from %2")
+                                .arg(t["name"].toString(), t["from"].toString()));
+    if (e.incoming && e.type == E::Completed && tray_)
+        tray_->notify(QString("File from %1").arg(t["from"].toString()),
+                      QString("%1 saved to %2").arg(
+                          t["name"].toString(),
+                          QFileInfo(t["path"].toString()).absolutePath()));
+}
+
+bool AppController::serviceLinked() const {
+    return serviceLink_ && serviceLink_->connected();
+}
+
 bool AppController::sendHostChat(const QString& text) {
     const QString t = text.trimmed();
-    if (t.isEmpty() || !hostChatBridge_ || !sharing_ || clientCount_ <= 0) return false;
+    if (t.isEmpty() || clientCount_ <= 0) return false;
+    if (serviceLinked()) return serviceLink_->sendChat(t);   // VIV-195
+    if (!hostChatBridge_ || !sharing_) return false;
     hostChatBridge_->push_outbound(t.toStdString());
     return true;
 }
@@ -1100,6 +1124,13 @@ QString AppController::fileReceiveDir() const {
 }
 
 void AppController::pickAndSendFiles() {
+    if (serviceLinked() && clientCount_ > 0) {   // VIV-195: the service sends them
+        const QStringList files = QFileDialog::getOpenFileNames(
+            nullptr, "Send files to the viewers",
+            QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
+        for (const QString& f : files) serviceLink_->sendFile(f);
+        return;
+    }
     if (!hostFileBridge_ || !sharing_ || clientCount_ <= 0) {
         emit toastRequested("Nobody is connected to send files to.");
         return;
@@ -1116,6 +1147,10 @@ void AppController::pickAndSendFiles() {
 }
 
 void AppController::cancelHostFile(const QString& clientKey, int id, bool incoming) {
+    if (serviceLinked()) {   // VIV-195
+        serviceLink_->cancelFile(clientKey.toULongLong(), static_cast<uint32_t>(id), incoming);
+        return;
+    }
     if (!hostFileBridge_) return;
     vivora::FileBridge::Command c;
     c.type       = vivora::FileBridge::Command::Cancel;

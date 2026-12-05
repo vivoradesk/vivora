@@ -516,6 +516,8 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             if (cfg.files) {
                 for (auto& c : cfg.files->take_commands()) {
                     if (c.type == FileBridge::Command::Send) session.send_file(c.path);
+                    else if (c.type == FileBridge::Command::SetReceiveDir)
+                        session.set_file_receive_dir(c.path);
                     else session.cancel_file(c.client_key, c.id, c.incoming);
                 }
             }

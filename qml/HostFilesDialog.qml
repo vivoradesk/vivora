@@ -19,7 +19,7 @@ Dialog {
     anchors.centerIn: Overlay.overlay
 
     property ListModel transfers
-    readonly property bool canSend: App.sharing && App.clientCount > 0
+    readonly property bool canSend: (App.sharing || App.serviceLinked) && App.clientCount > 0
 
     QtObject {
         id: t

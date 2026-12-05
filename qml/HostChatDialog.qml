@@ -51,7 +51,7 @@ Window {
         messages: win.messages
         heading: App.clientCount > 1 ? "CHAT WITH " + App.clientCount + " VIEWERS"
                                      : "CHAT WITH VIEWERS"
-        canSend: App.sharing && App.clientCount > 0
+        canSend: (App.sharing || App.serviceLinked) && App.clientCount > 0
         onSendRequested: (text) => {
             if (App.sendHostChat(text)) {
                 win.messages.append({ mine: true, from: "You", text: text,

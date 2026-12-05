@@ -1092,12 +1092,60 @@ ApplicationWindow {
                         anchors.fill: parent
                         anchors.margins: 10
                         spacing: 6
-                        Label {
-                            text: "SHARED BY THE VIVORA SERVICE"
-                            color: theme.textMuted
-                            font.pixelSize: 11
-                            font.letterSpacing: 1
-                            font.bold: true
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 5
+                            Label {
+                                text: "SHARED BY THE VIVORA SERVICE"
+                                color: theme.textMuted
+                                font.pixelSize: 11
+                                font.letterSpacing: 1
+                                font.bold: true
+                            }
+                            Item { Layout.fillWidth: true }
+                            // Whoever the service lets in can chat and swap
+                            // files with the person here.
+                            Rectangle {
+                                visible: App.serviceLinked && App.clientCount > 0
+                                width: 6; height: 6; radius: 3
+                                color: theme.sharing
+                            }
+                            Label {
+                                visible: App.serviceLinked && App.clientCount > 0
+                                text: App.clientCount === 1 ? "1 CLIENT" : App.clientCount + " CLIENTS"
+                                color: theme.sharing
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                            }
+                            Label {
+                                visible: App.serviceLinked && App.clientCount > 0
+                                text: "· CHAT"
+                                color: theme.accent
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: hostChat.open(true)
+                                }
+                            }
+                            Label {
+                                visible: App.serviceLinked && App.clientCount > 0
+                                text: "· FILES"
+                                color: theme.accent
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: hostFiles.open()
+                                }
+                            }
                         }
                         Rectangle {
                             Layout.fillWidth: true
