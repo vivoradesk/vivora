@@ -58,27 +58,6 @@ bool service_installed() {
     return found;
 }
 
-QString service_binary_path() {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return {};
-    QString out;
-    if (SC_HANDLE svc = OpenServiceW(scm, L"VivoraHost", SERVICE_QUERY_CONFIG)) {
-        DWORD need = 0;
-        QueryServiceConfigW(svc, nullptr, 0, &need);
-        std::vector<uint8_t> buf(need ? need : 1);
-        auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
-        if (need && QueryServiceConfigW(svc, cfg, need, &need) && cfg->lpBinaryPathName) {
-            // The quoted part of: "C:\Program Files\Vivora\vivora.exe" --service
-            QString cmd = QString::fromWCharArray(cfg->lpBinaryPathName).trimmed();
-            if (cmd.startsWith('"')) out = cmd.mid(1, cmd.indexOf('"', 1) - 1);
-            else out = cmd.section(' ', 0, 0);
-        }
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return out;
-}
-
 QString machine_peer_code() {
     return QString::fromStdString(win::read_machine_peer_code());
 }
@@ -212,7 +191,6 @@ int machine_access_password_state() {
 
 bool service_installed() { return false; }
 QString machine_peer_code() { return {}; }
-QString service_binary_path() { return {}; }
 void retire_per_user_install() {}
 ElevatedResult set_machine_access_password(const std::string&) { return ElevatedResult::Failed; }
 ElevatedResult clear_machine_access_password() { return ElevatedResult::Failed; }
