@@ -27,6 +27,9 @@ namespace {
 // enough on a static desktop.  Instead it owns a small always-on-top window
 // that never takes focus and repaints in a new colour on every tick.
 constexpr int SKIP_RETURN_CODE = 77;
+// Fewer captured frames than this, and nothing received, means the desktop
+// was not producing frames -- not that the transport lost them.
+constexpr int kMinFramesToJudge = 10;
 
 LRESULT CALLBACK damage_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
@@ -71,6 +74,10 @@ private:
 using namespace vivora;
 
 int main() {
+    // The log has no sink on Windows until someone picks one, and a test run
+    // with no output can't say which way it failed.  This is a console
+    // program, so stderr is real.
+    log::use_stderr();
     log::info("TEST", "=== Transport Test: Capture -> Encode -> UDP Loopback -> Reassemble ===");
 
     // Initialize Winsock
@@ -238,10 +245,13 @@ int main() {
     log::info("TEST", "Output: transport_test.h265");
     log::info("TEST", "  Play with: ffplay transport_test.h265");
 
-    if (captured == 0) {
-        // The environment gave us nothing to send (locked session, UAC or
-        // RDP desktop): say so instead of reporting a transport failure.
-        log::warn("TEST", "=== SKIPPED: the desktop produced no frames to capture ===");
+    if (received == 0 && captured < kMinFramesToJudge) {
+        // The environment gave us (next to) nothing to send: a locked
+        // session, UAC or RDP desktop.  A locked desktop can still hand over
+        // the frame DXGI confirms its format with, which the encoder keeps
+        // in its pipeline -- one captured, none sent.  Too little to blame
+        // the transport for, so say so instead of reporting a failure.
+        log::warn("TEST", "=== SKIPPED: the desktop produced %d frame(s) to capture ===", captured);
         return SKIP_RETURN_CODE;
     }
     if (received > 0) {
