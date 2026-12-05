@@ -180,6 +180,9 @@ ApplicationWindow {
             window.raise()
             window.requestActivate()
         }
+        function onConnectionApprovalWithdrawn(key) {
+            approvalLoader.withdraw(key)
+        }
         // VIV-23: outgoing connect paused on a TOFU trust question — show
         // the trust dialog (first-connect or red key-changed variant).
         function onTrustPromptRequested(peerCode, newFingerprint, oldFingerprint,
@@ -359,6 +362,13 @@ ApplicationWindow {
             q.push(item)
             queue = q
             if (!active)
+                advance()
+        }
+        // The viewer gave up or got in another way: drop its request,
+        // closing the dialog if it is the one showing.
+        function withdraw(key) {
+            queue = queue.filter(function (q) { return q.key !== key })
+            if (active && current.key === key)
                 advance()
         }
         // Pop the head into `current`.  Deactivating the Loader (queue
