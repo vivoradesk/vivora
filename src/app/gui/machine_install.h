@@ -17,6 +17,11 @@ namespace vivora::gui::machine_install {
 // machine would fight over the port and show two different codes.
 bool service_installed();
 
+// The executable the VivoraHost service runs (from its configuration), or ""
+// when there is no service or it can't be read.  The window uses it to make
+// sure the pipe it talks to belongs to the service (VIV-195).
+QString service_binary_path();
+
 // The service's peer code as it published it (provisioning.h), or "" until
 // the service has run once.
 QString machine_peer_code();

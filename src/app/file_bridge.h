@@ -17,7 +17,9 @@ namespace vivora {
 class FileBridge {
 public:
     struct Command {
-        enum Type { Send, Cancel } type = Send;
+        // SetReceiveDir (VIV-195): where viewers' files go from now on;
+        // empty path = refuse them (the service with nobody signed in).
+        enum Type { Send, Cancel, SetReceiveDir } type = Send;
         std::string path;               // Send: UTF-8 path, offered to every viewer
         uint64_t    client_key = 0;     // Cancel
         uint32_t    id = 0;             // Cancel

@@ -1899,7 +1899,7 @@ void HostSession::setup_files(ClientInfo& client, const net::SocketAddr& addr) {
             auto wire = pkt.serialize();
             send_sealed(*c, wire);
         });
-    client.files->set_receive_dir(file_receive_dir_.empty()
+    client.files->set_receive_dir(file_receive_dir_.empty() && !file_receive_dir_set_
         ? protocol::FileTransferEngine::default_download_dir() : file_receive_dir_);
     client.files->set_allow_receive(false);   // until approved with the grant
 }
@@ -1919,6 +1919,7 @@ void HostSession::drain_files(ClientInfo& client, const char* end_reason) {
 
 void HostSession::set_file_receive_dir(const std::string& dir) {
     file_receive_dir_ = dir;
+    file_receive_dir_set_ = true;
     for (auto& kv : clients_)
         if (kv.second.files) kv.second.files->set_receive_dir(dir);
 }

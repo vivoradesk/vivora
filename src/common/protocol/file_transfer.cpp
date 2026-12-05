@@ -476,7 +476,9 @@ void FileTransferEngine::handle_offer(uint32_t id, const uint8_t* p, size_t n, i
         send_msg(REJECT, id, reinterpret_cast<const uint8_t*>(why.data()), why.size());
     };
     if (!allow_receive_) { reject("File transfer is not allowed"); return; }
-    if (receive_dir_.empty()) { reject("No folder to save files in"); return; }
+    // Empty: nobody is signed in to receive files (the Windows service at the
+    // sign-in screen, VIV-195), or a host with no home folder at all.
+    if (receive_dir_.empty()) { reject("Nobody is signed in there to receive files"); return; }
 
     auto in = std::make_unique<Incoming>();
     in->id   = id;
