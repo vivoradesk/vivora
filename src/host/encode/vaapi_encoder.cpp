@@ -4,6 +4,7 @@
 #ifdef VIVORA_LINUX
 
 #include "host/encode/vaapi_encoder.h"
+#include "host/encode/egl_nv12_converter.h"
 #include "common/utils/log.h"
 
 extern "C" {
@@ -19,6 +20,7 @@ extern "C" {
 #include <va/va_drmcommon.h>
 #include <va/va_vpp.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <sys/types.h>
 #include <unistd.h>
@@ -65,6 +67,8 @@ VaapiEncoder::~VaapiEncoder() {
 
 void VaapiEncoder::shutdown() {
     if (last_hw_)          { av_frame_free(&last_hw_); }
+    egl_.reset();
+    zero_copy_ = ZeroCopy::Unknown;
     drop_imports();
     if (va_dpy_) {
         VADisplay dpy = static_cast<VADisplay>(va_dpy_);
@@ -379,7 +383,25 @@ bool VaapiEncoder::ensure_vpp() {
         vpp_context_ = VA_INVALID_ID;
         return false;
     }
-    log::info(TAG, "Zero-copy capture: DMA-BUF import + GPU colour conversion");
+    return true;
+}
+
+bool VaapiEncoder::ensure_converter() {
+    if (zero_copy_ != ZeroCopy::Unknown) return zero_copy_ != ZeroCopy::None;
+    const char* force = std::getenv("VIVORA_ZC_CONVERT");
+    const bool want_vpp = !force || std::strcmp(force, "egl") != 0;
+    const bool want_egl = !force || std::strcmp(force, "vpp") != 0;
+    zero_copy_ = ZeroCopy::None;
+    if (want_vpp && ensure_vpp()) {
+        zero_copy_ = ZeroCopy::Vpp;
+    } else if (want_egl) {
+        egl_ = std::make_unique<EglNv12Converter>();
+        if (egl_->init(cfg_.drm_node, va_dpy_)) zero_copy_ = ZeroCopy::Egl;
+        else egl_.reset();
+    }
+    if (zero_copy_ == ZeroCopy::None) return false;
+    log::info(TAG, "Zero-copy capture: DMA-BUF import + GPU colour conversion (%s)",
+              zero_copy_ == ZeroCopy::Vpp ? "VAAPI VPP" : "GLES shader");
     return true;
 }
 
@@ -461,18 +483,30 @@ bool VaapiEncoder::encode_dmabuf(const DmaBufFrame& f, uint64_t pts_us) {
                   f.width, f.height, cfg_.width, cfg_.height);
         return false;
     }
-    if (!ensure_vpp()) return false;
-    const VASurfaceID src = import_dmabuf(f);
-    if (src == VA_INVALID_SURFACE) return false;
+    if (!ensure_converter()) return false;
 
     AVFrame* out = av_frame_alloc();
     if (!out) return false;
     if (av_hwframe_get_buffer(hw_frames_ctx_, out, 0) < 0) {
-        log::warn(TAG, "no free NV12 surface for VPP output");
+        log::warn(TAG, "no free NV12 surface for the GPU conversion");
         av_frame_free(&out);
         return false;
     }
     const VASurfaceID dst = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(out->data[3]));
+    const bool converted = zero_copy_ == ZeroCopy::Vpp ? vpp_convert(f, dst)
+                                                       : egl_->convert(f, dst);
+    if (!converted || !send_hw(out)) {
+        av_frame_free(&out);
+        return false;
+    }
+    if (last_hw_) av_frame_free(&last_hw_);
+    last_hw_ = out;   // kept for the static-screen heartbeat
+    return true;
+}
+
+bool VaapiEncoder::vpp_convert(const DmaBufFrame& f, uint32_t dst) {
+    const VASurfaceID src = import_dmabuf(f);
+    if (src == VA_INVALID_SURFACE) return false;
 
     // Same conversion swscale does on the SHM path -- BT.601, limited range --
     // so switching paths doesn't shift colours on the viewer.
@@ -499,16 +533,8 @@ bool VaapiEncoder::encode_dmabuf(const DmaBufFrame& f, uint64_t pts_us) {
     if (buf != VA_INVALID_ID) vaDestroyBuffer(dpy, buf);
     if (st != VA_STATUS_SUCCESS) {
         log::warn(TAG, "VPP conversion failed: %s", vaErrorStr(st));
-        av_frame_free(&out);
         return false;
     }
-
-    if (!send_hw(out)) {
-        av_frame_free(&out);
-        return false;
-    }
-    if (last_hw_) av_frame_free(&last_hw_);
-    last_hw_ = out;   // kept for the static-screen heartbeat
     return true;
 }
 

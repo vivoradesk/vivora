@@ -452,6 +452,7 @@ if(UNIX AND NOT APPLE)
         ${CMAKE_SOURCE_DIR}/src/host/capture/x11_cursor.cpp
         ${CMAKE_SOURCE_DIR}/src/host/capture/wayland_outputs.cpp
         ${CMAKE_SOURCE_DIR}/src/host/encode/vaapi_encoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/encode/egl_nv12_converter.cpp
         # Native NVENC for NVIDIA hosts (VIV-8): CUDA-session encoder behind
         # the ILinuxEncoder interface, selected over VAAPI by the factory.
         # The driver libs (libcuda / libnvidia-encode) are dlopen'd at

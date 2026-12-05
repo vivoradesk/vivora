@@ -19,14 +19,17 @@ struct SwsContext;
 
 namespace vivora::host {
 
+class EglNv12Converter;
+
 // VAAPI hardware H.264/HEVC encoder driven through libavcodec's
 // h264_vaapi / hevc_vaapi wrappers.
 //
 // Two ways in:
-//   DMA-BUF (VIV-197, zero-copy): the compositor's RGB buffer is imported
-//     as a VA surface, the video-processing engine converts it into an
-//     NV12 surface from the encoder's pool, and that surface is encoded.
-//     The pixels never touch the CPU.
+//   DMA-BUF (VIV-197, zero-copy): the compositor's RGB buffer is converted
+//     on the GPU into an NV12 surface from the encoder's pool, and that
+//     surface is encoded.  The pixels never touch the CPU.  The conversion
+//     runs on VAAPI's video-processing engine (VPP) where the driver has
+//     one, otherwise in a GLES shader (EglNv12Converter).
 //   SHM (fallback): CPU BGRx → swscale NV12 → av_hwframe_transfer_data
 //     upload → encode.  Used when the compositor won't hand out DMA-BUFs
 //     or this driver can't import them.
@@ -104,7 +107,11 @@ private:
     // VA handles are plain unsigned ints / void*; kept as such so this
     // header doesn't pull in <va/va.h>.
     bool send_hw(AVFrame* frame);
+    // Pick the GPU converter on first use: VPP, then the GLES shader.
+    // VIVORA_ZC_CONVERT=vpp|egl forces one.  False when neither works.
+    bool ensure_converter();
     bool ensure_vpp();
+    bool vpp_convert(const DmaBufFrame& f, uint32_t dst_surface);
     uint32_t import_dmabuf(const DmaBufFrame& f);   // VA_INVALID_SURFACE on failure
     void drop_imports();
 
@@ -118,6 +125,9 @@ private:
         uint32_t surface = 0xffffffff;   // VA_INVALID_SURFACE
     };
     std::vector<Import> imports_;
+    enum class ZeroCopy { Unknown, Vpp, Egl, None };
+    ZeroCopy zero_copy_ = ZeroCopy::Unknown;
+    std::unique_ptr<EglNv12Converter> egl_;
     uint32_t imports_generation_ = 0;
     // The NV12 surface last produced by VPP; the heartbeat re-sends it.
     // Null while frames come in through the SHM path.
