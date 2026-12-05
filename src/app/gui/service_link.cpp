@@ -3,14 +3,13 @@
 
 #include "app/gui/service_link.h"
 
-#include "app/gui/machine_install.h"
 #include "common/utils/log.h"
 
 #include <QDir>
 
 #if defined(VIVORA_WINDOWS)
 #  include <windows.h>
-#  include <iterator>
+#  include <aclapi.h>
 #endif
 
 namespace vivora::gui {
@@ -56,19 +55,22 @@ void ServiceLink::tryConnect() {
 
 bool ServiceLink::serverIsService() const {
 #if defined(VIVORA_WINDOWS)
-    ULONG pid = 0;
-    if (!GetNamedPipeServerProcessId(reinterpret_cast<HANDLE>(sock_.socketDescriptor()), &pid))
+    // The pipe's owner says who created it.  Only SYSTEM (or an elevated
+    // administrator, who could replace the service anyway) can create an
+    // object owned by SYSTEM or Administrators; a program the user runs
+    // cannot.  The server's image path would say more, but a user cannot
+    // query a SYSTEM process -- the first try at this refused the real
+    // service every time.
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(reinterpret_cast<HANDLE>(sock_.socketDescriptor()), SE_KERNEL_OBJECT,
+                        OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr,
+                        &sd) != ERROR_SUCCESS)
         return false;
-    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!p) return false;
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = static_cast<DWORD>(std::size(buf));
-    const bool ok = QueryFullProcessImageNameW(p, 0, buf, &n) != 0;
-    CloseHandle(p);
-    if (!ok) return false;
-    const QString server = QDir::cleanPath(QString::fromWCharArray(buf, static_cast<int>(n)));
-    const QString service = QDir::cleanPath(machine_install::service_binary_path());
-    return !service.isEmpty() && server.compare(service, Qt::CaseInsensitive) == 0;
+    const bool ok = owner && (IsWellKnownSid(owner, WinLocalSystemSid)
+                              || IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+    LocalFree(sd);
+    return ok;
 #else
     return false;
 #endif

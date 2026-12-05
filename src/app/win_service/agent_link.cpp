@@ -133,8 +133,9 @@ void AgentLink::run() {
             continue;
         }
 
-        // SYSTEM and the signed-in user, nobody else.
-        const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GRGW;;;" + sid + L")";
+        // SYSTEM and the signed-in user, nobody else.  Owned by SYSTEM,
+        // which is how the window tells our pipe from a squatter's.
+        const std::wstring sddl = L"O:SYD:P(A;;GA;;;SY)(A;;GRGW;;;" + sid + L")";
         PSECURITY_DESCRIPTOR sd = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
                                                                   &sd, nullptr)) {
