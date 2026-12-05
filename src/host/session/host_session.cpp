@@ -306,14 +306,33 @@ void HostSession::poll() {
                 }
                 send_grant(client);
                 log::info("HostSession", "Client approved — streaming starts");
-            } else if (s == host::ApprovalState::Rejected) {
-                log::info("HostSession", "Client rejected — disconnecting");
+            } else if (s == host::ApprovalState::Rejected
+                       || s == host::ApprovalState::PasswordRequired) {
+                // VIV-196: "use the password" only when there is one.
+                const bool need_pw = s == host::ApprovalState::PasswordRequired
+                                  && access_psk_set_;
+                log::info("HostSession", "Client rejected%s — disconnecting",
+                          need_pw ? " (password required)" : "");
                 // Tell the viewer explicitly so it shows "declined" and does
                 // NOT auto-reconnect into an endless reject→re-prompt loop
                 // (VIV-52).  Sent before eviction while the cipher is live.
-                send_disconnect(client, protocol::DisconnectReason::Rejected);
+                send_disconnect(client, need_pw ? protocol::DisconnectReason::PasswordRequired
+                                                : protocol::DisconnectReason::Rejected);
                 timed_out.push_back(addr);
                 continue;
+            } else if (now - client.last_pending_note >= std::chrono::seconds(1)) {
+                // VIV-196: still waiting.  Say so, and whether the password
+                // would do instead, so the viewer can offer to enter it.
+                client.last_pending_note = now;
+                protocol::Packet pkt;
+                pkt.header.type        = protocol::PacketType::ApprovalPending;
+                pkt.header.seq_no      = 0;
+                pkt.header.timestamp   = 0;
+                pkt.header.flags       = 0;
+                pkt.payload.assign(1, access_psk_set_ ? protocol::PENDING_BIT_PASSWORD_ACCEPTED : 0);
+                pkt.header.payload_len = 1;
+                auto wire = pkt.serialize();
+                send_sealed(client, wire);
             }
         }
 

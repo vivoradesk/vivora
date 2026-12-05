@@ -162,6 +162,8 @@ const char* ClientSession::disconnect_status_text() const {
             return "Too many wrong passwords. Try again later";
         case protocol::DisconnectReason::NoPassword:
             return "This computer has no access password. Connect without one to ask the person there to accept";
+        case protocol::DisconnectReason::PasswordRequired:
+            return "This computer needs its access password";
         default:
             return "Disconnected by host";
     }
@@ -1131,6 +1133,16 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
             }
             break;
         }
+        case protocol::PacketType::ApprovalPending:
+            // VIV-196: still waiting for the person at the host.  Repeated
+            // every second, so only the password bit matters here.
+            if (payload_len >= 1) {
+                const bool offered = (payload[0] & protocol::PENDING_BIT_PASSWORD_ACCEPTED) != 0;
+                if (offered && !password_offered_)
+                    log::info("ClientSession", "Waiting for approval; the host also takes its password");
+                password_offered_ = offered;
+            }
+            break;
         case protocol::PacketType::SessionGrant:
             // VIV-153: what the host granted this session.  Repeated on every
             // IdrRequest, so log only a change.

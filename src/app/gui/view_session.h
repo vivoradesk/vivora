@@ -111,11 +111,20 @@ public:
     // ran and then ended".
     bool    everStreamed()       const { return everStreamed_; }
 
+    // VIV-196: the user chose to dial again with the access password while
+    // this session waited for approval.  It is stopped quietly: no "could
+    // not connect" for a session nobody wants any more.
+    void    supersede()          { superseded_ = true; stop(); }
+    bool    superseded()   const { return superseded_; }
+
 signals:
     // Loop has fully torn down — session.stop(), platform.shutdown()
     // have run.  AppController removes us from its active-views list
     // on this signal.
     void finished();
+    // VIV-196: waiting for the person at the host, who also takes its
+    // access password (true), or no longer (approved, ended: false).
+    void passwordOfferChanged(bool offered);
 
 private slots:
     void onTick();
@@ -144,6 +153,8 @@ private:
     QTimer                                 tick_;
     ViewLoopConfig                         loop_cfg_{};
     bool                                   finished_emitted_ = false;
+    bool                                   superseded_ = false;      // VIV-196
+    bool                                   passwordOffered_ = false; // VIV-196
     // Background connect: loop_->init() (DNS + rendezvous + Noise handshake)
     // runs here so the GUI event loop stays responsive during a cold connect.
     std::thread                            connect_thread_;

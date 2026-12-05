@@ -7,8 +7,9 @@ import QtQuick.Layouts
 
 // Asks for a host's unattended-access password before dialling it.
 //
-// Opened from the device menu ("Connect with password…") and again when the
-// host refused a password, with the reason in `message`.  The password is
+// Opened when the host asks for its password (the Windows service, or a
+// wrong one), with the reason in `message`, and while a plain connect waits
+// for the person there to accept (`waiting`): whichever comes first wins.  The password is
 // handed to App.connectWithPassword and not kept: nothing here or in the C++
 // side stores it.
 Dialog {
@@ -23,6 +24,9 @@ Dialog {
     // Why we are asking again ("Wrong password", locked out).  Empty on a
     // first ask.
     property string message: ""
+    // VIV-196: a connect to `peer` is waiting for someone there to accept;
+    // the password is the other way in.
+    property bool   waiting: false
 
     signal submitted(string password)
 
@@ -128,8 +132,11 @@ Dialog {
 
         Label {
             Layout.fillWidth: true
-            text: "If the other computer has unattended access turned on, its "
-                  + "password lets you in without anyone there to accept."
+            text: dialog.waiting
+                  ? "Waiting for someone there to accept. If you know this "
+                    + "computer's access password, enter it to connect now."
+                  : "If the other computer has unattended access turned on, its "
+                    + "password lets you in without anyone there to accept."
             color: t.textMuted
             font.pixelSize: 12
             wrapMode: Text.WordWrap

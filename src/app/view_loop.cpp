@@ -856,12 +856,15 @@ bool ViewLoopState::linger_host_disconnect(client::ClientSession& session) {
         const auto r = session.disconnect_reason();
         if (r == protocol::DisconnectReason::WrongPassword
             || r == protocol::DisconnectReason::PasswordLocked
-            || r == protocol::DisconnectReason::NoPassword) {
+            || r == protocol::DisconnectReason::NoPassword
+            || r == protocol::DisconnectReason::PasswordRequired) {
             init_error_      = session.disconnect_status_text();
             connect_failure_ = r == protocol::DisconnectReason::WrongPassword
                 ? ConnectFailure::WrongPassword
                 : r == protocol::DisconnectReason::PasswordLocked
-                ? ConnectFailure::PasswordLocked : ConnectFailure::NoPassword;
+                ? ConnectFailure::PasswordLocked
+                : r == protocol::DisconnectReason::PasswordRequired
+                ? ConnectFailure::PasswordRequired : ConnectFailure::NoPassword;
         }
     }
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -112,6 +112,12 @@ public:
     // A file transfer is running; the driver should call iter() more often.
     bool files_active() const { return session_.files_active(); }
 
+    // VIV-196: waiting for the person at the host to accept, and the host
+    // said its access password would do as well.  False once frames flow.
+    bool password_offered() const {
+        return frames_decoded_ == 0 && session_.password_offered();
+    }
+
     int exit_code() const { return exit_code_; }
 
     // Why init() returned false, phrased for a user, or empty when it
@@ -133,6 +139,7 @@ public:
         WrongPassword,          // the host refused our access password (VIV-151)
         PasswordLocked,         // ...and is refusing more attempts for now
         NoPassword,             // the host has no access password set
+        PasswordRequired,       // nobody can accept there; its password would (VIV-196)
     };
     ConnectFailure connect_failure() const { return connect_failure_; }
 

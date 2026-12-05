@@ -72,6 +72,18 @@ enum class PacketType : uint8_t {
                                 // one picture (VIV-119, ltr_message.h)
     FrameAck           = 0x21,  // Client → host: "decoded that long-term
                                 // reference intact" (VIV-119)
+    ApprovalPending    = 0x22,  // Host → client: the session waits for the
+                                // person at the host to accept (VIV-196).
+                                // Payload: one byte of ApprovalPendingBits.
+                                // Repeated about once a second while it
+                                // waits; an older client ignores it.
+};
+
+// Bits of the ApprovalPending payload byte.
+enum ApprovalPendingBits : uint8_t {
+    // The host also takes its access password: the viewer may offer to
+    // enter it instead of waiting.
+    PENDING_BIT_PASSWORD_ACCEPTED = 0x01,
 };
 
 // Bits of the SessionGrant payload byte.
@@ -111,6 +123,11 @@ enum class DisconnectReason : uint8_t {
     PasswordLocked = 7, // Too many wrong passwords; the host refuses more for now.
     NoPassword    = 8,  // The host has no access password set, so a password
                         // handshake cannot open there (VIV-151 follow-up).
+    PasswordRequired = 9,  // Nobody can accept at the host (the Windows
+                           // service), but its access password lets you in:
+                           // dial again with it (VIV-196).  Sent in a
+                           // Disconnect packet; an older viewer shows the
+                           // neutral "Disconnected by host".
 };
 
 // Host → viewer answer to a password handshake that failed (VIV-151).  It

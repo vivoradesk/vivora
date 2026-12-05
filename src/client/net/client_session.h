@@ -216,6 +216,9 @@ public:
     // and the auto-reconnect timeout path is suppressed.
     bool host_disconnected() const { return host_disconnected_; }
     protocol::DisconnectReason disconnect_reason() const { return disconnect_reason_; }
+    // VIV-196: the host said it waits for someone there to accept, and that
+    // its access password would do as well.
+    bool password_offered() const { return password_offered_; }
     // User-visible terminal status for the view overlay.  Empty until a
     // Disconnect packet arrives.  Strings only — no ticket refs.
     const char* disconnect_status_text() const;
@@ -396,6 +399,7 @@ private:
     // VIV-153: what the host granted (SessionGrantBits) and whether we asked
     // to watch only.  All bits set until the host says otherwise.
     uint8_t grant_bits_        = 0xFF;
+    bool    password_offered_  = false;   // VIV-196
     // VIV-153 chat state.
     protocol::ChatChannel    chat_;
     std::vector<ChatLine>    chat_inbox_;
