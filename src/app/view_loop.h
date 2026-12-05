@@ -109,6 +109,9 @@ public:
     // to the destructor so callers can re-query exit_code afterwards.
     bool iter();
 
+    // A file transfer is running; the driver should call iter() more often.
+    bool files_active() const { return session_.files_active(); }
+
     int exit_code() const { return exit_code_; }
 
     // Why init() returned false, phrased for a user, or empty when it

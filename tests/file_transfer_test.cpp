@@ -13,6 +13,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -134,11 +135,17 @@ static void test_resume(const fs::path& root) {
     {
         Pair p;
         p.b.set_receive_dir(dst.u8string()); p.b.set_allow_receive(true);
-        p.a.send_file((src / "resume.bin").u8string(), p.now);
-        for (int i = 0; i < 400; ++i) p.step();          // part-way
-        for (auto& e : p.ev_b) if (e.incoming) got_before = std::max(got_before, e.done);
+        const uint32_t id = p.a.send_file((src / "resume.bin").u8string(), p.now);
+        // Part-way: stop once a third of the file has been sent.
+        FileTransferEngine::SendStats st;
+        for (int i = 0; i < 4000; ++i) {
+            p.step();
+            if (p.a.send_stats(id, st) && st.sent_bytes > data.size() / 3) break;
+        }
         p.b.cancel_all("session ended");               // part file stays
         p.a.cancel_all("session ended");
+        for (auto& e : fs::directory_iterator(dst))
+            if (e.path().extension() == ".vivora-part") got_before = fs::file_size(e.path());
     }
     CHECK(got_before > 0 && got_before < data.size());
 
@@ -207,6 +214,88 @@ static void test_sanitize() {
     CHECK(FileTransferEngine::sanitize_name(cyr) == cyr);
 }
 
+// Throughput on a simulated LAN (VIV-194).  The link has a bandwidth cap
+// with a drop-tail queue, one-way delay and jitter (jitter reorders); the
+// engines are ticked every `tick_ms`, as the session loops do, while packets
+// arrive every millisecond.  Prints MB/s; returns it for the checks.
+static double bench(const fs::path& root, const char* label, double link_mbps,
+                    int64_t delay_ms, int64_t jitter_ms, double loss, int64_t tick_ms,
+                    double video_mbps = 0, size_t size = 48u << 20) {
+    const fs::path src = root / "bench", dst = root / "bench_in";
+    fs::create_directories(src);
+    if (!fs::exists(src / "b.bin") || fs::file_size(src / "b.bin") != size)
+        make_file(src / "b.bin", size, 9);
+    struct Q {
+        struct P { int64_t at; std::vector<uint8_t> d; };
+        std::deque<P> wire;            // in flight, by arrival time
+        double  bytes_per_ms;
+        int64_t free_at = 0;           // when the bottleneck is next idle (us)
+        size_t  queue_cap_us;          // drop-tail: max queueing delay
+        int64_t delay, jitter; double loss;
+        std::mt19937 rng{77};
+        void push(const std::vector<uint8_t>& d, int64_t now_ms) {
+            const int64_t now_us = now_ms * 1000;
+            if (free_at < now_us) free_at = now_us;
+            if (static_cast<size_t>(free_at - now_us) > queue_cap_us) return;   // queue full
+            free_at += static_cast<int64_t>((d.size() + 40) / bytes_per_ms * 1000.0);
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            if (u(rng) < loss) return;
+            const int64_t j = jitter ? static_cast<int64_t>(rng() % (jitter + 1)) : 0;
+            wire.push_back({free_at / 1000 + delay + j, d});
+        }
+        void deliver(int64_t now, const std::function<void(const std::vector<uint8_t>&)>& f) {
+            std::stable_sort(wire.begin(), wire.end(), [](const P& a, const P& b) { return a.at < b.at; });
+            while (!wire.empty() && wire.front().at <= now) { auto d = std::move(wire.front().d); wire.pop_front(); f(d); }
+        }
+    };
+    const double bpm = link_mbps * 1e6 / 8 / 1000;
+    Q ab{{}, bpm, 0, 20000, delay_ms, jitter_ms, loss};
+    Q ba{{}, bpm, 0, 20000, delay_ms, jitter_ms, 0.0};
+    int64_t now = 0;
+    FileTransferEngine a([&](const std::vector<uint8_t>& d) { ab.push(d, now); });
+    FileTransferEngine b([&](const std::vector<uint8_t>& d) { ba.push(d, now); });
+    b.set_receive_dir(dst.u8string()); b.set_allow_receive(true);
+    a.send_file((src / "b.bin").u8string(), now);
+    uint64_t done = 0;
+    double vq_sum = 0, vq_max = 0; int64_t vq_n = 0;
+    while (now < 120000 && (a.active() || b.active())) {
+        ++now;
+        ab.deliver(now, [&](const std::vector<uint8_t>& d) { b.on_packet(d.data(), d.size(), now); });
+        ba.deliver(now, [&](const std::vector<uint8_t>& d) { a.on_packet(d.data(), d.size(), now); });
+        if (video_mbps > 0) {
+            // A constant video stream on the same bottleneck: how long its
+            // packets wait in the queue the transfer builds.
+            const double q = std::max<int64_t>(0, ab.free_at - now * 1000) / 1000.0;
+            vq_sum += q; vq_max = std::max(vq_max, q); ++vq_n;
+            ab.push(std::vector<uint8_t>(static_cast<size_t>(video_mbps * 1e6 / 8 / 1000), 0), now);
+        }
+        if (now % tick_ms == 0) { a.tick(now); b.tick(now); }
+        for (auto& e : a.take_events()) done = std::max(done, e.done);
+        b.take_events();
+    }
+    const double mbs = static_cast<double>(size) / 1e6 / (static_cast<double>(now) / 1000.0);
+    std::printf("  %-48s %7.1f MB/s (%lld ms)%s", label, mbs, static_cast<long long>(now),
+                a.active() ? "  UNFINISHED" : "");
+    if (vq_n) std::printf("  video queue avg %.1f / max %.1f ms", vq_sum / vq_n, vq_max);
+    std::printf("\n");
+    std::error_code ec; fs::remove_all(dst, ec);
+    return mbs;
+}
+
+static void test_throughput(const fs::path& root) {
+    std::printf("throughput:\n");
+    bench(root, "1 Gbit, 1 ms, tick 1 ms",              1000, 1, 0, 0.0, 1);
+    bench(root, "1 Gbit, 1 ms, tick 16 ms",             1000, 1, 0, 0.0, 16);
+    bench(root, "1 Gbit, 1 ms, tick 33 ms",             1000, 1, 0, 0.0, 33);
+    bench(root, "Wi-Fi 300 Mbit, 10 ms, jitter 15, tick 16", 300, 10, 15, 0.0, 16);
+    bench(root, "Wi-Fi 300 Mbit, 10 ms, jitter 15, 0.5% loss", 300, 10, 15, 0.005, 16);
+    bench(root, "Wi-Fi 300 Mbit + 30 Mbit video, tick 1",  300, 10, 15, 0.005, 1, 30);
+    bench(root, "Wi-Fi 300 Mbit + 30 Mbit video, tick 4",  300, 10, 15, 0.005, 4, 30);
+    bench(root, "1 Gbit + 30 Mbit video, tick 16",       1000, 1, 0, 0.0, 16, 30);
+    bench(root, "Wi-Fi 300 Mbit + 30 Mbit video, tick 16", 300, 10, 15, 0.005, 16, 30);
+    bench(root, "100 Mbit + 30 Mbit video, tick 16",      100, 2, 0, 0.0, 16, 30, 16u << 20);
+}
+
 int main() {
     const fs::path root = fs::temp_directory_path() / ("vivora_ft_test_" + std::to_string(std::random_device{}()));
     fs::create_directories(root);
@@ -215,6 +304,7 @@ int main() {
     test_resume(root);
     test_refused_and_cancel(root);
     test_empty_file(root);
+    test_throughput(root);
     std::error_code ec;
     fs::remove_all(root, ec);
     if (g_fail) { std::printf("%d check(s) failed\n", g_fail); return 1; }

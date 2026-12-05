@@ -81,7 +81,10 @@ bool HostSession::start(uint16_t port) {
 
     socket_->set_nonblocking(true);
     socket_->set_sendbuf(512 * 1024);
-    socket_->set_recvbuf(1024 * 1024);
+    // 8 MB like the viewer: a file sent to us arrives at up to ~100 MB/s,
+    // and poll() runs only between captures, which can be 15+ ms apart
+    // (VIV-194).  Linux caps this at net.core.rmem_max unless raised.
+    socket_->set_recvbuf(8 * 1024 * 1024);
 
     sender_ = std::make_unique<VideoSender>(*socket_);
     // Per-frame pooled FEC (VIV-82): one RS group per frame, parity as a % of

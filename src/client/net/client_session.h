@@ -346,6 +346,10 @@ public:
     void     cancel_file(uint32_t id, bool incoming);
     void     set_file_receive_dir(const std::string& utf8_dir);
     std::vector<protocol::FileTransferEngine::Event> take_file_events();
+    // A transfer is running either way.  The GUI polls faster meanwhile, so
+    // file data leaves in small paced bursts instead of one 16 ms lump
+    // queued in front of input and video (VIV-194).
+    bool     files_active() const { return files_ && files_->active(); }
 
 private:
     void send_chat_payload(const std::vector<uint8_t>& payload);
