@@ -15,12 +15,46 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include <va/va.h>
+#include <va/va_drmcommon.h>
+#include <va/va_vpp.h>
+
 #include <cstring>
+#include <sys/types.h>
+#include <unistd.h>
 
 namespace vivora::host {
 
 namespace {
 constexpr const char* TAG = "VAENC";
+
+// DRM fourccs of the single-plane RGB layouts PipeWire hands out, spelled
+// out so this file doesn't need libdrm's headers.
+constexpr uint32_t drm_fourcc(char a, char b, char c, char d) {
+    return uint32_t(uint8_t(a)) | (uint32_t(uint8_t(b)) << 8)
+         | (uint32_t(uint8_t(c)) << 16) | (uint32_t(uint8_t(d)) << 24);
+}
+constexpr uint32_t kDrmXRGB8888 = drm_fourcc('X', 'R', '2', '4');
+constexpr uint32_t kDrmARGB8888 = drm_fourcc('A', 'R', '2', '4');
+constexpr uint32_t kDrmXBGR8888 = drm_fourcc('X', 'B', '2', '4');
+constexpr uint32_t kDrmABGR8888 = drm_fourcc('A', 'B', '2', '4');
+
+// DRM names the packed pixel by its 32-bit value, VA by byte order in
+// memory: XRGB8888 (little-endian) is bytes B,G,R,X = VA's BGRX.
+uint32_t va_fourcc_for_drm(uint32_t drm) {
+    switch (drm) {
+    case kDrmXRGB8888: return VA_FOURCC_BGRX;
+    case kDrmARGB8888: return VA_FOURCC_BGRA;
+    case kDrmXBGR8888: return VA_FOURCC_RGBX;
+    case kDrmABGR8888: return VA_FOURCC_RGBA;
+    default:           return 0;
+    }
+}
+
+// Imports are cached per PipeWire buffer; the compositor cycles through a
+// handful.  Anything past this means the cache isn't being invalidated and
+// is better flushed than grown.
+constexpr size_t kMaxImports = 16;
 } // namespace
 
 VaapiEncoder::VaapiEncoder() = default;
@@ -30,6 +64,16 @@ VaapiEncoder::~VaapiEncoder() {
 }
 
 void VaapiEncoder::shutdown() {
+    if (last_hw_)          { av_frame_free(&last_hw_); }
+    drop_imports();
+    if (va_dpy_) {
+        VADisplay dpy = static_cast<VADisplay>(va_dpy_);
+        if (vpp_context_ != VA_INVALID_ID) vaDestroyContext(dpy, vpp_context_);
+        if (vpp_config_  != VA_INVALID_ID) vaDestroyConfig(dpy, vpp_config_);
+        vpp_context_ = VA_INVALID_ID;
+        vpp_config_  = VA_INVALID_ID;
+        va_dpy_ = nullptr;
+    }
     if (sws_bgrx_to_nv12_) { sws_freeContext(sws_bgrx_to_nv12_); sws_bgrx_to_nv12_ = nullptr; }
     if (pkt_)              { av_packet_free(&pkt_); }
     if (hw_frame_)         { av_frame_free(&hw_frame_); }
@@ -58,6 +102,8 @@ bool VaapiEncoder::init(const Config& cfg) {
         log::error(TAG, "av_hwdevice_ctx_create(%s) failed: %d", cfg_.drm_node, rc);
         return false;
     }
+    va_dpy_ = reinterpret_cast<AVVAAPIDeviceContext*>(
+        reinterpret_cast<AVHWDeviceContext*>(hw_device_ctx_->data)->hwctx)->display;
     log::info(TAG, "VAAPI device opened: %s (codec=%s, %dx%d @ %dfps)",
               cfg_.drm_node,
               cfg_.codec == VideoCodec::HEVC ? "hevc" : "h264",
@@ -71,7 +117,10 @@ bool VaapiEncoder::init(const Config& cfg) {
     frames_ctx->sw_format = AV_PIX_FMT_NV12;        // backing pixel layout
     frames_ctx->width     = cfg_.width;
     frames_ctx->height    = cfg_.height;
-    frames_ctx->initial_pool_size = 4;              // small ring is fine
+    // The DMA-BUF path takes a fresh surface per frame while the encoder
+    // still holds the previous ones (plus the heartbeat's copy), so the
+    // pool needs some slack over the encoder's own async depth.
+    frames_ctx->initial_pool_size = 8;
     rc = av_hwframe_ctx_init(hw_frames_ctx_);
     if (rc < 0) { log::error(TAG, "hwframe_ctx_init failed: %d", rc); return false; }
 
@@ -159,6 +208,7 @@ bool VaapiEncoder::encode_nv12(const uint8_t* y_data, int y_stride,
                                uint64_t pts_us)
 {
     if (!ctx_) return false;
+    if (last_hw_) av_frame_free(&last_hw_);   // the SHM path owns the heartbeat now
 
     // Copy Y plane row-by-row (source stride may differ from sw_frame's
     // linesize, especially when capture stride == width*1).
@@ -203,6 +253,8 @@ bool VaapiEncoder::encode_nv12(const uint8_t* y_data, int y_stride,
 }
 
 bool VaapiEncoder::encode_bgrx(const uint8_t* bgrx_data, int stride, uint64_t pts_us) {
+    if (!ctx_) return false;
+    if (last_hw_) av_frame_free(&last_hw_);   // the SHM path owns the heartbeat now
     if (!sws_bgrx_to_nv12_) {
         // SWS_POINT (nearest neighbour) is the cheapest scaler and is
         // visually indistinguishable for screen content vs SWS_BILINEAR
@@ -245,7 +297,12 @@ bool VaapiEncoder::encode_bgrx(const uint8_t* bgrx_data, int stride, uint64_t pt
 }
 
 bool VaapiEncoder::reencode_last(uint64_t pts_us) {
-    if (!ctx_ || !sw_frame_has_data_) return false;
+    (void)pts_us;
+    if (!ctx_) return false;
+    // DMA-BUF path: the last converted NV12 surface is still in hand, so the
+    // heartbeat costs one encode and nothing else.
+    if (last_hw_) return send_hw(last_hw_);
+    if (!sw_frame_has_data_) return false;
     // sw_frame_ still holds the last NV12 from encode_nv12 / encode_bgrx —
     // re-upload it as a fresh hw frame and feed the encoder again. ~1.5
     // bpp upload (no sws_scale, no per-row memcpy beyond the upload),
@@ -283,6 +340,175 @@ bool VaapiEncoder::get_packet(Packet& out) {
     out.pts_us   = static_cast<uint64_t>(pkt_->pts);
     out.keyframe = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
     av_packet_unref(pkt_);
+    return true;
+}
+
+bool VaapiEncoder::send_hw(AVFrame* frame) {
+    // See encode_nv12 for why the encoder sees a frame counter as pts.
+    frame->pts = ++frame_idx_;
+    if (idr_requested_) {
+        frame->pict_type = AV_PICTURE_TYPE_I;
+        idr_requested_ = false;
+    } else {
+        frame->pict_type = AV_PICTURE_TYPE_NONE;
+    }
+    int rc = avcodec_send_frame(ctx_, frame);
+    if (rc < 0 && rc != AVERROR(EAGAIN)) {
+        char err[128]{}; av_strerror(rc, err, sizeof(err));
+        log::warn(TAG, "send_frame (hw): %s", err);
+        return false;
+    }
+    return true;
+}
+
+bool VaapiEncoder::ensure_vpp() {
+    if (vpp_context_ != VA_INVALID_ID) return true;
+    if (!va_dpy_) return false;
+    VADisplay dpy = static_cast<VADisplay>(va_dpy_);
+    VAStatus st = vaCreateConfig(dpy, VAProfileNone, VAEntrypointVideoProc,
+                                 nullptr, 0, &vpp_config_);
+    if (st != VA_STATUS_SUCCESS) {
+        log::warn(TAG, "VPP config unavailable: %s", vaErrorStr(st));
+        vpp_config_ = VA_INVALID_ID;
+        return false;
+    }
+    st = vaCreateContext(dpy, vpp_config_, cfg_.width, cfg_.height,
+                         VA_PROGRESSIVE, nullptr, 0, &vpp_context_);
+    if (st != VA_STATUS_SUCCESS) {
+        log::warn(TAG, "VPP context failed: %s", vaErrorStr(st));
+        vpp_context_ = VA_INVALID_ID;
+        return false;
+    }
+    log::info(TAG, "Zero-copy capture: DMA-BUF import + GPU colour conversion");
+    return true;
+}
+
+void VaapiEncoder::drop_imports() {
+    if (va_dpy_) {
+        VADisplay dpy = static_cast<VADisplay>(va_dpy_);
+        for (auto& im : imports_) {
+            VASurfaceID s = im.surface;
+            if (s != VA_INVALID_SURFACE) vaDestroySurfaces(dpy, &s, 1);
+        }
+    }
+    imports_.clear();
+}
+
+uint32_t VaapiEncoder::import_dmabuf(const DmaBufFrame& f) {
+    if (f.generation != imports_generation_ || imports_.size() >= kMaxImports) {
+        drop_imports();
+        imports_generation_ = f.generation;
+    }
+    for (const auto& im : imports_) {
+        if (im.fd == f.fd && im.offset == f.offset && im.stride == f.stride
+            && im.drm_format == f.drm_format && im.modifier == f.modifier)
+            return im.surface;
+    }
+
+    const uint32_t va_fourcc = va_fourcc_for_drm(f.drm_format);
+    if (!va_fourcc) {
+        log::warn(TAG, "DMA-BUF format 0x%08x has no VA equivalent", f.drm_format);
+        return VA_INVALID_SURFACE;
+    }
+    // The object size VA wants is the whole dma-buf; seeking to its end is
+    // the documented way to learn it.
+    off_t obj_size = ::lseek(f.fd, 0, SEEK_END);
+    if (obj_size <= 0) obj_size = off_t(f.offset) + off_t(f.stride) * f.height;
+
+    VADRMPRIMESurfaceDescriptor desc{};
+    desc.fourcc      = va_fourcc;
+    desc.width       = f.width;
+    desc.height      = f.height;
+    desc.num_objects = 1;
+    desc.objects[0].fd   = f.fd;
+    desc.objects[0].size = static_cast<uint32_t>(obj_size);
+    desc.objects[0].drm_format_modifier = f.modifier;
+    desc.num_layers  = 1;
+    desc.layers[0].drm_format      = f.drm_format;
+    desc.layers[0].num_planes      = 1;
+    desc.layers[0].object_index[0] = 0;
+    desc.layers[0].offset[0]       = f.offset;
+    desc.layers[0].pitch[0]        = f.stride;
+
+    VASurfaceAttrib attrs[2]{};
+    attrs[0].type  = VASurfaceAttribMemoryType;
+    attrs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    attrs[0].value.type    = VAGenericValueTypeInteger;
+    attrs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+    attrs[1].type  = VASurfaceAttribExternalBufferDescriptor;
+    attrs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    attrs[1].value.type    = VAGenericValueTypePointer;
+    attrs[1].value.value.p = &desc;
+
+    VASurfaceID surf = VA_INVALID_SURFACE;
+    VAStatus st = vaCreateSurfaces(static_cast<VADisplay>(va_dpy_), VA_RT_FORMAT_RGB32,
+                                   f.width, f.height, &surf, 1, attrs, 2);
+    if (st != VA_STATUS_SUCCESS) {
+        log::warn(TAG, "DMA-BUF import failed (%ux%u fmt=0x%08x mod=0x%016llx): %s",
+                  f.width, f.height, f.drm_format,
+                  static_cast<unsigned long long>(f.modifier), vaErrorStr(st));
+        return VA_INVALID_SURFACE;
+    }
+    imports_.push_back({f.fd, f.offset, f.stride, f.drm_format, f.modifier, surf});
+    return surf;
+}
+
+bool VaapiEncoder::encode_dmabuf(const DmaBufFrame& f, uint64_t pts_us) {
+    (void)pts_us;
+    if (!ctx_ || f.fd < 0) return false;
+    if (static_cast<int>(f.width) != cfg_.width || static_cast<int>(f.height) != cfg_.height) {
+        log::warn(TAG, "DMA-BUF %ux%u doesn't match the encoder's %dx%d",
+                  f.width, f.height, cfg_.width, cfg_.height);
+        return false;
+    }
+    if (!ensure_vpp()) return false;
+    const VASurfaceID src = import_dmabuf(f);
+    if (src == VA_INVALID_SURFACE) return false;
+
+    AVFrame* out = av_frame_alloc();
+    if (!out) return false;
+    if (av_hwframe_get_buffer(hw_frames_ctx_, out, 0) < 0) {
+        log::warn(TAG, "no free NV12 surface for VPP output");
+        av_frame_free(&out);
+        return false;
+    }
+    const VASurfaceID dst = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(out->data[3]));
+
+    // Same conversion swscale does on the SHM path -- BT.601, limited range --
+    // so switching paths doesn't shift colours on the viewer.
+    VAProcPipelineParameterBuffer pp{};
+    pp.surface                 = src;
+    pp.surface_color_standard  = VAProcColorStandardSRGB;
+    pp.output_color_standard   = VAProcColorStandardBT601;
+    pp.output_background_color = 0xff000000;
+    pp.filter_flags            = VA_FILTER_SCALING_FAST;
+    pp.input_color_properties.color_range  = VA_SOURCE_RANGE_FULL;
+    pp.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
+
+    VADisplay dpy = static_cast<VADisplay>(va_dpy_);
+    VABufferID buf = VA_INVALID_ID;
+    VAStatus st = vaCreateBuffer(dpy, vpp_context_, VAProcPipelineParameterBufferType,
+                                 sizeof(pp), 1, &pp, &buf);
+    if (st == VA_STATUS_SUCCESS) st = vaBeginPicture(dpy, vpp_context_, dst);
+    if (st == VA_STATUS_SUCCESS) st = vaRenderPicture(dpy, vpp_context_, &buf, 1);
+    if (st == VA_STATUS_SUCCESS) st = vaEndPicture(dpy, vpp_context_);
+    // The compositor gets its buffer back as soon as this returns, so the
+    // GPU must be done reading it.  Only the conversion is waited for, not
+    // the encode.
+    if (st == VA_STATUS_SUCCESS) st = vaSyncSurface(dpy, dst);
+    if (buf != VA_INVALID_ID) vaDestroyBuffer(dpy, buf);
+    if (st != VA_STATUS_SUCCESS) {
+        log::warn(TAG, "VPP conversion failed: %s", vaErrorStr(st));
+        av_frame_free(&out);
+        return false;
+    }
+
+    if (!send_hw(out)) {
+        av_frame_free(&out);
+        return false;
+    }
+    if (last_hw_) av_frame_free(&last_hw_);
+    last_hw_ = out;   // kept for the static-screen heartbeat
     return true;
 }
 

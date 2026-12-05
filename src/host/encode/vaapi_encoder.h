@@ -20,14 +20,16 @@ struct SwsContext;
 namespace vivora::host {
 
 // VAAPI hardware H.264/HEVC encoder driven through libavcodec's
-// h264_vaapi / hevc_vaapi wrappers.  The encoder accepts NV12 frames in
-// host (CPU) memory for now — they are uploaded to a VAAPI surface on
-// each encode().  Stage 4 will replace the upload with DMA-BUF import
-// for true zero-copy from the PipeWire capture side.
+// h264_vaapi / hevc_vaapi wrappers.
 //
-// Pipeline (current):
-//   sw NV12 → AVHWFramesContext.av_hwframe_transfer_data → vaapi surface
-//          → avcodec_send_frame → encoded NAL units via avcodec_receive_packet.
+// Two ways in:
+//   DMA-BUF (VIV-197, zero-copy): the compositor's RGB buffer is imported
+//     as a VA surface, the video-processing engine converts it into an
+//     NV12 surface from the encoder's pool, and that surface is encoded.
+//     The pixels never touch the CPU.
+//   SHM (fallback): CPU BGRx → swscale NV12 → av_hwframe_transfer_data
+//     upload → encode.  Used when the compositor won't hand out DMA-BUFs
+//     or this driver can't import them.
 class VaapiEncoder : public ILinuxEncoder {
 public:
     // Config / Packet are shared across the Linux backends — see
@@ -56,6 +58,10 @@ public:
     // BGR→NV12 colour conversion internally via swscale before upload.
     // Convenience for the PipeWire SHM path which delivers BGRx.
     bool encode_bgrx(const uint8_t* bgrx_data, int stride, uint64_t pts_us) override;
+
+    // Zero-copy path: import + VPP colour conversion on the GPU.
+    bool supports_dmabuf() const override { return true; }
+    bool encode_dmabuf(const DmaBufFrame& frame, uint64_t pts_us) override;
 
     // Re-encode the last frame previously fed via encode_nv12/encode_bgrx.
     // The cached NV12 staging frame is re-uploaded to the VAAPI surface
@@ -93,6 +99,29 @@ private:
     // True once a real frame has been written into sw_frame_ — guards
     // reencode_last() from sending an uninitialised surface.
     bool           sw_frame_has_data_ = false;
+
+    // ---- DMA-BUF path (VIV-197) ----
+    // VA handles are plain unsigned ints / void*; kept as such so this
+    // header doesn't pull in <va/va.h>.
+    bool send_hw(AVFrame* frame);
+    bool ensure_vpp();
+    uint32_t import_dmabuf(const DmaBufFrame& f);   // VA_INVALID_SURFACE on failure
+    void drop_imports();
+
+    void*    va_dpy_ = nullptr;          // borrowed from hw_device_ctx_
+    uint32_t vpp_config_ = 0xffffffff;   // VA_INVALID_ID
+    uint32_t vpp_context_ = 0xffffffff;
+    struct Import {
+        int      fd = -1;
+        uint32_t offset = 0, stride = 0, drm_format = 0;
+        uint64_t modifier = 0;
+        uint32_t surface = 0xffffffff;   // VA_INVALID_SURFACE
+    };
+    std::vector<Import> imports_;
+    uint32_t imports_generation_ = 0;
+    // The NV12 surface last produced by VPP; the heartbeat re-sends it.
+    // Null while frames come in through the SHM path.
+    AVFrame* last_hw_ = nullptr;
 };
 
 } // namespace vivora::host

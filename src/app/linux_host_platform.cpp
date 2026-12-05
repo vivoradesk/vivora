@@ -218,7 +218,8 @@ void LinuxHostPlatform::on_pw_frame(const vivora::host::PipeWireCapture::Frame& 
         first_frame_cv_.notify_all();
     }
 
-    if (f.dmabuf_fd >= 0 || !f.data || !f.size) return;  // SHM-only path right now.
+    const bool dmabuf = f.dmabuf_fd >= 0;
+    if (!dmabuf && (!f.data || !f.size)) return;   // nothing to encode (cursor-only / corrupted)
 
     // Encoder isn't internally thread-safe so capture_and_encode /
     // get_encoded_packet on the host_loop thread share enc_mu_.  Heartbeat
@@ -251,7 +252,31 @@ void LinuxHostPlatform::on_pw_frame(const vivora::host::PipeWireCapture::Frame& 
     // Timed here, on the thread that does the work (VIV-136): conversion,
     // encode and draining the packets, but not the mutex wait.
     const auto enc_start = std::chrono::steady_clock::now();
-    if (!enc_->encode_bgrx(f.data, static_cast<int>(f.stride), f.pts_ns / 1000)) return;
+    if (dmabuf) {
+        // VIV-197 zero-copy: the frame is still in GPU memory.  An encoder
+        // that can't take it -- NVENC today, or a VAAPI driver that refuses
+        // this buffer layout -- sends capture back to shared memory for the
+        // rest of the session; frames until the switch lands are dropped.
+        if (dmabuf_rejected_) return;
+        vivora::host::ILinuxEncoder::DmaBufFrame d;
+        d.fd         = f.dmabuf_fd;
+        d.width      = f.width;
+        d.height     = f.height;
+        d.drm_format = f.drm_format;
+        d.modifier   = f.modifier;
+        d.offset     = f.offset;
+        d.stride     = f.stride;
+        d.generation = f.buffer_generation;
+        if (!enc_->supports_dmabuf() || !enc_->encode_dmabuf(d, f.pts_ns / 1000)) {
+            vivora::log::warn("HOST", "%s can't encode DMA-BUF frames — capture falls back to shared memory",
+                              enc_->backend_name());
+            dmabuf_rejected_ = true;
+            cap_.request_shm();
+            return;
+        }
+    } else if (!enc_->encode_bgrx(f.data, static_cast<int>(f.stride), f.pts_ns / 1000)) {
+        return;
+    }
     last_accepted_pts_us_ = pts_us;
     vivora::host::ILinuxEncoder::Packet pkt;
     std::vector<vivora::host::ILinuxEncoder::Packet> out;

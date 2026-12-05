@@ -65,6 +65,7 @@ Loaded& state() {
         VIVORA_PW_SYM(stream_dequeue_buffer,  "pw_stream_dequeue_buffer");
         VIVORA_PW_SYM(stream_queue_buffer,    "pw_stream_queue_buffer");
         VIVORA_PW_SYM(stream_set_active,      "pw_stream_set_active");
+        VIVORA_PW_SYM(stream_update_params,   "pw_stream_update_params");
         VIVORA_PW_SYM(stream_state_as_string, "pw_stream_state_as_string");
         VIVORA_PW_SYM(thread_loop_new,        "pw_thread_loop_new");
         VIVORA_PW_SYM(thread_loop_destroy,    "pw_thread_loop_destroy");

@@ -138,6 +138,10 @@ private:
     // pts is only ever touched under enc_mu_.
     std::atomic<int64_t> min_frame_interval_us_{1'000'000 / 60};
     int64_t last_accepted_pts_us_ = 0;
+    // Set (under enc_mu_) once the encoder turned a DMA-BUF frame down and
+    // capture was asked to switch to shared memory (VIV-197).  One-way for
+    // this platform's lifetime, like the renegotiation itself.
+    bool dmabuf_rejected_ = false;
 
     // Encoder + output queue: PipeWire thread (or heartbeat path) feeds
     // the encoder and pushes any drained packets into queued_pkts_; the
