@@ -35,7 +35,7 @@ if [[ -n "${DISPLAY:-}" && -S "/tmp/.X11-unix/X${DISPLAY#*:}" ]]; then
 else
     echo "==> no display; running the headless checks only"
 fi
-# The GPU nodes, so a bundled libva can find the host's driver.
+# The GPU nodes, so the host's libva can reach its driver.
 [[ -d /dev/dri ]] && gui_args+=( --device /dev/dri )
 
 cat > /tmp/vivora-smoke-inner.sh <<'INNER'
@@ -57,7 +57,8 @@ elif command -v apt-get >/dev/null; then
     apt-get -qq update >/dev/null
     apt-get -qq install -y --no-install-recommends libgl1 libegl1 libopengl0 \
         libx11-6 libxcb1 libxkbcommon-x11-0 libfontconfig1 libfribidi0 \
-        libdbus-1-3 libglib2.0-0 libpulse0 libva2 libpipewire-0.3-0 >/dev/null
+        libdbus-1-3 libglib2.0-0 libpulse0 libva2 libva-drm2 libva-x11-2 \
+        libxcb-render0 libharfbuzz0b libpipewire-0.3-0 >/dev/null
 fi
 
 cd /tmp

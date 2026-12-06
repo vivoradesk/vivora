@@ -38,6 +38,7 @@ add_executable(vivora
     legacy_cli.cpp
     host_loop.cpp
     view_loop.cpp
+    chat_sound.cpp
 )
 if(WIN32)
     # Build as a /SUBSYSTEM:WINDOWS exe so launching the GUI from
@@ -147,12 +148,19 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         gui/settings.cpp
         gui/address_book.cpp
         gui/cloud_client.cpp
+        gui/wake_on_lan.cpp
         gui/device_mesh_model.cpp
         gui/update_checker.cpp
         gui/announcements_client.cpp
         gui/polls_client.cpp
         gui/tray.cpp
         gui/app_icon.cpp
+        # Opt-in crash reporting (VIV-155).  Built either way; without
+        # sentry the reporter is a stub that reports itself unavailable.
+        gui/crash_reporting.cpp
+        gui/machine_install.cpp
+        gui/service_link.cpp
+        gui/crash_reporter.cpp
         # App icon, tray icons and the bundled fonts.  Kept as a .qrc: the
         # module treatment in VIV-121 is about QML registration and has
         # nothing to say about images and fonts.
@@ -176,6 +184,38 @@ target_link_libraries(vivora PRIVATE
     vivora_common
     Qt6::Core Qt6::Widgets
 )
+
+# Crash reporting (VIV-155).  The sentry target exists only when
+# third_party/CMakeLists.txt fetched it.
+if(TARGET sentry::sentry)
+    target_sources(vivora PRIVATE gui/crash_uploader.cpp)
+    target_link_libraries(vivora PRIVATE sentry::sentry)
+    target_compile_definitions(vivora PRIVATE VIVORA_HAVE_SENTRY)
+endif()
+target_compile_definitions(vivora PRIVATE
+    "VIVORA_CRASH_DSN_DEFAULT=\"${VIVORA_CRASH_DSN}\"")
+
+# Debug information for release builds, kept OUT of what ships.  A crash
+# report carries addresses and module ids only; turning those into function
+# names and lines needs the matching symbols, uploaded per release (see
+# docs/crash-reports.md).  MSVC writes them to vivora.pdb beside the exe.
+# /DEBUG switches /OPT:REF and /OPT:ICF off unless they are restated, which
+# would bloat the binary, so they are.
+if(MSVC)
+    # Our own code only (vivora + vivora_common); the static Qt has no debug
+    # info to offer anyway, and its frames still resolve to module+offset.
+    foreach(_t vivora vivora_common)
+        target_compile_options(${_t} PRIVATE $<$<CONFIG:Release>:/Zi>)
+    endforeach()
+    target_link_options(vivora PRIVATE
+        $<$<CONFIG:Release>:/DEBUG:FULL /OPT:REF /OPT:ICF>)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # macOS: dsymutil in the packaging script extracts Vivora.dSYM.  Linux:
+    # the AppImage script splits the debug info off with objcopy.
+    foreach(_t vivora vivora_common)
+        target_compile_options(${_t} PRIVATE $<$<CONFIG:Release>:-g>)
+    endforeach()
+endif()
 if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
     target_link_libraries(vivora PRIVATE
         Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Network
@@ -199,6 +239,7 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/AddPeerDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/AddressBookView.qml
         ${CMAKE_SOURCE_DIR}/qml/ConnectionApprovalDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/CrashConsentDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/DeviceAvatar.qml
         ${CMAKE_SOURCE_DIR}/qml/DeviceMockModel.qml
         ${CMAKE_SOURCE_DIR}/qml/DevicePalette.qml
@@ -208,8 +249,13 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/MyDevicesBlock.qml
         ${CMAKE_SOURCE_DIR}/qml/MyDevicesSettings.qml
         ${CMAKE_SOURCE_DIR}/qml/ProGate.qml
+        ${CMAKE_SOURCE_DIR}/qml/PasswordPromptDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RelayProDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RemoveDeviceDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/HostChatDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/ChatView.qml
+        ${CMAKE_SOURCE_DIR}/qml/ViewerChat.qml
+        ${CMAKE_SOURCE_DIR}/qml/HostFilesDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/ScreenRecordingPermissionDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDeviceRow.qml
         ${CMAKE_SOURCE_DIR}/qml/SettingsDialog.qml
@@ -309,6 +355,7 @@ endif()
 target_sources(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src/client/net/video_receiver.cpp
     ${CMAKE_SOURCE_DIR}/src/client/net/client_session.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/net/ltr_receiver.cpp
     # Decoder-capability probe (VIV-112).  Platform bodies are #ifdef'd;
     # links against MF on Windows / libavcodec on Linux (both already on the
     # vivora target below), a plain return on macOS.
@@ -317,6 +364,7 @@ target_sources(vivora PRIVATE
 # Host session + sender are cross-platform (pure C++).
 target_sources(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src/host/session/host_session.cpp
+    ${CMAKE_SOURCE_DIR}/src/host/session/ltr_scheduler.cpp
     ${CMAKE_SOURCE_DIR}/src/host/session/video_sender.cpp
     ${CMAKE_SOURCE_DIR}/src/host/session/paced_sender.cpp
     ${CMAKE_SOURCE_DIR}/src/host/audio/audio_sender.cpp
@@ -327,6 +375,11 @@ target_sources(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src/client/render/stream_menu.cpp
     # "Switch monitor…" panel (VIV-50) — pure Qt Widgets, same hosting.
     ${CMAKE_SOURCE_DIR}/src/client/render/monitor_panel.cpp
+    # Text chat window over the stream (VIV-153) — pure Qt Widgets.
+    ${CMAKE_SOURCE_DIR}/src/client/render/chat_panel.cpp
+    # File transfer list + drop target over the stream (VIV-39).
+    ${CMAKE_SOURCE_DIR}/src/client/render/file_transfer_panel.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/render/file_drop_filter.cpp
 )
 target_include_directories(vivora PRIVATE
     ${CMAKE_SOURCE_DIR}/src
@@ -371,6 +424,10 @@ if(UNIX AND NOT APPLE)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET
         libavcodec libavutil libswscale)
+    # The VAAPI encoder imports the compositor's DMA-BUFs and converts them
+    # with VA video processing itself (VIV-197).  libavutil already loads
+    # libva at runtime, so this adds no new runtime dependency.
+    pkg_check_modules(LIBVA REQUIRED IMPORTED_TARGET libva)
     # Headers only -- libpipewire is resolved at runtime (VIV-126), so that a
     # machine that only ever views a remote screen does not need it installed
     # in order to start the binary at all.
@@ -395,6 +452,7 @@ if(UNIX AND NOT APPLE)
         ${CMAKE_SOURCE_DIR}/src/host/capture/x11_cursor.cpp
         ${CMAKE_SOURCE_DIR}/src/host/capture/wayland_outputs.cpp
         ${CMAKE_SOURCE_DIR}/src/host/encode/vaapi_encoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/encode/egl_nv12_converter.cpp
         # Native NVENC for NVIDIA hosts (VIV-8): CUDA-session encoder behind
         # the ILinuxEncoder interface, selected over VAAPI by the factory.
         # The driver libs (libcuda / libnvidia-encode) are dlopen'd at
@@ -411,6 +469,7 @@ if(UNIX AND NOT APPLE)
         Qt6::OpenGL
         Qt6::OpenGLWidgets
         PkgConfig::LIBAV
+        PkgConfig::LIBVA
         PkgConfig::DBUS
         ${CMAKE_DL_LIBS}
     )
@@ -426,6 +485,13 @@ if(WIN32)
         windows_host_platform.cpp
         windows_view_platform.cpp
         windows_video_pipeline.cpp
+        win_service/agent.cpp
+        win_service/agent_link.cpp
+        win_service/desktop_follower.cpp
+        win_service/machine_store.cpp
+        win_service/provisioning.cpp
+        win_service/service.cpp
+        win_service/user_session.cpp
     )
     # Host-side sources (Windows DXGI/AMF/NVENC/QSV + SendInput)
     target_sources(vivora PRIVATE
@@ -451,6 +517,8 @@ if(WIN32)
     target_link_libraries(vivora PRIVATE
         d3d11
         dxgi
+        wtsapi32   # WTSGetActiveConsoleSessionId, service session tracking
+        msi        # VIV-152: retire a per-user install from the machine one
     )
 endif()
 

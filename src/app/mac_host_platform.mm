@@ -15,6 +15,7 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
 
 namespace {
 
@@ -396,6 +397,10 @@ bool MacHostPlatform::capture_and_encode(uint64_t& pts_us,
     CVPixelBufferRef pb = capture_->try_get_frame(&pts_us);
     if (pb) {
         content_changed = true;
+        note_capture_age(pts_us);
+        last_capture_pts_us_ = pts_us;
+        last_capture_wall_   = std::chrono::steady_clock::now();
+        pts_us = next_pts(pts_us);
         encoder_.encode(pb, pts_us);  // encoder takes ownership + CFReleases
         return true;
     }
@@ -408,11 +413,64 @@ bool MacHostPlatform::capture_and_encode(uint64_t& pts_us,
     pb = capture_->get_last_frame_for_force(&pts_us);
     if (!pb) return false;
     content_changed = false;  // refresh of last frame, not new content.
+    // Not the cached frame's own pts: that one was already encoded (VIV-188).
+    pts_us = synthetic_pts();
     encoder_.encode(pb, pts_us);  // encoder takes ownership + CFReleases
     return true;
 }
 
-bool MacHostPlatform::re_encode_last(uint64_t pts_us) {
+// How old a captured frame is by the time we hand it to the encoder.  SCK
+// stamps frames on the host clock, so "now" on the same clock minus the pts
+// is the capture-side delay the RTT on the HUD never shows.
+void MacHostPlatform::note_capture_age(uint64_t pts_us) {
+    const CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+    if (!CMTIME_IS_VALID(now) || pts_us == 0) return;
+    const double now_us = CMTimeGetSeconds(now) * 1'000'000.0;
+    const double age_ms = (now_us - static_cast<double>(pts_us)) / 1000.0;
+    age_sum_ms_ += age_ms;
+    if (age_ms > age_max_ms_) age_max_ms_ = age_ms;
+    ++age_n_;
+    const auto t = std::chrono::steady_clock::now();
+    if (age_window_start_ == std::chrono::steady_clock::time_point{}) age_window_start_ = t;
+    if (t - age_window_start_ >= std::chrono::seconds(2)) {
+        vivora::log::info("HOST", "Capture age: avg %.1f ms, max %.1f ms over %u frames; "
+                          "encoded age: avg %.1f ms, max %.1f ms over %u",
+                          age_sum_ms_ / age_n_, age_max_ms_, age_n_,
+                          out_n_ ? out_sum_ms_ / out_n_ : 0.0, out_max_ms_, out_n_);
+        age_sum_ms_ = 0; age_max_ms_ = 0; age_n_ = 0; age_window_start_ = t;
+        out_sum_ms_ = 0; out_max_ms_ = 0; out_n_ = 0;
+    }
+}
+
+// Same clock as note_capture_age, measured as the encoded picture leaves VT
+// for the wire.  The difference between the two is VT's own queueing.
+void MacHostPlatform::note_output_age(uint64_t pts_us) {
+    const CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+    if (!CMTIME_IS_VALID(now) || pts_us == 0) return;
+    const double age_ms = (CMTimeGetSeconds(now) * 1'000'000.0 - static_cast<double>(pts_us)) / 1000.0;
+    out_sum_ms_ += age_ms;
+    if (age_ms > out_max_ms_) out_max_ms_ = age_ms;
+    ++out_n_;
+}
+
+uint64_t MacHostPlatform::next_pts(uint64_t want_us) {
+    if (last_sent_pts_us_ != 0 && want_us <= last_sent_pts_us_)
+        want_us = last_sent_pts_us_ + 1;
+    last_sent_pts_us_ = want_us;
+    return want_us;
+}
+
+uint64_t MacHostPlatform::synthetic_pts() {
+    uint64_t want = last_sent_pts_us_ + 1;
+    if (last_capture_pts_us_ != 0) {
+        const auto since = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - last_capture_wall_).count();
+        want = last_capture_pts_us_ + static_cast<uint64_t>(since > 0 ? since : 0);
+    }
+    return next_pts(want);
+}
+
+bool MacHostPlatform::re_encode_last(uint64_t /*pts_us*/) {
     // Host_loop's heartbeat path — invoked when capture stays silent for
     // longer than min_frame_interval (static screen with no SCK dirty
     // rect emission).  Re-feed the cached last frame so the wire
@@ -422,7 +480,8 @@ bool MacHostPlatform::re_encode_last(uint64_t pts_us) {
     uint64_t cached_pts = 0;
     CVPixelBufferRef pb = capture_->get_last_frame_for_force(&cached_pts);
     if (!pb) return false;
-    encoder_.encode(pb, pts_us);  // encoder takes ownership + CFReleases
+    // host_loop's pts is steady_clock; VT must see the capture timeline (VIV-188).
+    encoder_.encode(pb, synthetic_pts());  // encoder takes ownership + CFReleases
     return true;
 }
 
@@ -431,6 +490,7 @@ bool MacHostPlatform::get_encoded_packet(EncodedPacketView& out) {
     vivora::host::MacEncodedPacket pkt;
     if (!encoder_.get_packet(pkt))
         return false;
+    note_output_age(pkt.pts);
     pkt_buf_ = std::move(pkt.data);
     out.data     = pkt_buf_.data();
     out.len      = pkt_buf_.size();

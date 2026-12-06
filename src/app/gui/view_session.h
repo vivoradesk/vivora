@@ -37,11 +37,16 @@ struct GuiViewConfig {
     std::string relay_server;
     std::string relay_session_hex;
     std::string license_file;
+    std::string access_password;   // VIV-151; empty = ask the host's user
     // User viewing caps from Settings (0 = none).
     int view_fps_cap  = 0;
     int view_max_kbps = 0;
     // VIV-54 auto-reconnect budget in ms (client_reconnect_timeout; 0 = off).
     uint32_t reconnect_timeout_ms = 0;
+    // VIV-178: this device's name as chosen in My devices (empty = hostname).
+    std::string device_name;
+    // VIV-153: ask the host for a view-only session.
+    bool view_only = false;
 };
 
 // One active "Connect to peer" session in the GUI.
@@ -106,11 +111,20 @@ public:
     // ran and then ended".
     bool    everStreamed()       const { return everStreamed_; }
 
+    // VIV-196: the user chose to dial again with the access password while
+    // this session waited for approval.  It is stopped quietly: no "could
+    // not connect" for a session nobody wants any more.
+    void    supersede()          { superseded_ = true; stop(); }
+    bool    superseded()   const { return superseded_; }
+
 signals:
     // Loop has fully torn down — session.stop(), platform.shutdown()
     // have run.  AppController removes us from its active-views list
     // on this signal.
     void finished();
+    // VIV-196: waiting for the person at the host, who also takes its
+    // access password (true), or no longer (approved, ended: false).
+    void passwordOfferChanged(bool offered);
 
 private slots:
     void onTick();
@@ -139,6 +153,8 @@ private:
     QTimer                                 tick_;
     ViewLoopConfig                         loop_cfg_{};
     bool                                   finished_emitted_ = false;
+    bool                                   superseded_ = false;      // VIV-196
+    bool                                   passwordOffered_ = false; // VIV-196
     // Background connect: loop_->init() (DNS + rendezvous + Noise handshake)
     // runs here so the GUI event loop stays responsive during a cold connect.
     std::thread                            connect_thread_;

@@ -229,6 +229,7 @@ void StreamWindow::feed_menu_info() {
     mi.decoder         = QString::fromUtf8(last_stats_.decoder);
     mi.session_seconds = last_stats_.session_seconds;
     mi.connected       = last_stats_.width > 0;
+    mi.view_only       = last_stats_.view_only;
     menu_->set_info(mi);
 }
 
@@ -336,7 +337,7 @@ void StreamWindow::apply_pending_visibility() {
 }
 
 void StreamWindow::enter_relative_mode() {
-    if (relative_mode_) return;
+    if (relative_mode_ || view_only_) return;
     // Loopback session: the "host cursor" IS the user's physical mouse.
     // Hiding + clipping it here trapped the real pointer invisibly inside
     // the window whenever the host cursor was elsewhere (e.g. on another
@@ -403,7 +404,21 @@ void StreamWindow::update_clip_rect() {
     ClipCursor(&clip);
 }
 
+void StreamWindow::set_view_only(bool on) {
+    if (view_only_ == on) return;
+    view_only_ = on;
+    if (on)                                       exit_relative_mode();
+    else if (!host_cursor_visible_ && hasFocus()) enter_relative_mode();
+    refresh_cursor();
+}
+
 void StreamWindow::refresh_cursor() {
+    // View-only: the local pointer is the viewer's own, not the host's, so
+    // show a plain arrow rather than the host's shape (or nothing).
+    if (view_only_) {
+        setCursor(Qt::ArrowCursor);
+        return;
+    }
     if (!host_cursor_visible_) {
         setCursor(Qt::BlankCursor);
         return;
@@ -706,6 +721,7 @@ void StreamWindow::keyReleaseEvent(QKeyEvent* event) {
 
 void StreamWindow::update_stats(const StatsView& stats) {
     last_stats_ = stats;
+    set_view_only(stats.view_only != 0);
     if (hud_visible_) {
         rebuild_hud_text();
         position_hud();

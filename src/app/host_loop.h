@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
+#include "app/file_bridge.h"
 #include "app/host_platform.h"
 #include "host/encode/video_encoder.h"
 #include "host/session/host_approval_gate.h"
@@ -80,16 +82,44 @@ struct HostLoopConfig {
     // poll iteration.  Cleared by the loop after firing.
     std::atomic<bool>* rendezvous_refresh_flag = nullptr;
 
+    // VIV-151: set after the access-password file changed (Settings); the
+    // loop asks the session to re-read it.  Cleared by the loop.
+    std::atomic<bool>* access_password_reload_flag = nullptr;
+
     // VIV-22 clipboard sync (GUI mode only).  When set, each loop tick
     // drains the bridge's outbound slot into session.send_clipboard() and
     // pushes any reassembled viewer clipboard into the inbound slot for
     // the GUI-thread ClipboardSync to apply.  CLI mode leaves this null
     // (no QClipboard without a GUI event loop) → feature off.
     std::shared_ptr<ClipboardBridge> clipboard;
+
+    // Host key file.  Empty = the per-user default.  The Windows service
+    // agent (VIV-150) points this at the machine identity in ProgramData.
+    std::string host_identity_path;
+
+    // Called on the loop thread once per iteration, before polling and
+    // capture.  The service agent uses it to follow the input desktop: that
+    // has to happen on this very thread, because SetThreadDesktop is per
+    // thread and both capture and input injection run here.
+    std::function<void()> per_tick;
+    // VIV-153 text chat with viewers (GUI mode only; null in the CLI).
+    std::shared_ptr<ChatBridge> chat;
+    // VIV-39 file transfer.  file_receive_dir: where viewers' files go
+    // (UTF-8; empty = the user's Downloads).  files: GUI handoff; without it
+    // (CLI) transfers still run and are only logged.
+    std::string                 file_receive_dir;
+    std::shared_ptr<FileBridge> files;
 };
+
+// run_host_loop's return value when screen capture died under it
+// (HostPlatform::capture_lost).  Sharing can be restarted from scratch;
+// the GUI does that on its own (VIV-192).
+constexpr int kHostLoopCaptureLost = 2;
 
 // Run the host main loop.  Blocks until the client disconnects.
 // All platform-specific work is delegated to |platform|.
+// Returns 0 on a normal stop, kHostLoopCaptureLost when capture died,
+// any other non-zero value when the loop could not start.
 int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg);
 
 } // namespace vivora

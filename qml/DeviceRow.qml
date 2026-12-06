@@ -27,12 +27,14 @@ Item {
     property bool   warned: false
     property string seen: ""
     property string peerCode: ""
+    property bool   wakeable: false   // VIV-153
 
     signal connectRequested(string devId, string devName)
     signal renameCommitted(string devId, string newName)
     signal copyCodeRequested(string devId, string devName)
     signal removeRequested(string devId, string devName)
     signal verifyRequested(string devId, string devName)
+    signal wakeRequested(string devId, string devName)   // VIV-153
 
     // VIV-115: `os` now holds the real OS pretty-name; show it as-is.  Legacy
     // rows stored as the bare tag get a plain platform name (no fake version)
@@ -319,6 +321,8 @@ Item {
                             onRename:     root._startEdit()
                             onCopyCode:   root.copyCodeRequested(root.devId, root.devName)
                             onRemove:     root.removeRequested(root.devId, root.devName)
+                            canWake:      !root.online && root.wakeable
+                            onWake:       root.wakeRequested(root.devId, root.devName)
                         }
                     }
                 }

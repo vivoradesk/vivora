@@ -9,10 +9,14 @@
 #include "client/net/video_receiver.h"
 #include "client/audio/audio_receiver.h"
 #include "common/audio/audio_output.h"
+#include "common/protocol/chat_channel.h"
 #include "common/protocol/clipboard_message.h"
+#include "common/protocol/file_transfer.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/input_event.h"
+#include "common/protocol/ltr_message.h"
 #include "common/protocol/monitor_info.h"
+#include <vector>
 #include "common/protocol/packet.h"
 #include "common/protocol/stream_info.h"
 #include "common/utils/types.h"
@@ -77,6 +81,18 @@ public:
     // start() — Noise_NK refuses to run without a known responder static.
     // Input is a raw 32-byte pubkey (hex-decoded at the CLI layer).
     void set_host_key(const uint8_t host_pk[32]);
+    // Name the host shows for this viewer (VIV-178).  Empty = the OS hostname.
+    void set_device_name(const std::string& name);
+
+    // Unattended-access password for this host (VIV-151).  Empty = none:
+    // the host's approval prompt decides as before.  With a password the
+    // handshake runs as IKpsk1 and a host that accepts it lets us in without
+    // a prompt.  The key is stretched with Argon2id once the host key is
+    // known (in start(), a few hundred ms), so call start() off the UI thread.
+    void set_access_password(const std::string& password);
+    // Seconds the host said to wait after too many wrong passwords; 0 if it
+    // did not say.  Meaningful when disconnect_reason() is PasswordLocked.
+    int access_retry_after_s() const { return access_retry_after_s_; }
 
     // Connect to host at given IP:port. Non-blocking — call poll() to drive.
     bool start(const char* host_ip, uint16_t port);
@@ -124,6 +140,19 @@ public:
     // ask the user and retry.  Off (default) keeps the CLI behaviour:
     // silent pin on first contact, log + refuse on mismatch.
     void set_interactive_trust(bool on) { interactive_trust_ = on; }
+
+    // VIV-153 view-only.  set_view_only_request() asks the host, in every
+    // HELLO, to grant no input and no clipboard; call it before start().
+    // The host answers with a SessionGrant; until one arrives (or from a host
+    // that predates it) everything counts as allowed.
+    void set_view_only_request(bool on) { view_only_request_ = on; }
+    bool view_only_requested() const { return view_only_request_; }
+    bool host_allows_input() const {
+        return (grant_bits_ & protocol::GRANT_BIT_INPUT) != 0;
+    }
+    bool host_allows_clipboard() const {
+        return (grant_bits_ & protocol::GRANT_BIT_CLIPBOARD) != 0;
+    }
     bool has_trust_pending() const { return trust_pending_active_; }
     const TrustPending& trust_pending() const { return trust_pending_; }
 
@@ -160,8 +189,17 @@ public:
     // Send an input event to the host
     void send_input(const protocol::InputEvent& event);
 
-    // Request IDR frame from host (e.g. after detecting frame loss)
-    void request_idr();
+    // Request IDR frame from host (e.g. after detecting frame loss).
+    // ltr_ok (VIV-119): the decoder still holds the long-term references
+    // it confirmed, so a recovery picture from one of them will do.
+    void request_idr(bool ltr_ok = false, uint32_t last_decoded_ts = 0);
+
+    // VIV-119: what the host said about the picture with wire timestamp
+    // `ts` (a long-term reference, a recovery picture, or both).  False if
+    // nothing arrived for it -- treat it as an ordinary picture.
+    bool ref_info(uint32_t ts, protocol::RefInfoMessage& out) const;
+    // VIV-119: confirm a long-term reference was decoded intact.
+    void send_frame_ack(uint32_t ts);
 
     // Drop any buffered video frames in the receiver. Used together with
     // request_idr() after loss — nothing currently in the reassembly or
@@ -178,6 +216,9 @@ public:
     // and the auto-reconnect timeout path is suppressed.
     bool host_disconnected() const { return host_disconnected_; }
     protocol::DisconnectReason disconnect_reason() const { return disconnect_reason_; }
+    // VIV-196: the host said it waits for someone there to accept, and that
+    // its access password would do as well.
+    bool password_offered() const { return password_offered_; }
     // User-visible terminal status for the view overlay.  Empty until a
     // Disconnect packet arrives.  Strings only — no ticket refs.
     const char* disconnect_status_text() const;
@@ -291,7 +332,30 @@ public:
     // last call (latest wins).  Returns false if none arrived.
     bool take_new_clipboard(protocol::ClipboardMessage& out);
 
+    // VIV-153 text chat with the person at the host.  send_chat() returns
+    // false when there is no live session to send on; take_chat() pops what
+    // the host sent since the last call.  Resends ride poll().
+    struct ChatLine {
+        std::string from;   // empty: the person at the host; else another viewer
+        std::string text;
+    };
+    bool send_chat(const std::string& text);
+    std::vector<ChatLine> take_chat();
+    // VIV-39 file transfer with the host.  send_file() returns the transfer
+    // id, or 0 with `error` set.  Files the host sends land in the receive
+    // directory (the user's Downloads unless set).  Progress and results come
+    // out of take_file_events().  All on the poll() thread.
+    uint32_t send_file(const std::string& utf8_path, std::string* error = nullptr);
+    void     cancel_file(uint32_t id, bool incoming);
+    void     set_file_receive_dir(const std::string& utf8_dir);
+    std::vector<protocol::FileTransferEngine::Event> take_file_events();
+    // A transfer is running either way.  The GUI polls faster meanwhile, so
+    // file data leaves in small paced bursts instead of one 16 ms lump
+    // queued in front of input and video (VIV-194).
+    bool     files_active() const { return files_ && files_->active(); }
+
 private:
+    void send_chat_payload(const std::vector<uint8_t>& payload);
     void handle_packet(const uint8_t* data, size_t len);
     // Bring the transport up against the stored peer config: (re)bind/reuse the
     // socket, run the rendezvous lookup / same-NAT / relay path, prime a fresh
@@ -332,6 +396,14 @@ private:
     bool                       host_disconnected_ = false;
     protocol::DisconnectReason disconnect_reason_ = protocol::DisconnectReason::HostShutdown;
     VideoCodec host_codec_ = VideoCodec::HEVC;
+    // VIV-153: what the host granted (SessionGrantBits) and whether we asked
+    // to watch only.  All bits set until the host says otherwise.
+    uint8_t grant_bits_        = 0xFF;
+    bool    password_offered_  = false;   // VIV-196
+    // VIV-153 chat state.
+    protocol::ChatChannel    chat_;
+    std::vector<ChatLine>    chat_inbox_;
+    bool    view_only_request_ = false;
     // VIV-112: which codecs this client can decode, advertised to the host in
     // HELLO so it negotiates a codec we can actually play.  Defaults to "both"
     // (the pre-VIV-112 assumption) until the app layer sets the real probe
@@ -344,6 +416,7 @@ private:
     // code, rendezvous/relay endpoints) is already held in the setters below.
     std::string last_error_;   // user-facing reason start() failed
     std::string host_ip_;
+    std::string device_name_;  // VIV-178; empty = gethostname()
     uint16_t    port_ = 0;
 
     // Auto-reconnect state (VIV-54).  max_reconnect_ms_ == 0 keeps the legacy
@@ -370,6 +443,15 @@ private:
     crypto::KeyPair client_identity_{};
     bool client_identity_loaded_ = false;
     bool ensure_client_identity();
+    // VIV-151 access password and the key derived from it for host_static_pk_.
+    std::string access_password_;
+    uint8_t     access_psk_[32] = {};
+    uint8_t     access_psk_host_[32] = {};   // host key the psk was derived for
+    bool        access_psk_ready_ = false;
+    int         access_retry_after_s_ = 0;
+    bool ensure_access_psk();
+    // nullptr when no password is set.
+    const uint8_t* access_psk() const { return access_psk_ready_ ? access_psk_ : nullptr; }
     crypto::HandshakeStateNK handshake_;
     crypto::CipherState send_cs_;
     crypto::CipherState recv_cs_;
@@ -395,6 +477,17 @@ private:
     static constexpr size_t MAX_LAN_CANDIDATES = 4;
     net::SocketAddr lookup_lan_[MAX_LAN_CANDIDATES]{};
     uint8_t         lookup_lan_count_ = 0;
+    // Same-NAT race (VIV-102): HELLO goes to every LAN candidate at once and
+    // whichever answers becomes host_addr_.  Empty when not racing.
+    std::vector<net::SocketAddr> lan_race_;
+    net::SocketAddr last_rx_from_{};   // sender of the datagram being handled
+    // The current msg1 goes to one more candidate every RACE_STAGGER_MS, so
+    // on a LAN the first live one answers before the rest are tried and the
+    // host sees a single handshake (two would be two approval prompts).
+    static constexpr int64_t RACE_STAGGER_MS = 80;
+    std::vector<uint8_t> race_wire_;
+    size_t               race_next_ = 0;
+    TimePoint            race_last_send_{};
 
     // Relay: target endpoint, agreed-on session id, and runtime state.
     // When relay_active_ is true, every host-bound packet is wrapped in
@@ -465,6 +558,11 @@ private:
     // message.  Outbound: prepared plaintext wires kept for one delayed
     // re-send from poll() (sealed fresh on each send).
     protocol::ClipboardReassembler clipboard_rx_;
+
+    // VIV-39: created on first use (its send callback needs `this`).
+    std::unique_ptr<protocol::FileTransferEngine> files_;
+    std::string                                   file_receive_dir_;
+    protocol::FileTransferEngine& files();
     protocol::ClipboardMessage     pending_clipboard_{};
     bool                           pending_clipboard_valid_ = false;
     uint32_t                       clip_tx_id_ = 0;
@@ -568,6 +666,11 @@ private:
     // privileged tc/netem); VIVORA_FEC_RESCUE=0 turns the VIV-88 rescue off so
     // the two behaviours can be A/B'd back to back on the same rig.
     int          sim_loss_pct_       = 0;
+    // VIV-119: RefInfo for the most recent pictures, newest overwriting
+    // oldest.  Looked up by wire timestamp when a picture is decoded.
+    static constexpr size_t REF_INFO_RING = 16;
+    protocol::RefInfoMessage ref_info_[REF_INFO_RING] = {};
+    size_t       ref_info_next_      = 0;
     uint64_t     sim_loss_dropped_   = 0;
     std::mt19937 sim_loss_rng_{0xF00Du};
     bool         fec_rescue_enabled_ = true;

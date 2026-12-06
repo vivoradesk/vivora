@@ -61,9 +61,21 @@ void Tray::setPro(bool isPro) {
     setSharing(lastSharing_, lastClients_);   // rebuild tooltip with/without Pro
 }
 
+void Tray::setMachineMode() {
+    machine_ = true;
+    pauseResumeAct_->setVisible(false);
+    setSharing(lastSharing_, lastClients_);
+}
+
 void Tray::setSharing(bool sharing, int clientCount) {
     lastSharing_ = sharing;
     lastClients_ = clientCount;
+    if (machine_) {
+        tray_->setToolTip(pro_ ? "Vivora — shared by the Vivora service · Pro"
+                               : "Vivora — shared by the Vivora service");
+        tray_->setIcon(make_tray_idle_icon());
+        return;
+    }
     pauseResumeAct_->setText(sharing ? "Pause sharing" : "Resume sharing");
     QString tip = "Vivora";
     if (sharing) {

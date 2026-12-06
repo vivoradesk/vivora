@@ -73,12 +73,18 @@ public:
     // its own when the picked output changes mode.
     bool poll_display_change() override;
 
+    // VIV-192: the screencast stream stopped and is not coming back (seen
+    // after suspend/resume).  The portal session has to be redone, which
+    // only a fresh platform does, so host_loop exits and the GUI restarts.
+    bool capture_lost() override { return cap_.stream_lost(); }
+
     // PipeWire is event-driven — capture happens on its own thread and
     // encoded packets land in queued_pkts_.  capture_and_encode() returns
     // true if any new packets accumulated since the last call (so the
     // host_loop knows to drain).  re_encode_last() re-encodes the most
     // recent capture buffer for static-screen heartbeat.
     bool capture_and_encode(uint64_t& pts_us, bool& content_changed, bool force) override;
+    double last_encode_ms() const override { return last_encode_ms_; }
     bool re_encode_last(uint64_t pts_us) override;
     bool get_encoded_packet(EncodedPacketView& out) override;
 
@@ -132,6 +138,10 @@ private:
     // pts is only ever touched under enc_mu_.
     std::atomic<int64_t> min_frame_interval_us_{1'000'000 / 60};
     int64_t last_accepted_pts_us_ = 0;
+    // Set (under enc_mu_) once the encoder turned a DMA-BUF frame down and
+    // capture was asked to switch to shared memory (VIV-197).  One-way for
+    // this platform's lifetime, like the renegotiation itself.
+    bool dmabuf_rejected_ = false;
 
     // Encoder + output queue: PipeWire thread (or heartbeat path) feeds
     // the encoder and pushes any drained packets into queued_pkts_; the
@@ -140,7 +150,9 @@ private:
     struct QueuedPacket {
         vivora::host::ILinuxEncoder::Packet pkt;
         bool heartbeat = false;
+        double encode_ms = -1.0;   // time inside the encoder for this frame (VIV-136)
     };
+    double last_encode_ms_ = -1.0;   // host_loop thread, under enc_mu_
     std::mutex enc_mu_;
     std::queue<QueuedPacket> queued_pkts_;
 

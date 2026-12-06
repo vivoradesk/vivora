@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
+#include "app/file_bridge.h"
 #include "app/host_platform.h"
 #include "host/encode/video_encoder.h"
 #include "host/session/host_approval_gate.h"
@@ -49,6 +51,11 @@ struct HostWorkerConfig {
     // exchanges clipboard updates with the GUI-thread ClipboardSync
     // through it.
     std::shared_ptr<vivora::ClipboardBridge> clipboard;
+    // Optional chat bridge (VIV-153).
+    std::shared_ptr<vivora::ChatBridge> chat;
+    // VIV-39 file transfer: where viewers' files go, and the GUI handoff.
+    std::string                         file_receive_dir;
+    std::shared_ptr<vivora::FileBridge> files;
 };
 
 // Owns a HostPlatform and runs run_host_loop on its own QThread.  The GUI
@@ -81,6 +88,12 @@ public:
         rendezvous_refresh_flag_.store(true, std::memory_order_release);
     }
 
+    // The access-password file was set or cleared (VIV-151): the running
+    // host re-reads it on its next poll.  A stopped host reads it at start.
+    void requestAccessPasswordReload() {
+        access_password_reload_flag_.store(true, std::memory_order_release);
+    }
+
     bool running() const { return running_.load(std::memory_order_relaxed); }
     int  clientCount() const { return client_count_.load(std::memory_order_relaxed); }
     int  state() const       { return state_.load(std::memory_order_relaxed); }
@@ -92,6 +105,10 @@ signals:
     void stopped();
     // Platform init failed (no DXGI device, encoder unavailable, etc.).
     void initFailed(QString reason);
+    // Screen capture died while sharing (VIV-192: the Linux screencast
+    // stream after a suspend).  stopped() follows; restarting sharing
+    // from scratch is expected to bring capture back.
+    void captureLost();
     // Sharing started, but something the user should know about is degraded --
     // today: remote input will not work because /dev/uinput is not writable.
     // Not a failure: the video stream is fine, which is exactly why this has
@@ -114,6 +131,7 @@ private:
     std::atomic<int>                 state_{0};
     std::atomic<bool>                running_{false};
     std::atomic<bool>                rendezvous_refresh_flag_{false};
+    std::atomic<bool>                access_password_reload_flag_{false};
     std::unique_ptr<HostPlatform>    platform_;   // lives on worker thread
 };
 

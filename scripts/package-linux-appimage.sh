@@ -75,6 +75,15 @@ rm -rf "$APPDIR"
 # and share/icons/hicolor exactly where an AppDir wants them.
 cmake --install "$BUILD" --component app --prefix "$APPDIR/usr" >/dev/null
 
+# Crash-report symbols (VIV-155): the release build carries -g, so split the
+# debug info off into dist/symbols and ship a stripped binary.  Sentry matches
+# the two by the ELF build id.  Upload with scripts/upload-symbols.sh.
+SYMDIR="$DIST/symbols/$name"
+rm -rf "$SYMDIR"
+mkdir -p "$SYMDIR"
+objcopy --only-keep-debug "$APPDIR/usr/bin/vivora" "$SYMDIR/vivora.debug"
+objcopy --strip-debug --add-gnu-debuglink="$SYMDIR/vivora.debug" "$APPDIR/usr/bin/vivora"
+
 # ------------------------------------------------------------- populate -----
 echo "==> populating AppDir"
 export QMAKE="$QT_PREFIX/bin/qmake6"
@@ -130,7 +139,9 @@ $LD --appdir "$APPDIR" \
 # Anything that talks to a daemon, a driver or the display server has to be
 # the host's copy. A bundled libpipewire cannot reach the host's SPA plugins;
 # a bundled libGL cannot drive the host's GPU; a bundled libstdc++ that is
-# older than the host's Mesa breaks Mesa.
+# older than the host's Mesa breaks Mesa.  libva is the same case (VIV-198):
+# it only loads a driver built for its own version or older, so Debian 11's
+# libva 2.10 refused Ubuntu 22.04's iHD and the host had no VAAPI encoder.
 # Note on what is NOT here: libxkbcommon.  libxkbcommon-x11 is bundled --
 # Qt needs it and not every distribution ships it -- and the two are one
 # source package sharing internal structures.  Pruning only the core half
@@ -143,6 +154,7 @@ for lib in \
     libglib-2.0.so.0 libgobject-2.0.so.0 libgio-2.0.so.0 libgmodule-2.0.so.0 \
     libGL.so.1 libEGL.so.1 libGLdispatch.so.0 libGLX.so.0 libOpenGL.so.0 \
     libdrm.so.2 libgbm.so.1 \
+    libva.so.2 libva-drm.so.2 libva-x11.so.2 libva-wayland.so.2 \
     libX11.so.6 libX11-xcb.so.1 libXext.so.6 libXfixes.so.3 \
     libxcb.so.1 libxcb-shm.so.0 libxcb-render.so.0 libxcb-glx.so.0 \
     libxcb-dri2.so.0 libxcb-dri3.so.0 libxcb-present.so.0 libxcb-sync.so.1 \

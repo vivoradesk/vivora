@@ -9,13 +9,18 @@ import QtQuick.Shapes
 
 ApplicationWindow {
     id: window
-    width: 495
-    height: 735
+    width: defaultWidth
+    readonly property int defaultWidth: 495
+    // Opens at exactly the height that shows every section, with three rows
+    // each in My Devices and Recent (see minimumHeight); taller windows give
+    // the surplus to Recent.
+    height: minimumHeight
     minimumWidth: 420
-    // Tall enough that the sharing card, My Devices, the peer-code input and
-    // Recent all stay on screen at once; the two lists scroll internally rather
-    // than the whole window scrolling.
-    minimumHeight: 705
+    // Every section stays on screen: nothing scrolls but the two lists, and
+    // each of those keeps room for three rows.  Derived from the layout, so it
+    // follows what is showing (banners, the Pro gate, the paused card) instead
+    // of a guessed constant (VIV-181).
+    minimumHeight: Math.ceil(rootCol.Layout.minimumHeight) + 24
     visible: true
     title: "Vivora"
 
@@ -25,11 +30,81 @@ ApplicationWindow {
     // and brand mark).  Mapped straight onto the existing host-state
     // sources — no separate state machine.  Blue = waiting/idle, green =
     // live/connected, grey = paused.
-    readonly property color statePillColor: !App.sharing ? theme.inkFaint
+    readonly property color statePillColor: App.machineService ? theme.blue
+            : !App.sharing ? theme.inkFaint
             : (App.clientCount > 0 ? theme.green : theme.blue)
-    readonly property string statePillLabel: !App.sharing ? "PAUSED"
+    readonly property string statePillLabel: App.machineService ? "SERVICE"
+            : !App.sharing ? "PAUSED"
             : (App.clientCount > 0 ? "LIVE" : "WAITING")
     readonly property bool statePulsing: App.sharing
+
+    // Keep the window's size across screens with different scaling (VIV-181).
+    //
+    // Dragged by hand onto a screen with another scale factor, the window
+    // comes out the wrong size: Qt keeps roughly the physical size through
+    // the DPI change, so the logical size doubles going 200% -> 100% and the
+    // window grows on every trip.  Fixing it on screenChanged does not stick,
+    // because the move loop rewrites the size again while the drag goes on.
+    // So wait until the window has stopped moving, then put back the logical
+    // size it had on the previous screen, clamped to this one, and pull the
+    // window fully onto the screen.
+    //
+    // `screen` is a QQuickScreenInfo: logical size and virtual position, but
+    // no per-screen work area, so leave room for a taskbar and the title bar
+    // (x/y/width/height are the client area, without the frame).
+    property real keptWidth: 0
+    property real keptHeight: 0
+    property string settledScreen: ""
+    property int settleTries: 0
+
+    function screenKey() {
+        return screen ? screen.name + "@" + screen.devicePixelRatio : ""
+    }
+    function settle() {
+        if (!screen || !(screen.height > 0) || visibility !== Window.Windowed) return
+        const key = screenKey()
+        const maxW = screen.width - 20
+        const maxH = screen.height - 90
+        if (key === settledScreen) {
+            // Same screen: a move or a resize by the user.  Remember it.
+            keptWidth = width
+            keptHeight = height
+            settleTries = 0
+            return
+        }
+        const w = Math.max(minimumWidth, Math.min(keptWidth, maxW))
+        const h = Math.max(minimumHeight, Math.min(keptHeight, maxH))
+        if (Math.abs(width - w) >= 1 || Math.abs(height - h) >= 1) {
+            // The move loop may rewrite it once more; the change re-arms the
+            // timer and this runs again.  Give up after a few rounds rather
+            // than fight the window manager forever.
+            if (++settleTries <= 10) {
+                width = w
+                height = h
+                return
+            }
+        }
+        const left = screen.virtualX, top = screen.virtualY
+        const nx = Math.max(left, Math.min(x, left + screen.width - width - 10))
+        const ny = Math.max(top + 32, Math.min(y, top + screen.height - height - 50))
+        if (nx !== x) x = nx
+        if (ny !== y) y = ny
+        settledScreen = key
+        settleTries = 0
+    }
+    Timer { id: settleTimer; interval: 300; onTriggered: window.settle() }
+    onScreenChanged: settleTimer.restart()
+    onXChanged: settleTimer.restart()
+    onYChanged: settleTimer.restart()
+    onWidthChanged: settleTimer.restart()
+    onHeightChanged: settleTimer.restart()
+    // Start from the designed size, not the current one: on a slow start the
+    // window may already be mid-drag with a rewritten size.
+    Component.onCompleted: {
+        keptWidth = defaultWidth
+        keptHeight = minimumHeight
+        settle()
+    }
 
     // The app stays running in the tray; closing the window only hides it.
     // With no tray there is nothing to hide into, so the close goes through
@@ -62,27 +137,51 @@ ApplicationWindow {
             window.show()
             window.raise()
         }
+        // VIV-151: the host refused our access password; ask again.
+        function onPasswordRequired(peer, message, viewOnly) {
+            window.askPassword(peer, message, viewOnly, false)
+        }
+        // VIV-196: a connect waits for approval; the password would do too.
+        function onPasswordOffered(peer, viewOnly) {
+            window.askPassword(peer, "", viewOnly, true)
+        }
+        function onPasswordOfferEnded(peer) {
+            if (passwordLoader.active && passwordLoader.waiting && passwordLoader.peer === peer)
+                passwordLoader.active = false
+        }
         function onShowWindowRequested() {
             window.show()
             window.raise()
             window.requestActivate()
+        }
+        // VIV-153: a viewer wrote in the chat.  Show the chat window (not
+        // the main one); the C++ side also raises a tray notification.
+        function onHostChatReceived(from, text) {
+            chatMessages.append({ mine: false, from: from, text: text,
+                                  time: Qt.formatTime(new Date(), "HH:mm") })
+            hostChat.open(false)
         }
         function onSettingsRequested() {
             settingsLoader.section = -1
             settingsLoader.active = true
         }
         function onConnectionApprovalRequested(key, peerCode, pubkeyHex, ipPort,
-                                               recognized, seenCount, deviceName) {
+                                               recognized, seenCount, deviceName,
+                                               viewOnlyRequested) {
             // Queue the request and surface the window.  Concurrent
             // pending peers are handled one at a time via the FIFO in
             // approvalLoader — the dialog shows a "N more waiting" badge.
             approvalLoader.enqueue({ key: key, peerCode: peerCode,
                                      pubkeyHex: pubkeyHex, ipPort: ipPort,
                                      recognized: recognized, seenCount: seenCount,
-                                     deviceName: deviceName })
+                                     deviceName: deviceName,
+                                     viewOnlyRequested: viewOnlyRequested })
             window.show()
             window.raise()
             window.requestActivate()
+        }
+        function onConnectionApprovalWithdrawn(key) {
+            approvalLoader.withdraw(key)
         }
         // VIV-23: outgoing connect paused on a TOFU trust question — show
         // the trust dialog (first-connect or red key-changed variant).
@@ -170,6 +269,36 @@ ApplicationWindow {
             onClosed: relayProLoader.active = false
         }
     }
+    // VIV-151 access-password prompt.  One at a time: connects are user-driven.
+    Loader {
+        id: passwordLoader
+        active: false
+        property string peer: ""
+        property string message: ""
+        property bool   viewOnly: false
+        property bool   waiting: false
+        sourceComponent: PasswordPromptDialog {
+            visible: true
+            peer: passwordLoader.peer
+            message: passwordLoader.message
+            waiting: passwordLoader.waiting
+            onSubmitted: (pw) => App.connectWithPassword(passwordLoader.peer, pw,
+                                                         passwordLoader.viewOnly)
+            onClosed: passwordLoader.active = false
+        }
+    }
+    // VIV-155 first-run crash-report question.  Shown once the window is up,
+    // and only while the answer is still missing; answering makes
+    // needsConsent false, which unloads it.
+    Loader {
+        id: crashConsentLoader
+        active: window.visible && App.crash !== null && App.crash.needsConsent
+        sourceComponent: CrashConsentDialog {
+            visible: true
+            endpointHost: App.crash.endpointHost
+            onAnswered: (send) => App.crash.setEnabled(send)
+        }
+    }
     // VIV-111 macOS Screen Recording permission prompt.  One at a time is fine
     // (only fires on a share attempt).
     Loader {
@@ -183,6 +312,39 @@ ApplicationWindow {
             onDismissed:    permissionLoader.active = false
         }
     }
+    // VIV-153 chat with viewers.  The history lives here so it survives
+    // closing the dialog; it is cleared when sharing stops.
+    ListModel { id: chatMessages }
+    Connections {
+        target: App
+        function onSharingChanged() { if (!App.sharing) chatMessages.clear() }
+    }
+    HostChatDialog {
+        id: hostChat
+        messages: chatMessages
+    }
+    // VIV-39 file transfers with viewers.  The list lives here so it survives
+    // closing the dialog; it is cleared when sharing stops.
+    ListModel { id: hostTransfers }
+    Connections {
+        target: App
+        function onSharingChanged() { if (!App.sharing) hostTransfers.clear() }
+        function onHostFileEvent(t) {
+            for (var i = 0; i < hostTransfers.count; ++i) {
+                var r = hostTransfers.get(i)
+                if (r.key === t.key && r.id === t.id && r.incoming === t.incoming) {
+                    hostTransfers.set(i, t)
+                    return
+                }
+            }
+            hostTransfers.insert(0, t)
+        }
+    }
+    HostFilesDialog {
+        id: hostFiles
+        transfers: hostTransfers
+    }
+
     Loader {
         id: approvalLoader
         active: false
@@ -192,13 +354,21 @@ ApplicationWindow {
         // one at a time rather than the latest clobbering the rest.
         property var queue: []
         property var current: ({ key: "", peerCode: "", pubkeyHex: "", ipPort: "",
-                                 recognized: false, seenCount: 0, deviceName: "" })
+                                 recognized: false, seenCount: 0, deviceName: "",
+                                 viewOnlyRequested: false })
 
         function enqueue(item) {
             var q = queue.slice()
             q.push(item)
             queue = q
             if (!active)
+                advance()
+        }
+        // The viewer gave up or got in another way: drop its request,
+        // closing the dialog if it is the one showing.
+        function withdraw(key) {
+            queue = queue.filter(function (q) { return q.key !== key })
+            if (active && current.key === key)
                 advance()
         }
         // Pop the head into `current`.  Deactivating the Loader (queue
@@ -223,6 +393,7 @@ ApplicationWindow {
             recognized:  approvalLoader.current.recognized
             seenCount:   approvalLoader.current.seenCount
             deviceName:  approvalLoader.current.deviceName
+            viewOnlyRequested: !!approvalLoader.current.viewOnlyRequested
             morePending: approvalLoader.queue.length
             // Seed the Audio toggle from the global default (VIV-65).
             audioDefaultOn: App.settings.audioGrantDefault
@@ -470,6 +641,7 @@ ApplicationWindow {
 
     // ── Layout ───────────────────────────────────────────────────────
     ColumnLayout {
+        id: rootCol
         anchors.fill: parent
         anchors.margins: 12
         spacing: 10
@@ -621,11 +793,110 @@ ApplicationWindow {
             }
         }
 
+        // ── Password login banner (VIV-151) ──────────────────────────
+        // Somebody is on this desktop and nobody here approved it.  A live
+        // row has no close button on purpose: the viewer controls this
+        // machine and could click it away.  Once the session ends (or the
+        // owner pressed Disconnect) the row stays with the times and a close
+        // button, which the viewer is no longer around to press.
+        Rectangle {
+            id: pwBanner
+            readonly property bool live: {
+                var l = App.passwordSessions
+                for (var i = 0; i < l.length; ++i) if (l[i].active) return true
+                return false
+            }
+            visible: App.passwordSessions.length > 0
+            Layout.fillWidth: true
+            Layout.preferredHeight: pwCol.implicitHeight + 22
+            radius: 10
+            color: live ? "#fdecec" : "#f8f1ef"
+            border.color: live ? "#d64545" : "#d9a3a3"
+            border.width: 2
+            ColumnLayout {
+                id: pwCol
+                anchors.fill: parent
+                anchors.margins: 11
+                anchors.leftMargin: 14
+                spacing: 6
+                RowLayout {
+                    spacing: 8
+                    Rectangle {
+                        width: 10; height: 10; radius: 5
+                        color: pwBanner.live ? "#d64545" : "#b88a8a"
+                        SequentialAnimation on opacity {
+                            running: pwBanner.visible && pwBanner.live
+                            loops: Animation.Infinite
+                            NumberAnimation { to: 0.25; duration: 700 }
+                            NumberAnimation { to: 1.0;  duration: 700 }
+                        }
+                    }
+                    Label {
+                        text: pwBanner.live ? "Connected with your access password"
+                                            : "Your access password was used"
+                        font.pixelSize: 14
+                        font.bold: true
+                        color: "#a32020"
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                    }
+                }
+                Repeater {
+                    model: App.passwordSessions
+                    delegate: RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label {
+                            text: modelData.name + "  ·  " + (modelData.active
+                                      ? "since " + modelData.since
+                                      : modelData.since + "–" + modelData.until)
+                            textFormat: Text.PlainText
+                            font.pixelSize: 13
+                            color: theme.text
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                        Label {
+                            visible: !modelData.active
+                            text: "✕"
+                            color: "#8a6f6f"
+                            font.pixelSize: 13
+                            leftPadding: 6; rightPadding: 6
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: App.dismissPasswordSession(modelData.key)
+                            }
+                        }
+                        Button {
+                            id: pwKick
+                            visible: modelData.active
+                            text: "Disconnect"
+                            onClicked: App.disconnectPasswordSession(modelData.key)
+                            contentItem: Label {
+                                text: pwKick.text
+                                color: "white"
+                                font.bold: true
+                                font.pixelSize: 12
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            background: Rectangle {
+                                implicitWidth: 92
+                                implicitHeight: 28
+                                radius: 7
+                                color: pwKick.hovered ? "#c03a3a" : "#d64545"
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // ── Middle: the sharing card, My Devices, Connect and Recent are all
-        // pinned (no window-wide scroll).  My Devices is capped (scrolls
-        // internally past ~4 rows); Recent takes the leftover height and scrolls
-        // internally; a trailing spacer soaks up any surplus so the sections
-        // stay top-packed at any window height.
+        // pinned (no window-wide scroll).  My Devices scrolls internally past
+        // ~4 rows; Recent takes the leftover height and scrolls internally.
+        // Both keep at least three rows, and the window's minimumHeight is
+        // derived from these minimums, so nothing is ever pushed out (VIV-181).
         ColumnLayout {
             id: middleCol
             Layout.fillWidth: true
@@ -696,6 +967,34 @@ ApplicationWindow {
                                 font.pixelSize: 10
                                 font.letterSpacing: 1
                                 font.bold: true
+                            }
+                            // VIV-153: chat with whoever is viewing.
+                            Label {
+                                text: "· CHAT"
+                                color: theme.accent
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: hostChat.open(true)
+                                }
+                            }
+                            // VIV-39: file transfers with whoever is viewing.
+                            Label {
+                                text: "· FILES"
+                                color: theme.accent
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: hostFiles.open()
+                                }
                             }
                         }
                     }
@@ -801,8 +1100,130 @@ ApplicationWindow {
                 // the Pause button in the sharing card or stopped via tray.
                 // Resume re-registers with rendezvous + spins the host loop
                 // back up using the same identity.
+                // VIV-152 machine-wide install: the Vivora service shares this
+                // computer (sign-in screen included), so there is nothing to
+                // pause or resume here -- just the code to reach it by.
                 Rectangle {
-                    visible: !App.sharing
+                    visible: App.machineService
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: machineCard.implicitHeight + 20
+                    color: theme.hostBg
+                    radius: 10
+                    ColumnLayout {
+                        id: machineCard
+                        anchors.fill: parent
+                        anchors.margins: 10
+                        spacing: 6
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 5
+                            Label {
+                                text: "SHARED BY THE VIVORA SERVICE"
+                                color: theme.textMuted
+                                font.pixelSize: 11
+                                font.letterSpacing: 1
+                                font.bold: true
+                            }
+                            Item { Layout.fillWidth: true }
+                            // Whoever the service lets in can chat and swap
+                            // files with the person here.
+                            Rectangle {
+                                visible: App.serviceLinked && App.clientCount > 0
+                                width: 6; height: 6; radius: 3
+                                color: theme.sharing
+                            }
+                            Label {
+                                visible: App.serviceLinked && App.clientCount > 0
+                                text: App.clientCount === 1 ? "1 CLIENT" : App.clientCount + " CLIENTS"
+                                color: theme.sharing
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                            }
+                            Label {
+                                visible: App.serviceLinked && App.clientCount > 0
+                                text: "· CHAT"
+                                color: theme.accent
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: hostChat.open(true)
+                                }
+                            }
+                            Label {
+                                visible: App.serviceLinked && App.clientCount > 0
+                                text: "· FILES"
+                                color: theme.accent
+                                font.pixelSize: 10
+                                font.letterSpacing: 1
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: hostFiles.open()
+                                }
+                            }
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: machineCodeRow.implicitHeight + 18
+                            color: theme.pillBg
+                            radius: 10
+                            RowLayout {
+                                id: machineCodeRow
+                                anchors.fill: parent
+                                anchors.margins: 9
+                                spacing: 8
+                                Label {
+                                    text: App.machinePeerCode || "Starting…"
+                                    color: theme.pillFg
+                                    font.family: theme.monoFont
+                                    font.pixelSize: 17
+                                    font.bold: true
+                                    wrapMode: Text.WrapAnywhere
+                                    Layout.fillWidth: true
+                                }
+                                Rectangle {
+                                    visible: App.machinePeerCode.length > 0
+                                    Layout.preferredWidth: 30; Layout.preferredHeight: 30
+                                    radius: 6
+                                    color: copyMachineArea.containsMouse ? "#2a2a32" : "transparent"
+                                    Label {
+                                        anchors.centerIn: parent
+                                        text: "⧉"
+                                        color: theme.pillFg
+                                        font.pixelSize: 14
+                                    }
+                                    MouseArea {
+                                        id: copyMachineArea
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            clipboardHelper.copy(App.machinePeerCode)
+                                            window.showToast("Code copied")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Label {
+                            text: "Your administrator set this computer up for remote support. It can be reached even when nobody is signed in."
+                            color: theme.textMuted
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+                    }
+                }
+
+                Rectangle {
+                    visible: !App.sharing && !App.machineService
                     Layout.fillWidth: true
                     Layout.preferredHeight: 64
                     color: theme.hostBg
@@ -825,7 +1246,7 @@ ApplicationWindow {
                     }
                 }
                 AppButton {
-                    visible: !App.sharing
+                    visible: !App.sharing && !App.machineService
                     Layout.fillWidth: true
                     label: "▶  Resume sharing"
                     primary: true
@@ -847,6 +1268,9 @@ ApplicationWindow {
                 MyDevicesBlock {
                     id: myDevicesBlock
                     Layout.fillWidth: true
+                    // The full Pro pitch makes the window ~850 px tall; below
+                    // that much screen, use the short one.
+                    compact: !!window.screen && window.screen.height < 960
                     onUpgradeRequested: App.openUpgradePage()
                     // Connect a mesh device through the same path as the manual
                     // peer-code input — dial its peer code via App.connectToPeer.
@@ -963,6 +1387,50 @@ ApplicationWindow {
                             onClicked: dialPeer()
                         }
                     }
+                    // More ways to connect.  The password is not one of them:
+                    // Connect asks for it when the host wants it.
+                    Rectangle {
+                        id: connectMore
+                        Layout.preferredHeight: 36
+                        Layout.preferredWidth: 28
+                        Layout.leftMargin: -4
+                        radius: 8
+                        enabled: peerInput.looksValid
+                        opacity: enabled ? 1 : 0.45
+                        color: (connectMoreHover.containsMouse || connectMenu.opened) && enabled
+                               ? theme.inkMid : theme.ink
+                        Label {
+                            anchors.centerIn: parent
+                            text: "▾"
+                            color: theme.paper
+                            font.pixelSize: 13
+                        }
+                        MouseArea {
+                            id: connectMoreHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: peerInput.looksValid
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: connectMenu.popup(connectMore,
+                                                         connectMore.width - connectMenu.width,
+                                                         connectMore.height + 2)
+                        }
+                        Menu {
+                            id: connectMenu
+                            width: 200
+                            padding: 6
+                            background: Rectangle {
+                                color: "#f6f3ec"
+                                radius: 11
+                                border.color: "#dcd6c5"
+                                border.width: 1
+                            }
+                            MenuItem {
+                                text: "Connect view-only"
+                                onTriggered: dialPeer(true)
+                            }
+                        }
+                    }
                 }
 
                 Label {
@@ -1013,10 +1481,14 @@ ApplicationWindow {
                     visible: App.peers.count > 0
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.minimumHeight: App.peers.count > 0 ? 114 : 0
+                    // Three rows (36 px + 2 px spacing), or all of them when fewer.
+                    Layout.minimumHeight: Math.min(App.peers.count, 3) * 38
                     interactive: height < contentHeight
                     onPeerActivated: (alias, pubkey, code) => {
                         App.connectToPeer(pubkey.length > 0 ? pubkey : code)
+                    }
+                    onPeerActivatedViewOnly: (alias, pubkey, code) => {
+                        App.connectToPeer(pubkey.length > 0 ? pubkey : code, "", true)
                     }
                     ScrollBar.vertical: ScrollBar {
                         id: recentScroll
@@ -1060,11 +1532,21 @@ ApplicationWindow {
     // otherwise give no visual feedback (copy, refresh).  showToast(text)
     // pops it for ~1.6s then fades.
     // Dial whatever is in the peer input, if it looks dialable.
-    function dialPeer() {
+    // viewOnly: from the ▾ menu next to Connect.
+    function dialPeer(viewOnly) {
         var code = peerInput.trimmed
         if (code.length === 0 || !peerInput.looksValid) return
-        App.connectToPeer(code)
+        App.connectToPeer(code, "", !!viewOnly)
         peerInput.text = ""
+    }
+
+    // Opens the access-password prompt for `peer`; `message` explains a retry.
+    function askPassword(peer, message, viewOnly, waiting) {
+        passwordLoader.peer = peer
+        passwordLoader.message = message
+        passwordLoader.viewOnly = !!viewOnly
+        passwordLoader.waiting = !!waiting
+        passwordLoader.active = true
     }
 
     function showToast(text) {

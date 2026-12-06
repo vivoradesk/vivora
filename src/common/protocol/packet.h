@@ -51,6 +51,54 @@ enum class PacketType : uint8_t {
                                 // in answer to each IdrRequest so a lost
                                 // announcement heals.  Clients older than this
                                 // ignore the unknown direction.
+    SessionGrant       = 0x1D,  // Host → client: what this session may do
+                                // (VIV-153).  Payload: one byte of
+                                // SessionGrantBits.  Sent when the session is
+                                // approved and again with every IdrRequest
+                                // answer, so a lost one heals.  An older host
+                                // never sends it and the client then assumes
+                                // everything is allowed; an older client
+                                // ignores it.
+    Chat               = 0x1E,  // Both ways: one ChatChannel payload, a text
+                                // message or its ack (VIV-153).  Only
+                                // between approved sessions.
+    FileTransfer       = 0x1F,  // Both ways: one FileTransferEngine message
+                                // (VIV-39): offer / accept / data / ack / done
+                                // / cancel.  Only between approved sessions;
+                                // the receiving side also needs the
+                                // file-transfer grant.  0x1D/0x1E are taken
+                                // by VIV-153 (SessionGrant, Chat).
+    RefInfo            = 0x20,  // Host → client: long-term-reference info for
+                                // one picture (VIV-119, ltr_message.h)
+    FrameAck           = 0x21,  // Client → host: "decoded that long-term
+                                // reference intact" (VIV-119)
+    ApprovalPending    = 0x22,  // Host → client: the session waits for the
+                                // person at the host to accept (VIV-196).
+                                // Payload: one byte of ApprovalPendingBits.
+                                // Repeated about once a second while it
+                                // waits; an older client ignores it.
+};
+
+// Bits of the ApprovalPending payload byte.
+enum ApprovalPendingBits : uint8_t {
+    // The host also takes its access password: the viewer may offer to
+    // enter it instead of waiting.
+    PENDING_BIT_PASSWORD_ACCEPTED = 0x01,
+};
+
+// Bits of the SessionGrant payload byte.
+enum SessionGrantBits : uint8_t {
+    GRANT_BIT_INPUT     = 0x01,  // keyboard and mouse reach the host
+    GRANT_BIT_CLIPBOARD = 0x02,  // clipboard sync in both directions
+    GRANT_BIT_AUDIO     = 0x04,  // host audio is streamed
+    GRANT_BIT_FILE      = 0x08,  // file transfer (VIV-39)
+};
+
+// Bits of the optional HELLO flags field (VIV-153), which follows the codec
+// caps field:  flags_len(1) | flags(flags_len).  A host that predates it stops
+// reading after the caps and treats the viewer as asking for full control.
+enum HelloFlagBits : uint8_t {
+    HELLO_FLAG_VIEW_ONLY = 0x01,  // viewer asks to watch only: no input, no clipboard
 };
 
 // Reason carried in a Disconnect packet's single-byte payload.  Lets the
@@ -68,6 +116,56 @@ enum class DisconnectReason : uint8_t {
     IdleTimeout   = 5,  // No input for the host's idle window.  Also terminal:
                         // an auto-reconnect here would immediately restart the
                         // idle timer and undo the disconnect.
+    // The next two never travel in a Disconnect packet.  The viewer sets them
+    // itself from an AccessReply (below), so the status text and the
+    // no-reconnect latch work the same way as for the reasons above.
+    WrongPassword = 6,  // The unattended-access password was wrong.
+    PasswordLocked = 7, // Too many wrong passwords; the host refuses more for now.
+    NoPassword    = 8,  // The host has no access password set, so a password
+                        // handshake cannot open there (VIV-151 follow-up).
+    PasswordRequired = 9,  // Nobody can accept at the host (the Windows
+                           // service), but its access password lets you in:
+                           // dial again with it (VIV-196).  Sent in a
+                           // Disconnect packet; an older viewer shows the
+                           // neutral "Disconnected by host".
+};
+
+// Host → viewer answer to a password handshake that failed (VIV-151).  It
+// rides a Control packet in place of Noise msg2, unencrypted, because no keys
+// exist yet:
+//     "VVAU" | code(1) | retry_after_s(2, LE)
+// Being unauthenticated, it is only a hint for the viewer's status text.  A
+// forged one can make a viewer stop early, which anyone able to inject
+// packets on the path could do anyway by dropping msg2.  It is 7 bytes, so it
+// can never be mistaken for a msg2 (48 bytes or more).
+enum class AccessReplyCode : uint8_t {
+    WrongPassword = 1,
+    LockedOut     = 2,
+    // The host has no access password at all.  Without this the host could
+    // only drop the msg1 and the viewer sat on "Connecting..." until its
+    // timeout.  Old viewers reject code 3 in parse() and keep that behaviour.
+    NoPassword    = 3,
+};
+
+struct AccessReply {
+    static constexpr size_t WIRE_SIZE = 7;
+    AccessReplyCode code = AccessReplyCode::WrongPassword;
+    uint16_t retry_after_s = 0;   // LockedOut only; 0 = unknown
+
+    void serialize(uint8_t out[WIRE_SIZE]) const {
+        out[0] = 'V'; out[1] = 'V'; out[2] = 'A'; out[3] = 'U';
+        out[4] = static_cast<uint8_t>(code);
+        out[5] = static_cast<uint8_t>(retry_after_s & 0xFF);
+        out[6] = static_cast<uint8_t>(retry_after_s >> 8);
+    }
+    static bool parse(const uint8_t* p, size_t len, AccessReply& out) {
+        if (len != WIRE_SIZE || p[0] != 'V' || p[1] != 'V' || p[2] != 'A' || p[3] != 'U')
+            return false;
+        if (p[4] < 1 || p[4] > 3) return false;
+        out.code = static_cast<AccessReplyCode>(p[4]);
+        out.retry_after_s = static_cast<uint16_t>(p[5] | (p[6] << 8));
+        return true;
+    }
 };
 
 enum PacketFlags : uint8_t {

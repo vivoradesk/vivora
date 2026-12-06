@@ -13,8 +13,14 @@
 #include "common/utils/types.h"
 #include "host/audio/audio_sender.h"
 #include "host/session/host_session.h"
+#include "host/session/ltr_scheduler.h"
+#include "common/codec/hevc_sps.h"
+#include "common/protocol/ltr_message.h"
 
+#include <cstdio>
+#include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <cstring>
 #include <thread>
 
@@ -107,6 +113,9 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     session.set_screen_origin(platform.input_origin_x(), platform.input_origin_y());
     session.set_configured_codec(platform.actual_codec());
     if (cfg.approval_gate) session.set_approval_gate(cfg.approval_gate);
+    if (!cfg.host_identity_path.empty())
+        session.set_host_identity_path(cfg.host_identity_path);
+    if (!cfg.file_receive_dir.empty()) session.set_file_receive_dir(cfg.file_receive_dir);
     if (cfg.stun_server && *cfg.stun_server) {
         net::SocketAddr stun = net::resolve_host_port(cfg.stun_server);
         if (stun.ip == 0) {
@@ -265,6 +274,22 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     // VIV-147: ~1 Hz display hot-plug / mode-change poll.
     auto last_display_poll = std::chrono::steady_clock::now();
     auto loss_grace_until = std::chrono::steady_clock::now();
+
+    // VIV-119 long-term-reference recovery.  The slot count follows the live
+    // encoder: 0 while it is stopped or on a backend without LTR support,
+    // and then every recovery is an IDR, as before.
+    host::LtrScheduler ltr;
+    uint32_t pending_recovery_ts = 0;   // reference the pending recovery uses
+    // The decoder's POC window (half the LSB range, from the encoder's own
+    // SPS) and the most recent pictures by index, to tell how far a viewer
+    // has fallen behind.  See codec/hevc_sps.h for why this matters.
+    int      poc_window = 0;            // 0 = unknown: never recover
+    uint64_t picture_index = 0;
+    std::deque<std::pair<uint32_t, uint64_t>> recent_pictures;   // ts, index
+    auto sync_ltr_slots = [&] {
+        const int n = platform.ltr_slots();
+        if (n != ltr.slots()) ltr.set_slots(n);
+    };
     bool had_clients = false;
     // Phase B+: encoder lifecycle.  We track the previous tick's
     // client count to fire start_encoder() exactly once on the 0→N
@@ -303,6 +328,112 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     uint16_t last_sent_seq       = 0;
     uint32_t last_sent_ts        = 0;
     auto last_fec_flush_time     = TimePoint{};
+    auto last_capture_check      = TimePoint{};
+    int  exit_rc                 = 0;
+
+    // Sends whatever the encoder has finished.  Runs on every pass of the
+    // loop, not only right after a capture: VideoToolbox and the Linux
+    // PipeWire thread encode asynchronously, so a picture that is not ready
+    // the instant it was submitted used to wait for the next capture before
+    // it left -- a whole frame interval or more of latency (VIV-191).
+    auto drain_encoded = [&]() {
+        HostPlatform::EncodedPacketView pkt;
+        while (platform.get_encoded_packet(pkt)) {
+            uint32_t timestamp = static_cast<uint32_t>(pkt.pts & 0xFFFFFFFF);
+
+            // VIV-119: what the encoder did with long-term references, both
+            // for the bookkeeping and for the viewers, ahead of the picture.
+            ltr.on_picture(timestamp, pkt.keyframe, pkt.ltr_marked, pkt.ltr_refs);
+            if (pkt.keyframe) {
+                const int lsb = codec::hevc_log2_max_poc_lsb(pkt.data, pkt.len);
+                const int w = lsb > 0 ? (1 << (lsb - 1)) : 0;
+                if (w != poc_window)
+                    log::info("HOST", "POC window for long-term recovery: %d pictures", w);
+                poc_window = w;
+            }
+            recent_pictures.emplace_back(timestamp, picture_index++);
+            if (recent_pictures.size() > 64) recent_pictures.pop_front();
+            // Diagnostic (VIV-119): VIVORA_LTR_DUMP=<file> appends every
+            // encoded picture as  ts(4) len(4) kf(1) marked(1) refs(1) data,
+            // for offline bitstream inspection.
+            static std::FILE* ltr_dump = [] {
+                const char* f = std::getenv("VIVORA_LTR_DUMP");
+                return f ? std::fopen(f, "wb") : nullptr;
+            }();
+            if (ltr_dump) {
+                const uint32_t n = static_cast<uint32_t>(pkt.len);
+                const uint8_t meta[3] = { static_cast<uint8_t>(pkt.keyframe),
+                                          static_cast<uint8_t>(pkt.ltr_marked),
+                                          static_cast<uint8_t>(pkt.ltr_refs) };
+                std::fwrite(&timestamp, 4, 1, ltr_dump);
+                std::fwrite(&n, 4, 1, ltr_dump);
+                std::fwrite(meta, 1, 3, ltr_dump);
+                std::fwrite(pkt.data, 1, pkt.len, ltr_dump);
+                std::fflush(ltr_dump);
+            }
+            if (session.state() == host::SessionState::Connected
+                && (pkt.ltr_marked >= 0 || pkt.ltr_refs != 0)) {
+                uint8_t flags = 0;
+                if (pkt.ltr_marked >= 0) flags |= protocol::RefInfoMessage::MARK;
+                if (pkt.ltr_refs != 0)   flags |= protocol::RefInfoMessage::RECOVERY;
+                // Twice: it travels without FEC, and a lost one turns a
+                // recovery into a 250 ms re-request.  Both copies go ahead
+                // of the picture, because the viewer looks it up the moment
+                // the picture completes.
+                for (int copy = 0; copy < 2; ++copy)
+                    session.send_ref_info(timestamp, flags,
+                                          pkt.ltr_refs != 0 ? pending_recovery_ts : 0);
+            }
+
+            if (session.state() == host::SessionState::Connected) {
+                if (pkt.keyframe) {
+                    // Re-send StreamInfo on every keyframe so the client
+                    // catches up quickly after a lost initial packet or
+                    // a mid-session reconnect.
+                    session.send_stream_info(static_cast<uint16_t>(cap_w),
+                                             static_cast<uint16_t>(cap_h),
+                                             applied_target_fps);
+                }
+                session.send_frame(pkt.data, pkt.len,
+                                   frame_seq, timestamp, pkt.keyframe,
+                                   /*fec_enabled=*/!pkt.heartbeat);
+                last_send_time = Clock::now();
+                last_sent_seq  = frame_seq;
+                last_sent_ts   = timestamp;
+            }
+
+            frame_seq++;
+            total_frames++;
+
+            const auto now_log = Clock::now();
+            const double window_sec = std::chrono::duration<double>(now_log - last_log_time).count();
+            if (window_sec >= 1.0) {
+                const double inst_fps = (total_frames - last_log_frames) / window_sec;
+                last_log_time   = now_log;
+                last_log_frames = total_frames;
+                const uint64_t retx = session.sender() ? session.sender()->retransmits() : 0;
+                const uint8_t  fec_k = session.sender() ? session.sender()->fec_group_size() : 0;
+                const double avg_ms = enc_count > 0 ? enc_sum_ms / static_cast<double>(enc_count) : 0.0;
+                const double min_ms = enc_count > 0 ? enc_min_ms : 0.0;
+                const double cap_avg = cap_count > 0
+                                     ? cap_sum_ms / static_cast<double>(cap_count) : 0.0;
+                log::info("HOST",
+                    "Frames: %llu, FPS: %.1f, capture: %.2f/%.2f ms (avg/max), "
+                    "encode: %.2f/%.2f/%.2f ms (min/avg/max), "
+                    "RTT: %.1fms, retx: %llu, fec_k: %d, clients: %zu",
+                    (unsigned long long)total_frames,
+                    inst_fps,
+                    cap_avg, cap_max_ms,
+                    min_ms, avg_ms, enc_max_ms,
+                    session.rtt_ms(),
+                    (unsigned long long)retx,
+                    (int)fec_k,
+                    session.client_count());
+                enc_min_ms = 1e9; enc_max_ms = 0.0; enc_sum_ms = 0.0; enc_count = 0;
+                cap_max_ms = 0.0; cap_sum_ms = 0.0; cap_count = 0;
+            }
+        }
+    };
 
     while (true) {
         // Drain the next chunk of any keyframe being send-paced (VIV-82 B).
@@ -310,16 +441,41 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
         // a big keyframe over several ms without any sleep.
         session.drain_kf_pacer();
 
+        if (cfg.per_tick) cfg.per_tick();
+
         // GUI cooperative stop.  CLI never sets this and uses Ctrl+C.
         if (cfg.stop_flag && cfg.stop_flag->load(std::memory_order_relaxed)) {
             log::info("HOST", "Stop requested by controller");
             break;
         }
 
+        // VIV-192: screen capture that died for good (the Linux screencast
+        // stream after a suspend) leaves a host that still answers the
+        // rendezvous but has nothing to show.  Checked before the zero-client
+        // gate below, because that is exactly when nobody would notice.
+        {
+            const auto now_cc = Clock::now();
+            if (now_cc - last_capture_check >= std::chrono::seconds(1)) {
+                last_capture_check = now_cc;
+                if (platform.capture_lost()) {
+                    log::warn("HOST", "Screen capture stopped and did not come back -- "
+                                      "ending this share so it can be restarted");
+                    if (cfg.error_out)
+                        *cfg.error_out = "Screen capture stopped.";
+                    exit_rc = kHostLoopCaptureLost;
+                    break;
+                }
+            }
+        }
+
         // GUI Refresh button → force rendezvous re-register on next poll.
         if (cfg.rendezvous_refresh_flag
             && cfg.rendezvous_refresh_flag->exchange(false)) {
             session.request_rendezvous_refresh();
+        }
+        if (cfg.access_password_reload_flag
+            && cfg.access_password_reload_flag->exchange(false)) {
+            session.request_access_password_reload();
         }
 
         // VIV-52: kick any live viewer whose device just lost account
@@ -344,6 +500,39 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             if (session.take_new_clipboard(clip)) {
                 cfg.clipboard->push_inbound(std::move(clip));
             }
+        }
+
+        // VIV-153 chat: what the host user typed goes to every approved
+        // viewer; what viewers sent goes up to the GUI.
+        if (cfg.chat) {
+            for (auto& text : cfg.chat->take_outbound()) session.send_chat(text);
+            for (auto& in : session.take_chat())
+                cfg.chat->push_inbound({std::move(in.from), std::move(in.text)});
+        }
+
+        // VIV-39 file transfer: GUI commands in, events out.  The CLI has no
+        // GUI, so it just logs how each transfer ended.
+        {
+            if (cfg.files) {
+                for (auto& c : cfg.files->take_commands()) {
+                    if (c.type == FileBridge::Command::Send) session.send_file(c.path);
+                    else if (c.type == FileBridge::Command::SetReceiveDir)
+                        session.set_file_receive_dir(c.path);
+                    else session.cancel_file(c.client_key, c.id, c.incoming);
+                }
+            }
+            auto evs = session.take_file_events();
+            for (const auto& he : evs) {
+                using E = protocol::FileTransferEngine::Event;
+                const auto& e = he.ev;
+                if (e.type == E::Completed || e.type == E::Failed || e.type == E::Cancelled)
+                    log::info("HOST", "File %s %s %s: %s%s%s",
+                              e.incoming ? "from" : "to", he.from.c_str(), e.name.c_str(),
+                              e.type == E::Completed ? "done" : e.type == E::Failed ? "failed" : "cancelled",
+                              (e.path.empty() && e.error.empty()) ? "" : " - ",
+                              !e.path.empty() ? e.path.c_str() : e.error.c_str());
+            }
+            if (cfg.files) cfg.files->push_events(std::move(evs));
         }
 
         // Auto-exit on "all clients disconnected" is CLI-only behaviour:
@@ -451,7 +640,9 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             // dropped): the proportional-cut branch below computes
             // current*(n-1)/n = 0 at n=1 and slams the session to the
             // 1 Mbps floor.
-            const size_t n_clients = session.client_count();
+            // Viewers, not sessions: a reconnecting viewer's old session can
+            // overlap the new one for a round trip (VIV-107).
+            const size_t n_clients = session.viewer_count();
             if (!had_clients || n_clients <= 1) {
                 // First client: the capture geometry is real by now (the
                 // encoder just started) — refresh the auto default the
@@ -529,7 +720,7 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
 
         // Keep bitrate controller aware of client count so it can
         // divide the ceiling (total wire = bitrate × clients).
-        bitrate_ctl.set_client_count(session.client_count());
+        bitrate_ctl.set_client_count(session.viewer_count());
 
         // Feed BW probe result to bitrate controller (once).
         if (session.probe_bw_bps() > 0 && !session.probe_pending()) {
@@ -699,6 +890,51 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             // recovery storm doesn't look like a client-flap storm in
             // the host log.
             log::info("HOST", "Forwarding IDR request to encoder");
+            // The IDR answers recovery requests too.
+            session.clear_ltr_recovery_needed();
+        } else if (session.ltr_recovery_needed()) {
+            // VIV-119: every viewer that lost a frame still holds confirmed
+            // long-term references.  Predict the next picture from the newest
+            // one they all have: an inter frame instead of a ~100 KB IDR.
+            sync_ltr_slots();
+            // The recovery is the next picture (index picture_index); each
+            // waiting viewer's last decoded picture must be within the POC
+            // window of it, or its decoder would misplace the reference.
+            bool in_window = poc_window > 0;
+            uint64_t worst_gap = 0;
+            for (uint32_t last : session.ltr_recovering_last_decoded()) {
+                bool found = false;
+                for (const auto& [ts, idx] : recent_pictures) {
+                    if (ts != last) continue;
+                    found = true;
+                    worst_gap = std::max<uint64_t>(worst_gap, picture_index - idx);
+                }
+                if (!found) in_window = false;
+            }
+            // +1: the recovery may land a picture later than planned.
+            if (worst_gap + 1 >= static_cast<uint64_t>(poc_window)) in_window = false;
+            const int slot = !in_window ? -1 : ltr.pick_recovery([&](uint32_t ts) {
+                return session.ltr_confirmed_by_recovering(ts);
+            });
+            if (slot >= 0) {
+                platform.recover_from_ltr(slot);
+                const int also = ltr.mark_for_recovery(slot, Clock::now());
+                if (also >= 0) platform.mark_ltr(also);
+                pending_recovery_ts = ltr.slot_ts(slot);
+                log::info("HOST", "Recovering from long-term reference %d (ts=%u, gap %llu)",
+                          slot, pending_recovery_ts, (unsigned long long)worst_gap);
+            } else {
+                platform.request_idr();
+                log::info("HOST", "No usable long-term reference (%s, gap %llu of %d) "
+                          "— forwarding IDR",
+                          in_window ? "none confirmed"
+                                    : "viewer too far behind for the POC window",
+                          (unsigned long long)worst_gap, poc_window);
+            }
+            session.clear_ltr_recovery_needed();
+            force_encode = true;
+            loss_grace_until = std::chrono::steady_clock::now()
+                             + std::chrono::milliseconds(1500);
         }
 
         // VIV-50 monitor selection.  Answer a display-list request by
@@ -870,9 +1106,18 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             auto since_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 Clock::now() - last_capture_time).count();
             if (since_us < min_frame_interval_us) {
+                drain_encoded();
                 platform.on_idle();
                 continue;
             }
+        }
+
+        // VIV-119: store a fresh long-term reference now and then, so a
+        // recovery has a recent picture to predict from.
+        sync_ltr_slots();
+        {
+            const int slot = ltr.mark_due(Clock::now());
+            if (slot >= 0) platform.mark_ltr(slot);
         }
 
         // Capture + encode.
@@ -881,15 +1126,24 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
         const auto enc_start = Clock::now();
         bool got_frame = platform.capture_and_encode(pts_us, content_changed, force_encode);
         if (got_frame) {
-            last_capture_time = Clock::now();
+            // Pace from when this capture began, not from when the encode
+            // call returned.  VideoToolbox's low-latency mode encodes inside
+            // the call (~15 ms at 2880x1792); counting the interval from its
+            // end made each frame cost encode + interval and halved the
+            // frame rate to 30 fps (VIV-191).
+            last_capture_time = enc_start;
             const double total_ms = std::chrono::duration<double, std::milli>(
-                last_capture_time - enc_start).count();
+                Clock::now() - enc_start).count();
             // What the platform spent getting the frame, and what is left --
             // which is the encode.  Platforms that do not measure capture
             // report 0, and then this reads exactly as it did before.
             const double cap_ms = platform.last_capture_ms();
-            const double enc_ms = cap_ms > 0.0 && cap_ms <= total_ms
-                                ? total_ms - cap_ms : total_ms;
+            // A platform that encodes elsewhere (Linux: the PipeWire thread)
+            // reports the real encode time; the call's wall time would only
+            // be its queue wait (VIV-136).
+            const double plat_enc = platform.last_encode_ms();
+            const double enc_ms = plat_enc >= 0.0 ? plat_enc
+                                : (cap_ms > 0.0 && cap_ms <= total_ms ? total_ms - cap_ms : total_ms);
             if (cap_ms > 0.0) {
                 if (cap_ms > cap_max_ms) cap_max_ms = cap_ms;
                 cap_sum_ms += cap_ms;
@@ -994,70 +1248,14 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
             }
         }
 
-        if (!got_frame) {
-            platform.on_idle();
-            continue;
-        }
-
-        // Drain encoded packets and send.
-        HostPlatform::EncodedPacketView pkt;
-        while (platform.get_encoded_packet(pkt)) {
-            uint32_t timestamp = static_cast<uint32_t>(pkt.pts & 0xFFFFFFFF);
-
-            if (session.state() == host::SessionState::Connected) {
-                if (pkt.keyframe) {
-                    // Re-send StreamInfo on every keyframe so the client
-                    // catches up quickly after a lost initial packet or
-                    // a mid-session reconnect.
-                    session.send_stream_info(static_cast<uint16_t>(cap_w),
-                                             static_cast<uint16_t>(cap_h),
-                                             applied_target_fps);
-                }
-                session.send_frame(pkt.data, pkt.len,
-                                   frame_seq, timestamp, pkt.keyframe,
-                                   /*fec_enabled=*/!pkt.heartbeat);
-                last_send_time = Clock::now();
-                last_sent_seq  = frame_seq;
-                last_sent_ts   = timestamp;
-            }
-
-            frame_seq++;
-            total_frames++;
-
-            const auto now_log = Clock::now();
-            const double window_sec = std::chrono::duration<double>(now_log - last_log_time).count();
-            if (window_sec >= 1.0) {
-                const double inst_fps = (total_frames - last_log_frames) / window_sec;
-                last_log_time   = now_log;
-                last_log_frames = total_frames;
-                const uint64_t retx = session.sender() ? session.sender()->retransmits() : 0;
-                const uint8_t  fec_k = session.sender() ? session.sender()->fec_group_size() : 0;
-                const double avg_ms = enc_count > 0 ? enc_sum_ms / static_cast<double>(enc_count) : 0.0;
-                const double min_ms = enc_count > 0 ? enc_min_ms : 0.0;
-                const double cap_avg = cap_count > 0
-                                     ? cap_sum_ms / static_cast<double>(cap_count) : 0.0;
-                log::info("HOST",
-                    "Frames: %llu, FPS: %.1f, capture: %.2f/%.2f ms (avg/max), "
-                    "encode: %.2f/%.2f/%.2f ms (min/avg/max), "
-                    "RTT: %.1fms, retx: %llu, fec_k: %d, clients: %zu",
-                    (unsigned long long)total_frames,
-                    inst_fps,
-                    cap_avg, cap_max_ms,
-                    min_ms, avg_ms, enc_max_ms,
-                    session.rtt_ms(),
-                    (unsigned long long)retx,
-                    (int)fec_k,
-                    session.client_count());
-                enc_min_ms = 1e9; enc_max_ms = 0.0; enc_sum_ms = 0.0; enc_count = 0;
-                cap_max_ms = 0.0; cap_sum_ms = 0.0; cap_count = 0;
-            }
-        }
+        drain_encoded();
+        if (!got_frame) platform.on_idle();
     }
 
     if (audio_capture) audio_capture->stop();
     session.stop();
     platform.shutdown();
-    return 0;
+    return exit_rc;
 }
 
 } // namespace vivora

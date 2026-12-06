@@ -5,10 +5,11 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Free-tier conversion teaser (devices.jsx ProGate).  Blurred "ghost" device
-// rows behind a lock chip, the value prop, and the upgrade CTA.  Real QtQuick
-// blur needs the GraphicsEffects module; we approximate with low-opacity
-// placeholder blocks under a fade so no extra module has to be linked.
+// Free-tier conversion teaser (devices.jsx ProGate): a lock chip, the value
+// prop, and the upgrade CTA.  The design also had blurred "ghost" device rows
+// behind it.  Without the GraphicsEffects module they could only be faint
+// placeholder blocks, and those showed through the text and read as a
+// rendering bug, so they are gone (VIV-180).
 //
 // The CTA used to read "Start 14-day free trial" and open nothing -- the
 // trial entitlement is server-side work that has not shipped.  Advertising a
@@ -16,6 +17,11 @@ import QtQuick.Layouts
 Rectangle {
     id: gate
     property DevicePalette pal: DevicePalette {}
+
+    // Short screens (a 200%-scaled laptop panel is ~810 logical px tall) get
+    // the pitch without the chip and the bullet list, so the whole window
+    // still fits with three Recent rows under it (VIV-181).
+    property bool compact: false
 
     signal upgradeRequested()
 
@@ -26,43 +32,6 @@ Rectangle {
     border.width: 1
     border.color: pal.hairStrong
     clip: true
-
-    // ── Ghost rows (decorative, behind) ─────────────────────────────────
-    Column {
-        id: ghost
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.margins: 12
-        spacing: 10
-        opacity: 0.4
-        Repeater {
-            model: 3
-            RowLayout {
-                width: ghost.width
-                spacing: 10
-                Rectangle { Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 8; color: gate.pal.paperDeep }
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Rectangle { Layout.preferredHeight: 9; radius: 4; color: gate.pal.paperDeep
-                                Layout.preferredWidth: (60 - index * 8) * ghost.width / 100 }
-                    Rectangle { Layout.preferredHeight: 7; radius: 4; color: gate.pal.paperDeep
-                                Layout.preferredWidth: ghost.width * 0.4 }
-                }
-                Rectangle { Layout.preferredWidth: 60; Layout.preferredHeight: 22; radius: 6; color: gate.pal.paperDeep }
-            }
-        }
-    }
-    // Fade the ghost out toward the bottom so it reads as "more below".
-    Rectangle {
-        anchors.fill: parent
-        gradient: Gradient {
-            GradientStop { position: 0.0; color: "transparent" }
-            GradientStop { position: 0.7; color: gate.pal.paper }
-            GradientStop { position: 1.0; color: gate.pal.paper }
-        }
-    }
 
     // ── Content (front) ─────────────────────────────────────────────────
     ColumnLayout {
@@ -75,6 +44,7 @@ Rectangle {
 
         // Lock chip
         Rectangle {
+            visible: !gate.compact
             Layout.preferredHeight: 22
             Layout.preferredWidth: lockRow.implicitWidth + 18
             radius: 11
@@ -99,7 +69,7 @@ Rectangle {
 
         Label {
             Layout.fillWidth: true
-            Layout.topMargin: 12
+            Layout.topMargin: gate.compact ? 0 : 12
             text: "Reach every device you own — in one click"
             color: gate.pal.ink
             font.family: gate.pal.sans
@@ -122,6 +92,7 @@ Rectangle {
 
         // Bullets
         ColumnLayout {
+            visible: !gate.compact
             Layout.topMargin: 14
             Layout.bottomMargin: 16
             spacing: 7
@@ -147,6 +118,7 @@ Rectangle {
         // CTA row
         RowLayout {
             Layout.fillWidth: true
+            Layout.topMargin: gate.compact ? 12 : 0
             spacing: 12
             Rectangle {
                 Layout.preferredHeight: 40

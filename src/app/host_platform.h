@@ -36,6 +36,12 @@ struct HostPlatform {
     virtual void set_bitrate(uint32_t bps) = 0;
     virtual void request_idr() = 0;
 
+    // Long-term-reference loss recovery (VIV-119); see IVideoEncoder.
+    // 0 slots = not supported here, every recovery is an IDR.
+    virtual int  ltr_slots() const { return 0; }
+    virtual void mark_ltr(int /*slot*/) {}
+    virtual void recover_from_ltr(int /*slot*/) {}
+
     // Monitor selection (VIV-50).  list_monitors() enumerates the displays
     // this host can capture (with the currently-streamed one flagged
     // `viewing`); select_monitor() retargets capture to the given index,
@@ -69,6 +75,12 @@ struct HostPlatform {
     // push a fresh StreamInfo + keyframe.
     virtual bool refresh_capture() { return false; }
 
+    // True when screen capture has died for good and only a fresh start can
+    // bring it back (VIV-192: the Linux screencast stream after a suspend).
+    // host_loop polls it about once a second, also with no viewer attached,
+    // and exits with kHostLoopCaptureLost so the GUI can restart sharing.
+    virtual bool capture_lost() { return false; }
+
     // The codec the encoder actually produces.  May differ from what the
     // caller requested if the backend had to fall back (e.g. NVENC refusing
     // H.264 and using HEVC instead).  Defaults to HEVC.
@@ -97,6 +109,13 @@ struct HostPlatform {
     // separately, so they are measured separately.  0 if unmeasured.
     virtual double last_capture_ms() const { return 0.0; }
 
+    // Encode time of the frame the last capture_and_encode() returned, in
+    // milliseconds, for platforms where that call does not do the encode
+    // itself and its wall time would mean something else (VIV-136: on Linux
+    // it only waits on the PipeWire thread's mutex).  Negative = not
+    // measured here; host_loop then uses the call's wall time as before.
+    virtual double last_encode_ms() const { return -1.0; }
+
     virtual bool capture_and_encode(uint64_t& pts_us,
                                     bool& content_changed,
                                     bool force) = 0;
@@ -118,6 +137,8 @@ struct HostPlatform {
         uint64_t       pts  = 0;
         bool           keyframe = false;
         bool           heartbeat = false;  // skip-frame from re_encode_last
+        int8_t         ltr_marked = -1;    // VIV-119, see EncodedPacket
+        uint32_t       ltr_refs   = 0;
     };
     virtual bool get_encoded_packet(EncodedPacketView& pkt) = 0;
 

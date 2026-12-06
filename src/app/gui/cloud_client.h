@@ -54,6 +54,14 @@ public:
     // DELETE /devices/{id} → deviceDeleted(id) on 204/404, deviceError otherwise.
     void deleteDevice(const QString& deviceId);
 
+    // VIV-153 Wake-on-LAN through the mesh.  reportWakeInfo() tells the cloud
+    // how this install can be woken (fire-and-forget; an older server answers
+    // 404 and nothing happens).  wakeDevice() asks the account's online
+    // devices on the target's network to wake it → wakeResult.
+    void reportWakeInfo(const QString& deviceId, const QStringList& macs,
+                        const QStringList& broadcasts);
+    void wakeDevice(const QString& deviceId);
+
     // Server-Sent Events subscription to /devices/stream.  Emits devicesChanged
     // on every "devices_changed" event, auto-reconnecting with backoff on drop.
     // Idempotent; a no-op without a token.  Call stopDeviceStream() to tear down.
@@ -89,6 +97,12 @@ signals:
     void deviceRevoked();                            // heartbeat 410 → membership revoked → sign out
     void deviceError(const QString& message);        // register/delete failure
     void devicesChanged();                           // SSE "devices_changed"
+    // VIV-153.  wakeResult: answer to wakeDevice() — ok with the number of
+    // relaying devices, or a message to show.  wakeRelayRequested: SSE "wake";
+    // the receiver sends the packets only if its own id is in `relays`.
+    void wakeResult(const QString& deviceId, bool ok, int relays, const QString& message);
+    void wakeRelayRequested(const QStringList& macs, const QStringList& broadcasts,
+                            const QStringList& relays);
 
 private:
     // wantRefresh=false is the retry for a server that predates VIV-138 and

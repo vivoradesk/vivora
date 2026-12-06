@@ -16,6 +16,7 @@
 #include <spa/utils/result.h>
 #include <spa/pod/builder.h>
 #include <spa/param/format.h>
+#include <spa/param/param.h>   // SPA_PARAM_Buffers (buffers.h in newer SPA)
 
 #include <atomic>
 #include <chrono>
@@ -91,6 +92,114 @@ void save_restore_token(const std::string& token) {
     if (f) f << token;
 }
 
+// ── Stream formats (VIV-197) ──
+//
+// DMA-BUF formats go first so the compositor prefers them: the frame then
+// stays in GPU memory and the encoder imports it, instead of the
+// compositor reading it back into shared memory for us to convert on the
+// CPU and upload again.  The shared-memory format stays in the list as the
+// fallback, and is all that is left after request_shm().
+
+constexpr uint32_t drm_fourcc(char a, char b, char c, char d) {
+    return uint32_t(uint8_t(a)) | (uint32_t(uint8_t(b)) << 8)
+         | (uint32_t(uint8_t(c)) << 16) | (uint32_t(uint8_t(d)) << 24);
+}
+
+// SPA names formats by byte order in memory, DRM by the packed 32-bit value:
+// SPA BGRx (bytes B,G,R,x) is DRM XRGB8888.  0 = not offered as DMA-BUF.
+uint32_t drm_format_for_spa(uint32_t spa_fmt) {
+    switch (spa_fmt) {
+    case SPA_VIDEO_FORMAT_BGRx: return drm_fourcc('X', 'R', '2', '4');
+    case SPA_VIDEO_FORMAT_BGRA: return drm_fourcc('A', 'R', '2', '4');
+    case SPA_VIDEO_FORMAT_RGBx: return drm_fourcc('X', 'B', '2', '4');
+    case SPA_VIDEO_FORMAT_RGBA: return drm_fourcc('A', 'B', '2', '4');
+    default:                    return 0;
+    }
+}
+
+// Layouts offered for DMA-BUF.  Linear works everywhere; the Intel X/Y
+// tilings are what i915 render targets prefer, and the Intel VAAPI driver
+// imports all three.  INVALID means "implicit layout, ask the kernel" and
+// is the only value mutter before 43 offers -- without it in the list
+// GNOME 42 never hands out a DMA-BUF.  The compositor picks one it can
+// render to.  If whatever it picked can't be imported after all, the host
+// renegotiates to shared memory, so a list that is too generous costs one
+// renegotiation, not a broken stream.
+constexpr uint64_t kModLinear      = 0;
+constexpr uint64_t kModInvalid     = 0x00ffffffffffffffULL;   // DRM_FORMAT_MOD_INVALID
+constexpr uint64_t kModI915XTiled  = (uint64_t(0x01) << 56) | 1;
+constexpr uint64_t kModI915YTiled  = (uint64_t(0x01) << 56) | 2;
+constexpr uint64_t kDmaBufModifiers[] = { kModI915YTiled, kModI915XTiled, kModLinear, kModInvalid };
+
+// Fills `out` with EnumFormat params; returns how many.
+uint32_t build_enum_formats(spa_pod_builder* b, bool with_dmabuf, const spa_pod** out) {
+    // C++ rejects taking the address of compound-literal rvalues
+    // (SPA_RECTANGLE/SPA_FRACTION expand to those), so stash them in
+    // named locals first.
+    spa_rectangle size_def  = SPA_RECTANGLE(640, 480);
+    spa_rectangle size_min  = SPA_RECTANGLE(1, 1);
+    spa_rectangle size_max  = SPA_RECTANGLE(8192, 8192);
+    spa_fraction  rate_def  = SPA_FRACTION(60, 1);
+    spa_fraction  rate_min  = SPA_FRACTION(0, 1);
+    spa_fraction  rate_max  = SPA_FRACTION(120, 1);
+
+    uint32_t n = 0;
+#ifdef SPA_POD_PROP_FLAG_DONT_FIXATE
+    if (with_dmabuf) {
+        for (uint32_t fmt : { SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
+                              SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA }) {
+            spa_pod_frame obj, choice;
+            spa_pod_builder_push_object(b, &obj, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+            spa_pod_builder_add(b,
+                SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                SPA_FORMAT_VIDEO_format, SPA_POD_Id(fmt),
+                0);
+            // The modifier property is what tells the compositor we take
+            // DMA-BUFs.  DONT_FIXATE leaves the pick to the allocating side.
+            spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier,
+                                 SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+            spa_pod_builder_push_choice(b, &choice, SPA_CHOICE_Enum, 0);
+            spa_pod_builder_long(b, static_cast<int64_t>(kDmaBufModifiers[0]));   // default
+            for (uint64_t m : kDmaBufModifiers) spa_pod_builder_long(b, static_cast<int64_t>(m));
+            spa_pod_builder_pop(b, &choice);
+            spa_pod_builder_add(b,
+                SPA_FORMAT_VIDEO_size,      SPA_POD_CHOICE_RANGE_Rectangle(&size_def, &size_min, &size_max),
+                SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&rate_def, &rate_min, &rate_max),
+                0);
+            out[n++] = static_cast<const spa_pod*>(spa_pod_builder_pop(b, &obj));
+        }
+    }
+#else
+    (void)with_dmabuf;   // headers too old for modifier negotiation
+#endif
+
+    // Shared memory.  GNOME-shell screencast typically offers BGRx / RGBx /
+    // BGRA; KDE KWin offers RGBA / NV12.  Pad the enum to cover both so we
+    // don't fail negotiation on whichever compositor is in use.
+    out[n++] = static_cast<const spa_pod*>(spa_pod_builder_add_object(b,
+        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(8,
+            SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_RGBx,
+            SPA_VIDEO_FORMAT_BGRA,
+            SPA_VIDEO_FORMAT_RGBA,
+            SPA_VIDEO_FORMAT_BGR,
+            SPA_VIDEO_FORMAT_RGB,
+            SPA_VIDEO_FORMAT_NV12),
+        SPA_FORMAT_VIDEO_size,      SPA_POD_CHOICE_RANGE_Rectangle(&size_def, &size_min, &size_max),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&rate_def, &rate_min, &rate_max)));
+    return n;
+}
+constexpr uint32_t kMaxEnumFormats = 5;
+
+bool env_forces_shm() {
+    const char* v = std::getenv("VIVORA_PW_SHM");
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
 } // namespace
 
 // ────────────────────────────────────────────────────────────────────
@@ -116,6 +225,13 @@ struct PipeWireCapture::Impl {
     PipeWireCapture::FrameCallback cb;
     // Stream geometry (filled when stream's param-changed fires).
     uint32_t neg_w = 0, neg_h = 0, neg_fmt = 0, neg_stride = 0;
+    // DMA-BUF (VIV-197).  neg_* are only touched on the PipeWire thread.
+    bool     neg_dmabuf = false;       // negotiated format carries a modifier
+    uint64_t neg_modifier = 0;
+    bool     shm_only = false;         // DMA-BUF dropped for this session
+    std::atomic<uint32_t> buffer_generation{0};
+    uint32_t logged_buffer_type = 0xffffffff;
+    spa_source* renegotiate_event = nullptr;
 
     // Portal cursor_mode for SelectSources: true → EMBEDDED (2, portal draws
     // the cursor into the frame), false → HIDDEN (1, host paints it from X11).
@@ -131,6 +247,14 @@ struct PipeWireCapture::Impl {
     bool                          new_shape_pending = false;
     uint32_t                      next_shape_id = 1;
     uint64_t                      last_shape_hash = 0;
+
+    // Stream health (VIV-192).  Written by the PipeWire thread's
+    // state_changed callback, read by the host loop.  left_streaming_ms is
+    // the steady-clock time the stream last dropped out of STREAMING after
+    // having streamed, 0 while it is streaming (or has never streamed).
+    std::atomic<bool>    streamed_once{false};
+    std::atomic<bool>    stream_failed{false};
+    std::atomic<int64_t> left_streaming_ms{0};
 
     ~Impl() {
         if (stream) {
@@ -334,11 +458,41 @@ bool extract_first_stream_node(DBusMessage* msg, uint32_t& node_id_out) {
 static void on_pw_state_changed(void* userdata, pw_stream_state old_state,
                                 pw_stream_state new_state, const char* error)
 {
-    (void)userdata; (void)old_state;
+    (void)old_state;
     log::info(TAG, "PipeWire stream state: %s%s%s",
               pw_stream_state_as_string(new_state),
               error ? " — error: " : "",
               error ? error : "");
+    // VIV-192: remember when the stream stops delivering, so the host can
+    // tell a dead screencast (suspend/resume, portal session closed) from
+    // a quiet screen.  Brief PAUSED blips during renegotiation are fine --
+    // stream_lost() only fires after a grace period.
+    auto* impl = static_cast<PipeWireCapture::Impl*>(userdata);
+    if (!impl) return;
+    if (new_state == PW_STREAM_STATE_STREAMING) {
+        impl->streamed_once.store(true, std::memory_order_release);
+        impl->left_streaming_ms.store(0, std::memory_order_release);
+        return;
+    }
+    if (new_state == PW_STREAM_STATE_ERROR) {
+        impl->stream_failed.store(true, std::memory_order_release);
+    }
+    if (impl->streamed_once.load(std::memory_order_acquire)
+        && impl->left_streaming_ms.load(std::memory_order_acquire) == 0) {
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        impl->left_streaming_ms.store(now > 0 ? now : 1, std::memory_order_release);
+    }
+}
+
+bool PipeWireCapture::stream_lost(int grace_ms) const {
+    if (!impl_) return false;
+    if (impl_->stream_failed.load(std::memory_order_acquire)) return true;
+    const int64_t left = impl_->left_streaming_ms.load(std::memory_order_acquire);
+    if (left == 0) return false;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now - left >= grace_ms;
 }
 
 static void on_pw_param_changed(void* userdata, uint32_t id, const struct spa_pod* param)
@@ -358,9 +512,53 @@ static void on_pw_param_changed(void* userdata, uint32_t id, const struct spa_po
     impl->neg_h      = info.info.raw.size.height;
     impl->neg_fmt    = info.info.raw.format;
 
-    log::info(TAG, "Negotiated format: %ux%u fmt=%s",
+    // A modifier in the format means the compositor agreed to DMA-BUF.
+    const spa_pod_prop* mod_prop = spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier);
+    impl->neg_dmabuf   = mod_prop != nullptr;
+    impl->neg_modifier = info.info.raw.modifier;
+
+    log::info(TAG, "Negotiated format: %ux%u fmt=%s via %s",
               impl->neg_w, impl->neg_h,
-              spa_debug_type_find_short_name(spa_type_video_format, impl->neg_fmt));
+              spa_debug_type_find_short_name(spa_type_video_format, impl->neg_fmt),
+              impl->neg_dmabuf ? "DMA-BUF" : "shared memory");
+    if (impl->neg_dmabuf) {
+        log::info(TAG, "DMA-BUF modifier 0x%016llx",
+                  static_cast<unsigned long long>(impl->neg_modifier));
+    }
+
+    // Tell the stream which buffer memory we take for this format.
+    uint8_t buf[256];
+    spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    const int types = impl->neg_dmabuf
+        ? (1 << SPA_DATA_DmaBuf)
+        : ((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
+    const spa_pod* bp = static_cast<const spa_pod*>(spa_pod_builder_add_object(&b,
+        SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(types)));
+    pw_stream_update_params(impl->stream, &bp, 1);
+}
+
+// Buffers come and go with each renegotiation, and their fds get reused;
+// the encoder caches imports per fd, so it has to know.
+static void on_pw_buffers_changed(void* userdata, pw_buffer* /*buffer*/)
+{
+    auto* impl = static_cast<PipeWireCapture::Impl*>(userdata);
+    impl->buffer_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Runs on the PipeWire thread, outside any stream callback, after
+// request_shm() signalled it.
+static void on_renegotiate_shm(void* userdata, uint64_t /*count*/)
+{
+    auto* impl = static_cast<PipeWireCapture::Impl*>(userdata);
+    if (impl->shm_only || !impl->stream) return;
+    impl->shm_only = true;
+    uint8_t buffer[2048];
+    spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const spa_pod* params[kMaxEnumFormats];
+    const uint32_t n = build_enum_formats(&b, /*with_dmabuf=*/false, params);
+    log::info(TAG, "Renegotiating the screencast to shared memory");
+    pw_stream_update_params(impl->stream, params, n);
 }
 
 static void on_pw_process(void* userdata)
@@ -380,8 +578,31 @@ static void on_pw_process(void* userdata)
 
     if (sb->n_datas > 0) {
         const spa_data& d = sb->datas[0];
-        if (d.type == SPA_DATA_DmaBuf) {
-            f.dmabuf_fd = static_cast<int>(d.fd);
+        // Which memory the compositor actually hands out, once per
+        // negotiation -- the format alone doesn't say (VIV-197).
+        if (impl->logged_buffer_type != impl->buffer_generation.load(std::memory_order_relaxed)) {
+            impl->logged_buffer_type = impl->buffer_generation.load(std::memory_order_relaxed);
+            log::info(TAG, "Frames arrive as %s (%u data block(s))",
+                      d.type == SPA_DATA_DmaBuf ? "DMA-BUF"
+                      : d.type == SPA_DATA_MemFd ? "memfd"
+                      : d.type == SPA_DATA_MemPtr ? "memptr" : "other",
+                      sb->n_datas);
+        }
+        // A corrupted chunk carries no usable picture; an empty one is a
+        // cursor-only update.  Either way there is nothing to encode, but
+        // the cursor metadata below is still worth reading.
+        const bool usable = d.chunk && d.chunk->size > 0
+                         && !(d.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED);
+        if (!usable) {
+            // leave f empty
+        } else if (d.type == SPA_DATA_DmaBuf) {
+            f.dmabuf_fd  = static_cast<int>(d.fd);
+            f.offset     = d.chunk->offset;
+            f.stride     = static_cast<uint32_t>(d.chunk->stride);
+            f.size       = d.chunk->size;
+            f.modifier   = impl->neg_modifier;
+            f.drm_format = drm_format_for_spa(impl->neg_fmt);
+            f.buffer_generation = impl->buffer_generation.load(std::memory_order_relaxed);
         } else if (d.type == SPA_DATA_MemPtr || d.type == SPA_DATA_MemFd) {
             f.stride = d.chunk ? d.chunk->stride : 0;
             f.data   = static_cast<const uint8_t*>(d.data);
@@ -456,8 +677,8 @@ static const pw_stream_events kStreamEvents = {
     .control_info  = nullptr,
     .io_changed    = nullptr,
     .param_changed = on_pw_param_changed,
-    .add_buffer    = nullptr,
-    .remove_buffer = nullptr,
+    .add_buffer    = on_pw_buffers_changed,
+    .remove_buffer = on_pw_buffers_changed,
     .process       = on_pw_process,
     .drained       = nullptr,
     .command       = nullptr,
@@ -736,38 +957,18 @@ bool PipeWireCapture::init(FrameCallback cb) {
     }
     pw_stream_add_listener(impl_->stream, &impl_->stream_listener, &kStreamEvents, impl_.get());
 
-    // Negotiate raw video — accept BGRA / RGBA / NV12 / RGBx as a
-    // first-cut; we'll pin to whatever VAAPI prefers in Stage 3.
-    // C++ rejects taking the address of compound-literal rvalues
-    // (SPA_RECTANGLE/SPA_FRACTION expand to those), so stash them in
-    // named locals first.
-    spa_rectangle size_def  = SPA_RECTANGLE(640, 480);
-    spa_rectangle size_min  = SPA_RECTANGLE(1, 1);
-    spa_rectangle size_max  = SPA_RECTANGLE(8192, 8192);
-    spa_fraction  rate_def  = SPA_FRACTION(60, 1);
-    spa_fraction  rate_min  = SPA_FRACTION(0, 1);
-    spa_fraction  rate_max  = SPA_FRACTION(120, 1);
+    // request_shm() may be called from the frame callback, where the
+    // stream's params can't be changed; it signals this event instead and
+    // the renegotiation runs on the PipeWire thread right after.
+    impl_->renegotiate_event = pw_loop_add_event(
+        pw_thread_loop_get_loop(impl_->loop), on_renegotiate_shm, impl_.get());
 
-    uint8_t buffer[1024];
+    impl_->shm_only = env_forces_shm();
+    if (impl_->shm_only) log::info(TAG, "VIVORA_PW_SHM set: shared-memory frames only");
+    uint8_t buffer[2048];
     spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    const spa_pod* params[2];
-    params[0] = (const spa_pod*)spa_pod_builder_add_object(&b,
-        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-        SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
-        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-        // GNOME-shell screencast typically offers BGRx / RGBx / BGRA;
-        // KDE KWin offers RGBA / NV12.  Pad the enum to cover both so
-        // we don't fail negotiation on whichever compositor is in use.
-        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(8,
-            SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
-            SPA_VIDEO_FORMAT_RGBx,
-            SPA_VIDEO_FORMAT_BGRA,
-            SPA_VIDEO_FORMAT_RGBA,
-            SPA_VIDEO_FORMAT_BGR,
-            SPA_VIDEO_FORMAT_RGB,
-            SPA_VIDEO_FORMAT_NV12),
-        SPA_FORMAT_VIDEO_size,      SPA_POD_CHOICE_RANGE_Rectangle(&size_def, &size_min, &size_max),
-        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&rate_def, &rate_min, &rate_max));
+    const spa_pod* params[kMaxEnumFormats];
+    const uint32_t n_params = build_enum_formats(&b, !impl_->shm_only, params);
 
     // SPA_META_Cursor request would go here when we re-enable METADATA
     // cursor mode (portal 1.18+).  Today we use EMBEDDED so no metadata
@@ -777,7 +978,7 @@ bool PipeWireCapture::init(FrameCallback cb) {
         impl_->pipewire_node_id,
         static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT
                                   | PW_STREAM_FLAG_MAP_BUFFERS),
-        params, 1);
+        params, n_params);
     pw_thread_loop_unlock(impl_->loop);
     if (rc < 0) {
         log::error(TAG, "pw_stream_connect failed: %s", spa_strerror(rc));
@@ -802,6 +1003,12 @@ bool PipeWireCapture::start() {
     pw_thread_loop_unlock(impl_->loop);
     log::info(TAG, "Capture thread started");
     return true;
+}
+
+void PipeWireCapture::request_shm() {
+    if (!impl_->loop || !impl_->renegotiate_event) return;
+    // Thread-safe: an eventfd write.  Repeats before it runs coalesce.
+    pw_loop_signal_event(pw_thread_loop_get_loop(impl_->loop), impl_->renegotiate_event);
 }
 
 void PipeWireCapture::stop() {

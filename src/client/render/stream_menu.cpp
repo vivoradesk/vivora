@@ -18,6 +18,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QPen>
 #include <QPixmap>
@@ -65,6 +66,19 @@ QPixmap draw_icon(int kind, QColor c, int sz = 16) {
     } else if (kind == 2) {                // power
         p.drawArc(QRectF(3, 3.5, s - 6, s - 6), 70 * 16, 320 * 16);
         p.drawLine(QPointF(s / 2, 2.2), QPointF(s / 2, s / 2));
+    } else if (kind == 3) {                // chat bubble
+        QPainterPath path;
+        path.addRoundedRect(QRectF(2, 2.5, s - 4, s - 6.5), 3, 3);
+        p.drawPath(path);
+        p.drawLine(QPointF(5, s - 4), QPointF(4.5, s - 1.2));
+        p.drawLine(QPointF(4.5, s - 1.2), QPointF(8, s - 4));
+    } else if (kind == 4) {                // upload: arrow into a tray
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2, s - 6));
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2 - 3.5, 5.5));
+        p.drawLine(QPointF(s / 2, 2), QPointF(s / 2 + 3.5, 5.5));
+        p.drawLine(QPointF(2.5, s - 5), QPointF(2.5, s - 2));
+        p.drawLine(QPointF(2.5, s - 2), QPointF(s - 2.5, s - 2));
+        p.drawLine(QPointF(s - 2.5, s - 2), QPointF(s - 2.5, s - 5));
     }
     p.end();
     return pm;
@@ -131,6 +145,8 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
         "QCheckBox::indicator { width: 16px; height: 16px; border-radius: 5px;"
         "  border: 1px solid rgba(255,255,255,0.28); background: rgba(255,255,255,0.04); }"
         "QCheckBox::indicator:checked { background: #4a8cff; border-color: #4a8cff; }"
+        "QCheckBox:disabled { color: #9aa0aa; }"
+        "QCheckBox::indicator:checked:disabled { background: #34507f; border-color: #34507f; }"
         "QPushButton { background: rgba(255,255,255,0.06); border: none;"
         "  border-radius: 9px; }"
         "QPushButton:hover { background: rgba(255,255,255,0.11); }"
@@ -225,23 +241,26 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
     // All three checkboxes share one row shape (checkbox [+ hint] + stretch)
     // so their indicators line up at the same x and the row heights — hence
     // the inter-row gaps — are identical across platforms.
-    auto add_check = [&](QCheckBox*& cb, const QString& text, const QString& hint) {
+    auto add_check = [&](QCheckBox*& cb, const QString& text,
+                         const QString& hint) -> QLabel* {
         auto* row = new QHBoxLayout();
         row->setContentsMargins(0, 0, 0, 0);
         row->setSpacing(7);
         cb = new QCheckBox(text, this);
         row->addWidget(cb, 0, Qt::AlignVCenter);
+        QLabel* h = nullptr;
         if (!hint.isEmpty()) {
-            auto* h = new QLabel(hint, this);
+            h = new QLabel(hint, this);
             h->setObjectName("hint");
             row->addWidget(h, 0, Qt::AlignVCenter);
         }
         row->addStretch(1);
         root->addLayout(row);
+        return h;
     };
     add_check(mute_check_, "Mute", QString());
     root->addSpacing(12);
-    add_check(viewonly_check_, "View only", "(don't send my input)");
+    viewonly_hint_ = add_check(viewonly_check_, "View only", "(don't send my input)");
     root->addSpacing(12);
     add_check(aspect_check_, "Keep aspect ratio", QString());
     aspect_check_->setChecked(true);
@@ -315,6 +334,17 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
                                QColor("#e6e8ec"), nullptr, /*with_soon=*/false);
     root->addWidget(monitor_btn_);
 
+    // VIV-153: text chat with the person at the host.
+    root->addSpacing(10);
+    chat_btn_ = make_button(3, "Chat with host…", kIconLight,
+                            QColor("#e6e8ec"), nullptr, false);
+    root->addWidget(chat_btn_);
+    // VIV-39: send files to the host (drag-and-drop onto the stream works too).
+    root->addSpacing(10);
+    files_btn_ = make_button(4, "Send files…", kIconLight,
+                             QColor("#e6e8ec"), nullptr, false);
+    root->addWidget(files_btn_);
+
     root->addSpacing(10);
     fullscreen_btn_ = make_button(1, "Toggle fullscreen (F11)", kIconLight,
                                   QColor("#e6e8ec"), nullptr, false);
@@ -384,6 +414,14 @@ StreamMenu::StreamMenu(QWidget* parent) : QWidget(parent) {
     });
     connect(monitor_btn_, &QPushButton::clicked, this,
             [this]() { emit monitorClicked(); });
+    connect(chat_btn_, &QPushButton::clicked, this, [this]() {
+        close_menu();
+        if (actions_.open_chat) actions_.open_chat();
+    });
+    connect(files_btn_, &QPushButton::clicked, this, [this]() {
+        close_menu();
+        if (actions_.send_files) actions_.send_files();
+    });
     connect(fullscreen_btn_, &QPushButton::clicked, this,
             [this]() { emit fullscreenToggled(); });
     connect(disconnect_btn_, &QPushButton::clicked, this, [this]() {
@@ -444,6 +482,26 @@ void StreamMenu::set_info(const MenuInfo& info) {
         latency_value_->setText("—");
         display_value_->setText("—");
         decoder_value_->setText("—");
+    }
+
+    // VIV-153: a view-only session that was asked for at connect, or one the
+    // host granted without control, can't be switched off from here.
+    if (info.view_only != view_only_state_) {
+        view_only_state_ = info.view_only;
+        const bool fixed = info.view_only == VIEW_ONLY_REQUESTED
+                        || info.view_only == VIEW_ONLY_BY_HOST;
+        suppress_signals_ = true;
+        if (fixed) viewonly_check_->setChecked(true);
+        else       viewonly_check_->setChecked(info.view_only == VIEW_ONLY_LOCAL);
+        suppress_signals_ = false;
+        viewonly_check_->setEnabled(!fixed);
+        if (viewonly_hint_) {
+            viewonly_hint_->setText(
+                info.view_only == VIEW_ONLY_BY_HOST   ? QStringLiteral("(the host didn't allow control)")
+              : info.view_only == VIEW_ONLY_REQUESTED ? QStringLiteral("(you connected view-only)")
+                                                      : QStringLiteral("(don't send my input)"));
+        }
+        adjustSize();
     }
 
     const uint32_t s = info.session_seconds;

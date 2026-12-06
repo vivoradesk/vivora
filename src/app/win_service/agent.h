@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: 2026 Andrii Myronov
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+#pragma once
+
+#ifdef VIVORA_WINDOWS
+
+#include "app/win_service/agent_link.h"
+#include "app/win_service/desktop_follower.h"
+#include "host/session/host_approval_gate.h"
+
+#include <atomic>
+#include <memory>
+#include <string>
+#include <thread>
+
+namespace vivora { struct HostLoopConfig; }
+
+namespace vivora::win {
+
+// What turns an ordinary --host run into the service's agent (VIV-150).
+// Lives for the whole run; see service.h for the overall picture.
+class AgentContext {
+public:
+    AgentContext() = default;
+    ~AgentContext();
+    AgentContext(const AgentContext&) = delete;
+    AgentContext& operator=(const AgentContext&) = delete;
+
+    // Before the platform is built: log to ProgramData, verify the machine
+    // identity has not been planted, attach to the input desktop (DXGI
+    // duplication fails on any other one), and start watching for the
+    // service's stop event. False means do not start hosting.
+    bool begin();
+
+    // Point the host loop at the machine identity, the trusted-peers-only
+    // approval policy, the stop flag and the per-tick desktop sync.
+    void apply(HostLoopConfig& cfg);
+
+private:
+    void decide(uint64_t key, const std::string& pubkey_hex, const std::string& ip_port);
+
+    DesktopFollower follower_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> watcher_done_{false};
+    std::thread watcher_;
+    std::shared_ptr<host::HostApprovalGate> gate_;
+    std::string identity_path_;
+    uint64_t last_sync_ms_ = 0;
+    // VIV-152: servers from machine policy (kept here: the loop config only
+    // holds pointers), and the access_psk watch that makes a password changed
+    // with --set-access-password --machine apply without a restart.
+    std::string rendezvous_;
+    std::string relay_;
+    std::string psk_path_;
+    uint64_t psk_stamp_ = 0;
+    uint64_t last_psk_check_ms_ = 0;
+    std::atomic<bool> psk_reload_{false};
+
+    // VIV-195: chat and file transfers reach the signed-in user's window
+    // through link_; their files go to that user's Downloads, and nowhere
+    // while nobody is signed in.  Re-checked every few seconds, because a
+    // sign-in or sign-out happens inside our session without restarting us.
+    void follow_user();
+    std::shared_ptr<ChatBridge> chat_;
+    std::shared_ptr<FileBridge> files_;
+    std::atomic<int>            viewers_{0};
+    std::unique_ptr<AgentLink>  link_;
+    std::wstring                user_sid_;
+    bool                        user_known_ = false;
+    uint64_t                    last_user_check_ms_ = 0;
+};
+
+} // namespace vivora::win
+
+#endif // VIVORA_WINDOWS

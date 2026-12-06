@@ -42,6 +42,7 @@ public:
         PeerCodeRole,
         HostRole,
         PubkeyRole,
+        WakeableRole,   // VIV-153: has reported how to wake it
     };
 
     explicit DeviceMeshModel(QObject* parent = nullptr);
@@ -93,6 +94,7 @@ private:
         QString pubkey;
         QString peerCode;
         bool    online  = false;
+        bool    wakeable = false;   // VIV-153
         bool    current = false;
         bool    warned  = false;   // key_changed
         QString seen;              // pre-humanised for display

@@ -3,13 +3,17 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
+#include "app/file_bridge.h"
 #include "app/gui/address_book.h"
 #include "app/gui/announcements_client.h"
 #include "app/gui/cloud_client.h"
 #include "app/gui/device_mesh_model.h"
+#include "app/gui/machine_install.h"
 #include "app/gui/polls_client.h"
 #include "app/gui/settings.h"
+#include "app/gui/crash_reporting.h"
 #include "app/gui/update_checker.h"
 #include "host/session/host_approval_gate.h"
 
@@ -20,6 +24,8 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <QVariantList>
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -30,6 +36,7 @@ class HostWorker;
 class NetworkChangeWatcher;
 class ViewSession;
 class ClipboardSync;
+class ServiceLink;
 
 // Top-level QML bridge.  Owns the Settings, AddressBook, Tray and (in
 // Phase A.1) the actual host / view session workers.  Exposed to QML as
@@ -65,13 +72,31 @@ class AppController : public QObject {
     Q_PROPERTY(bool    sharing       READ sharing       NOTIFY sharingChanged)
     Q_PROPERTY(int     clientCount   READ clientCount   NOTIFY clientCountChanged)
     Q_PROPERTY(QString myPeerCode    READ myPeerCode    NOTIFY identityChanged)
+    // VIV-152: the Vivora service hosts this machine (machine-wide install),
+    // so this app does not share on its own; machinePeerCode is the code
+    // viewers use to reach it ("" until the service has run once).
+    Q_PROPERTY(bool    machineService  READ machineService  CONSTANT)
+    Q_PROPERTY(QString machinePeerCode READ machinePeerCode NOTIFY machinePeerCodeChanged)
+    // VIV-195: this window is talking to the service, so chat and files with
+    // the service's viewers work from here (clientCount is theirs then).
+    Q_PROPERTY(bool    serviceLinked   READ serviceLinked   NOTIFY serviceLinkedChanged)
     Q_PROPERTY(QString myPubkeyHex   READ myPubkeyHex   NOTIFY identityChanged)
     // VIV-23: this device's key fingerprint (canonical short form) —
     // read-only, shown in Settings for out-of-band comparison.
     Q_PROPERTY(QString myFingerprint READ myFingerprint NOTIFY identityChanged)
+    // VIV-151 unattended access: a password is set for this host.
+    Q_PROPERTY(bool    accessPasswordSet READ accessPasswordSet NOTIFY accessPasswordChanged)
+    // True while a new password is being stretched (a few hundred ms).
+    Q_PROPERTY(bool    accessPasswordBusy READ accessPasswordBusy NOTIFY accessPasswordChanged)
+    // Viewers that came in with the access password, nobody having approved
+    // them: [{ key, name, since, until, active }].  Main.qml shows a banner;
+    // a live row cannot be dismissed, an ended one can.
+    Q_PROPERTY(QVariantList passwordSessions READ passwordSessions NOTIFY passwordSessionsChanged)
     Q_PROPERTY(int     activeViews   READ activeViews   NOTIFY activeViewsChanged)
     Q_PROPERTY(vivora::gui::Settings* settings    READ settings    CONSTANT)
     Q_PROPERTY(vivora::gui::AddressBook* peers    READ peers       CONSTANT)
+    // VIV-155 opt-in crash reporting: owned by run_gui, set before QML loads.
+    Q_PROPERTY(vivora::gui::CrashReporting* crash READ crash       CONSTANT)
     // License status (VIV-29) — verified offline against the embedded
     // Vivora public key.  licensePro gates the "Pro" badge + commercial use
     // (managed relay); licenseTier / licenseExpiry drive Settings → About.
@@ -127,11 +152,16 @@ public:
     bool    sharing() const     { return sharing_; }
     int     clientCount() const { return clientCount_; }
     QString myPeerCode() const  { return myPeerCode_; }
+    bool    machineService() const  { return machineService_; }
+    QString machinePeerCode() const { return machinePeerCode_; }
+    bool    serviceLinked() const;
     QString myPubkeyHex() const { return myPubkeyHex_; }
     QString myFingerprint() const { return myFingerprint_; }
     int     activeViews() const { return activeViews_; }
     Settings*    settings() const { return settings_.get(); }
     AddressBook* peers()    const { return peers_.get(); }
+    CrashReporting* crash() const { return crash_; }
+    void setCrashReporting(CrashReporting* c) { crash_ = c; }
 
     bool    licenseValid() const  { return licenseValid_; }
     bool    licensePro()   const  { return licensePro_; }
@@ -178,8 +208,19 @@ public:
 public slots:
     void startSharing();
     void stopSharing();
+    // viewOnly (VIV-153) asks the host for a session without input or
+    // clipboard; QML passes it from the "Connect view-only" menu item.
     void connectToPeer(const QString& peerCodeOrHex,
-                       const QString& accountPubkeyHex = QString());
+                       const QString& accountPubkeyHex = QString(),
+                       bool viewOnly = false,
+                       const QString& accessPassword = QString());
+    // VIV-151: dial with the host's unattended-access password.  A wrong or
+    // locked-out password comes back as passwordRequired().
+    // VIV-196: a session to the same peer still waiting for approval is
+    // replaced by the password one.
+    Q_INVOKABLE void connectWithPassword(const QString& peerCodeOrHex,
+                                         const QString& password,
+                                         bool viewOnly = false);
     // VIV-52: connect to one of our own account devices.  Pre-pins the
     // device's known mesh key (when it's a current active member) so the
     // viewer skips the first-connect TOFU dialog, then dials its peer code.
@@ -209,9 +250,42 @@ public slots:
                                        bool fileTransfer = false);
     Q_INVOKABLE void rejectConnection(const QString& key);
 
+    // VIV-153 text chat with connected viewers.  Goes to every approved
+    // viewer; returns false when nobody is connected to receive it.
+    Q_INVOKABLE bool sendHostChat(const QString& text);
+
+    // VIV-153 Wake-on-LAN for an offline account device, relayed by another
+    // of the account's devices that is online on its network.  The outcome
+    // arrives as a toast.
+    Q_INVOKABLE void wakeDevice(const QString& deviceId, const QString& deviceName);
+    // VIV-39 file transfer with connected viewers.  pickAndSendFiles() opens
+    // a file picker and offers the files to every approved viewer;
+    // cancelHostFile() stops one transfer; showFileInFolder() opens the
+    // folder a received file landed in.  Progress arrives as hostFileEvent.
+    Q_INVOKABLE void pickAndSendFiles();
+    Q_INVOKABLE void cancelHostFile(const QString& clientKey, int id, bool incoming);
+    Q_INVOKABLE void showFileInFolder(const QString& path);
+    Q_INVOKABLE QString fileReceiveDir() const;
+
     // Force an immediate rendezvous re-registration.  QML calls this
     // from the Refresh button in the sharing card.
     Q_INVOKABLE void refreshRendezvous();
+
+    // VIV-151: set (or replace) / remove this host's unattended-access
+    // password.  set returns false at once for a too-short password; the
+    // rest happens off the GUI thread and ends in accessPasswordChanged
+    // plus a toast.
+    Q_INVOKABLE bool setAccessPassword(const QString& password);
+    Q_INVOKABLE void clearAccessPassword();
+    Q_INVOKABLE int  minAccessPasswordLength() const;
+    // Drop a viewer that came in with the password (`key` from
+    // passwordSessions) and take back its remembered trust.
+    Q_INVOKABLE void disconnectPasswordSession(const QString& key);
+    // Remove an ended row from passwordSessions.
+    Q_INVOKABLE void dismissPasswordSession(const QString& key);
+    QVariantList passwordSessions() const;
+    bool accessPasswordSet() const  { return accessPasswordSet_; }
+    bool accessPasswordBusy() const { return accessPasswordBusy_; }
 
     // VIV-23 TOFU trust prompt resolution — QML calls this from the
     // TrustPromptDialog buttons.  trust=true pins (or replaces) the peer's
@@ -238,7 +312,11 @@ public slots:
     // VIV-31 account actions (call the vivora-cloud API).
     Q_INVOKABLE void signUp(const QString& email, const QString& password);
     Q_INVOKABLE void logIn(const QString& email, const QString& password);
-    Q_INVOKABLE void logOut();
+    // leaveAccount: also remove this device from the account, so the other
+    // devices stop treating it as their own (and stop skipping the approval
+    // prompt for it).  The Sign out button leaves; the automatic sign-outs
+    // after this device was removed elsewhere pass false (VIV-182).
+    Q_INVOKABLE void logOut(bool leaveAccount = true);
     // Re-pull the license from the cloud for the signed-in account.
     Q_INVOKABLE void refreshLicenseFromCloud();
     // Open the Pro checkout page (website) in the browser, passing the
@@ -256,12 +334,27 @@ public slots:
     Q_INVOKABLE void dismissPoll();
 
 signals:
+    void machinePeerCodeChanged();
+    void serviceLinkedChanged();
     // Transient, in-window message.  main.qml turns this into the same toast
     // the copy/rename actions use.  Anything a user needs to READ has to come
     // through here rather than a tray balloon: on Linux the tray may be absent
     // entirely, and QSystemTrayIcon::supportsMessages() is false on plenty of
     // desktops that do have one, so balloons get silently dropped.
     void toastRequested(const QString& message);
+    void passwordSessionsChanged();
+    // VIV-151 unattended-access password state changed.
+    void accessPasswordChanged();
+    // VIV-151: dialling `peer` needs a (different) password.  `message` says
+    // why ("Wrong password", locked out, VIV-196: "needs its access
+    // password") and is empty for a first ask.  viewOnly: what the user had
+    // asked for, kept for the retry.
+    void passwordRequired(const QString& peer, const QString& message, bool viewOnly);
+    // VIV-196: a connect to `peer` waits for the person there to accept, and
+    // that host also takes its access password: offer to enter it.  Ended
+    // once the session was accepted, superseded or gone.
+    void passwordOffered(const QString& peer, bool viewOnly);
+    void passwordOfferEnded(const QString& peer);
     // A connection failed in the one way the Vivora-operated relay would have
     // fixed -- the peer was found, the direct path did not come up -- and the
     // relay was skipped for want of a Pro licence.  QML turns this into an
@@ -270,6 +363,12 @@ signals:
     void proRelayWouldHelp(const QString& peer);
     void sharingChanged();
     void clientCountChanged();
+    // VIV-153: a viewer sent a chat message.  `from` is its device name.
+    void hostChatReceived(const QString& from, const QString& text);
+    // VIV-39: one transfer changed.  `t` has key (client key), id, incoming,
+    // from, name, size, done, state ("offered"|"started"|"progress"|
+    // "completed"|"failed"|"cancelled"), path, error.
+    void hostFileEvent(const QVariantMap& t);
     void identityChanged();
     void activeViewsChanged();
     // Open the settings dialog.  Connected to QML which loads
@@ -308,7 +407,11 @@ signals:
                                      QString ipPort,
                                      bool    recognized,
                                      int     seenCount,
-                                     QString deviceName);
+                                     QString deviceName,
+                                     bool    viewOnlyRequested);
+    // The viewer behind a pending prompt is gone -- it left, timed out, or
+    // came back with the access password (VIV-196).  QML drops the prompt.
+    void connectionApprovalWithdrawn(QString key);
     // VIV-23: outgoing connect paused on a TOFU trust question.  QML shows
     // TrustPromptDialog; mismatch=false is the friendly first-connect
     // variant, mismatch=true is the red key-changed (possible MITM) one.
@@ -322,6 +425,8 @@ private:
     void loadIdentity();        // populates myPeerCode_ + myPubkeyHex_
 
     std::unique_ptr<Settings>    settings_;
+    bool    machineService_ = false;   // VIV-152
+    QString machinePeerCode_;
     std::unique_ptr<AddressBook> peers_;
     std::unique_ptr<HostWorker>  hostWorker_;
     // VIV-57: OS network-change events (reachability / transport / mac
@@ -332,19 +437,64 @@ private:
     // state and the callback we wire to bounce notifications back into
     // the GUI thread (where QML can show the approval dialog).
     std::shared_ptr<vivora::host::HostApprovalGate> approvalGate_;
+    // VIV-151: live password logins, by approval-gate key.
+    struct PasswordSession {
+        quint64 id = 0;        // stable handle for QML
+        quint64 gateKey = 0;   // HostApprovalGate address key
+        QString name, pubkey, since, until;
+        bool    active = false;
+    };
+    QList<PasswordSession> passwordSessions_;
+    quint64 passwordSessionSeq_ = 0;
+    void trimEndedPasswordSessions();
     // VIV-22 clipboard sync while sharing.  The bridge is shared with the
     // host worker thread (via HostWorkerConfig); the ClipboardSync QObject
     // lives on the GUI thread and owns the QClipboard wiring.  Both exist
     // only while sharing_ is true.
     std::shared_ptr<vivora::ClipboardBridge> hostClipboardBridge_;
+    // VIV-153 chat with viewers while sharing; drained by pollTimer_.
+    std::shared_ptr<vivora::ChatBridge>      hostChatBridge_;
+    // VIV-153: last wake info sent to the cloud, so it is re-sent only on change.
+    QString lastWakeInfo_;
+    void reportWakeInfo(bool force);
+    QHash<QString, QString> wakeNames_;   // deviceId -> name, for the result toast
+    // VIV-39 file transfer while sharing; drained by pollTimer_.
+    std::shared_ptr<vivora::FileBridge>      hostFileBridge_;
     std::unique_ptr<ClipboardSync>           hostClipboardSync_;
+    // VIV-195: with the service hosting, its viewers' chat and files come
+    // through here instead of the two bridges above.
+    std::unique_ptr<ServiceLink>             serviceLink_;
+    void deliverHostChat(const QString& from, const QString& text);
+    void deliverHostFileEvent(const vivora::host::HostFileEvent& he);
+
+    // VIV-192: sharing restarts itself when screen capture dies under it
+    // (the Linux screencast after a suspend).  restartPending_ is armed by
+    // captureLost (or a failed automatic start) and consumed by stopped();
+    // a user Pause/Stop disarms it.  autoRestarts_ caps the attempts per
+    // user-started share so a capture that dies every time cannot loop.
+    bool restartPending_  = false;
+    bool autoRestarting_  = false;
+    int  autoRestarts_    = 0;
+    int  restartDelayMs_  = 2000;
+    std::chrono::steady_clock::time_point lastAutoRestart_{};
+    void scheduleSharingRestart();
     // Pending approval prompts: key -> (pubkeyHex, peerCode).  Lets
     // approveConnection() record/pin the viewer in the address book once
     // the user decides (VIV-61).  Cleared on approve/reject.
     QHash<QString, QPair<QString, QString>> pendingApprovals_;
+    // VIV-151 access password state (mirrors the access_psk file).
+    bool accessPasswordSet_  = false;
+    bool accessPasswordBusy_ = false;
+    void refreshAccessPasswordState();
+    // VIV-184: end of a service-password change made through the elevated
+    // helper: clear the busy flag, re-read the state, toast the outcome.
+    void finishMachinePasswordChange(machine_install::ElevatedResult r, bool set);
     // One ViewSession per "Connect to peer" click.  Owned here so the
     // stream window survives even when QML drops its reference.
     std::vector<std::unique_ptr<ViewSession>> viewSessions_;
+    // VIV-196: sessions waiting for approval at a host that also takes its
+    // password, by the peer they dialled.
+    QHash<QString, ViewSession*>              offeredViews_;
     Tray*                        tray_ = nullptr;
 
     // Polls hostWorker_'s atomic counters into Q_PROPERTYs.  Cheap
@@ -353,6 +503,8 @@ private:
     QTimer  pollTimer_;
 
     bool    trayAvailable_ = true;
+
+    CrashReporting* crash_ = nullptr;   // not owned
     bool    sharing_     = false;
     int     clientCount_ = 0;
     int     activeViews_ = 0;
@@ -366,6 +518,7 @@ private:
     QString trustDial_;
     QString trustCode_;
     QString trustNewHex_;
+    bool    trustViewOnly_ = false;   // VIV-153: re-dial view-only too
 
     // VIV-29 license status (verified offline).
     bool    licenseValid_ = false;
@@ -400,6 +553,9 @@ private:
     // initial pre-register /devices/me fetch (which cannot yet contain our own
     // row) does not mistake a normal login for a removal.  Reset on logOut().
     bool    meshRegistered_ = false;
+    // VIV-178: startDeviceMesh deferred registering until the device list
+    // arrives, so the hostname cannot overwrite a name the account holds.
+    bool    meshRegisterAfterFetch_ = false;
     void    wireDeviceMesh();
     void    startDeviceMesh();     // register + heartbeat + stream + first fetch
     void    stopDeviceMesh();      // on sign-out

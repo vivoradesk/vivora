@@ -16,6 +16,16 @@ target_link_libraries(scancode_test PRIVATE vivora_common)
 target_include_directories(scancode_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME scancode_test COMMAND scancode_test)
 
+# Input State report (VIV-97), header-only protocol.
+add_executable(input_state_test input_state_test.cpp)
+target_include_directories(input_state_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME input_state_test COMMAND input_state_test)
+
+# LAN candidate ranking (VIV-102), header-only.
+add_executable(lan_rank_test lan_rank_test.cpp)
+target_include_directories(lan_rank_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME lan_rank_test COMMAND lan_rank_test)
+
 add_executable(log_test log_test.cpp)
 target_link_libraries(log_test PRIVATE vivora_common)
 target_include_directories(log_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -31,11 +41,39 @@ target_link_libraries(fec_test PRIVATE vivora_common)
 target_include_directories(fec_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME fec_test COMMAND fec_test)
 
+# H.264 SPS no-reorder rewrite (VIV-190).
+add_executable(h264_sps_test h264_sps_test.cpp)
+target_link_libraries(h264_sps_test PRIVATE vivora_common)
+target_include_directories(h264_sps_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME h264_sps_test COMMAND h264_sps_test)
+
 # Disconnect control packet + reason enum (VIV-52).
 add_executable(disconnect_test disconnect_test.cpp)
 target_link_libraries(disconnect_test PRIVATE vivora_common)
 target_include_directories(disconnect_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME disconnect_test COMMAND disconnect_test)
+
+# Wake-on-LAN magic packet + MAC parsing (VIV-153).
+add_executable(wake_on_lan_test wake_on_lan_test.cpp)
+target_link_libraries(wake_on_lan_test PRIVATE vivora_common)
+target_include_directories(wake_on_lan_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME wake_on_lan_test COMMAND wake_on_lan_test)
+
+# Text chat channel: ack, resend, dedup (VIV-153).
+add_executable(chat_channel_test chat_channel_test.cpp)
+target_link_libraries(chat_channel_test PRIVATE vivora_common)
+target_include_directories(chat_channel_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME chat_channel_test COMMAND chat_channel_test)
+# File transfer engine over a simulated lossy link (VIV-39).
+add_executable(file_transfer_test file_transfer_test.cpp)
+target_link_libraries(file_transfer_test PRIVATE vivora_common)
+target_include_directories(file_transfer_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME file_transfer_test COMMAND file_transfer_test)
+
+# Service <-> window pipe protocol (VIV-195), header-only.
+add_executable(service_link_protocol_test service_link_protocol_test.cpp)
+target_include_directories(service_link_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME service_link_protocol_test COMMAND service_link_protocol_test)
 
 # Monitor-selection wire messages (VIV-50) — header-only protocol structs.
 add_executable(monitor_info_test monitor_info_test.cpp)
@@ -81,6 +119,16 @@ add_executable(noise_test noise_test.cpp)
 target_link_libraries(noise_test PRIVATE vivora_common)
 target_include_directories(noise_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME noise_test COMMAND noise_test)
+
+add_executable(access_password_test access_password_test.cpp)
+target_link_libraries(access_password_test PRIVATE vivora_common)
+target_include_directories(access_password_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME access_password_test COMMAND access_password_test)
+
+add_executable(policy_test policy_test.cpp)
+target_link_libraries(policy_test PRIVATE vivora_common)
+target_include_directories(policy_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME policy_test COMMAND policy_test)
 
 # Lock-free pipeline primitives (VIV-81): header-only, so the test only needs
 # a threading library.  Threads::Threads keeps it correct on Linux/macOS too.
@@ -160,6 +208,8 @@ if(WIN32)
         ${WIN_ENCODER_INCLUDES}
     )
     add_test(NAME transport_test COMMAND transport_test)
+    # 77 = the desktop gave no frames (locked/RDP session): skipped, not failed (VIV-105).
+    set_tests_properties(transport_test PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(decode_test
         decode_test.cpp
@@ -169,3 +219,11 @@ if(WIN32)
     target_include_directories(decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
     add_test(NAME decode_test COMMAND decode_test)
 endif()
+
+# Long-term-reference loss recovery bookkeeping, host and viewer (VIV-119).
+add_executable(ltr_test ltr_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/host/session/ltr_scheduler.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/net/ltr_receiver.cpp)
+target_link_libraries(ltr_test PRIVATE vivora_common)
+target_include_directories(ltr_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME ltr_test COMMAND ltr_test)

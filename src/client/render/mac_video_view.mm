@@ -74,6 +74,10 @@ namespace vivora { struct MacVideoViewImpl; }
     // Every key the host currently believes is held, so it can be released
     // when the menu takes over and stops us forwarding the real keyUp.
     std::set<uint16_t> pressedKeys;
+    // View-only (VIV-153): no input goes to the host, so the local cursor
+    // stays visible and free.  The host's pointer is still drawn by
+    // cursorLayer, so the user sees where it is on the remote screen.
+    BOOL viewOnly;
 }
 @property (nonatomic, strong) AVSampleBufferDisplayLayer* videoLayer;
 @property (nonatomic, strong) CALayer* cursorLayer;
@@ -82,6 +86,7 @@ namespace vivora { struct MacVideoViewImpl; }
 @property (nonatomic, strong) CATextLayer* statusLayer;
 - (void)setKeepAspect:(BOOL)keep;
 - (void)setMenuOpen:(BOOL)open;
+- (void)setViewOnly:(BOOL)on;
 - (BOOL)menuSuppressingInput;
 - (BOOL)dismissMenuIfOpen;
 - (void)enterRelativeMode;
@@ -205,6 +210,21 @@ static void normalize_mouse(MacVideoViewImpl* impl, double px, double py,
     }
 }
 
+- (void)setViewOnly:(BOOL)on {
+    if (viewOnly == on) return;
+    viewOnly = on;
+    if (on) {
+        [self exitRelativeMode];
+        [NSCursor unhide];
+        return;
+    }
+    // Control is back: hide the local cursor again if it is over the stream,
+    // as mouseEntered would have.
+    if (menuOpen || !self.window) return;
+    NSPoint p = [self convertPoint:[self.window mouseLocationOutsideOfEventStream] fromView:nil];
+    if (NSPointInRect(p, self.bounds)) [NSCursor hide];
+}
+
 // True while the menu is open or within the brief post-close guard window.
 - (BOOL)menuSuppressingInput {
     return menuOpen || CACurrentMediaTime() < ignoreMouseUntil;
@@ -312,7 +332,7 @@ static void normalize_mouse(MacVideoViewImpl* impl, double px, double py,
 }
 
 - (void)enterRelativeMode {
-    if (relativeMode) return;
+    if (relativeMode || viewOnly) return;
     relativeMode = YES;
     // Decouple OS cursor from physical motion — trackpad/mouse events still
     // carry raw deltas on NSEvent.deltaX/deltaY, but the Mac cursor stops
@@ -337,7 +357,7 @@ static void normalize_mouse(MacVideoViewImpl* impl, double px, double py,
 
 // Hide native Mac cursor while over the stream — host-side cursor is
 // drawn into the video via cursorLayer, so we'd otherwise see two.
-- (void)mouseEntered:(NSEvent*)event { (void)event; if (![self menuSuppressingInput]) [NSCursor hide]; }
+- (void)mouseEntered:(NSEvent*)event { (void)event; if (!viewOnly && ![self menuSuppressingInput]) [NSCursor hide]; }
 - (void)mouseExited:(NSEvent*)event  { (void)event; [NSCursor unhide]; }
 
 - (void)sendMouseButton:(vivora::protocol::MouseButton)btn pressed:(BOOL)down {
@@ -914,6 +934,7 @@ void MacVideoView::update_stats(const StatsView& stats) {
     auto* impl = static_cast<MacVideoViewImpl*>(impl_);
     if (!impl || !impl->view) return;
     @autoreleasepool {
+        [impl->view setViewOnly:(stats.view_only != 0 ? YES : NO)];
         // view_loop doesn't know HDR-ness — use the flag detected from the
         // active CMVideoFormatDescription's transfer function.
         const bool hdr = impl->is_hdr.load();

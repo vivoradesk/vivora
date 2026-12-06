@@ -19,6 +19,8 @@ ColumnLayout {
     // Instantiated here so this surface is fully self-contained; SettingsDialog
     // makes its own instance.  Both read the same env-driven variant.
     property DeviceMockModel mock: DeviceMockModel {}
+    // Passed to the ProGate: a shorter pitch for short screens.
+    property bool compact: false
 
     signal connectRequested(string peerCode, string pubkey, string devName)
     signal copyPeerCode(string code, string devName)
@@ -191,6 +193,7 @@ ColumnLayout {
     // Free → Pro gate
     ProGate {
         visible: block.isFree
+        compact: block.compact
         Layout.fillWidth: true
         pal: block.pal
         onUpgradeRequested: block.upgradeRequested()
@@ -298,6 +301,7 @@ ColumnLayout {
             warned: model.warned
             seen: model.seen
             peerCode: model.peerCode
+            wakeable: !!model.wakeable
 
             onConnectRequested: (id, name) => block.connectRequested(model.peerCode, model.pubkey, name)
             onRenameCommitted:  (id, name) => block.mock.renameMain(id, name)
@@ -310,6 +314,11 @@ ColumnLayout {
                 removeConfirm.open()
             }
             onVerifyRequested:  (id, name) => block.notify("Verifying " + name + "…")
+            // VIV-153: the result comes back as a toast from the C++ side.
+            onWakeRequested:    (id, name) => {
+                if (typeof App !== "undefined" && App.accountLoggedIn) App.wakeDevice(id, name)
+                else block.notify("Waking " + name + "…")
+            }
         }
     }
 

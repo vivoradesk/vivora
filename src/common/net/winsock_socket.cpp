@@ -4,6 +4,7 @@
 #ifdef VIVORA_WINDOWS
 
 #include "common/net/winsock_socket.h"
+#include "common/net/lan_rank.h"
 #include "common/utils/log.h"
 
 #include <iphlpapi.h>
@@ -76,26 +77,31 @@ SocketAddr resolve_host(const char* host, uint16_t port) {
 
 std::vector<uint32_t> enumerate_local_ipv4(size_t max_count) {
     std::vector<uint32_t> out;
+    std::vector<LanAddress> all;
     ULONG buflen = 16 * 1024;
     std::vector<BYTE> buf(buflen);
     PIP_ADAPTER_ADDRESSES list = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
-    DWORD rc = GetAdaptersAddresses(AF_INET,
-        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-        nullptr, list, &buflen);
+    // Gateways are what tell the real NIC from a virtual switch (VIV-102).
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                        GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+    DWORD rc = GetAdaptersAddresses(AF_INET, flags, nullptr, list, &buflen);
     if (rc == ERROR_BUFFER_OVERFLOW) {
         buf.resize(buflen);
         list = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
-        rc = GetAdaptersAddresses(AF_INET,
-            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            nullptr, list, &buflen);
+        rc = GetAdaptersAddresses(AF_INET, flags, nullptr, list, &buflen);
     }
     if (rc != NO_ERROR) return out;
-    for (auto* adapter = list; adapter && out.size() < max_count; adapter = adapter->Next) {
+    for (auto* adapter = list; adapter; adapter = adapter->Next) {
         if (adapter->OperStatus != IfOperStatusUp)             continue;
         if (adapter->IfType    == IF_TYPE_SOFTWARE_LOOPBACK)   continue;
-        for (auto* ua = adapter->FirstUnicastAddress;
-             ua && out.size() < max_count;
-             ua = ua->Next) {
+        char desc[256] = {}, fname[256] = {};
+        if (adapter->Description)
+            WideCharToMultiByte(CP_UTF8, 0, adapter->Description, -1, desc, sizeof(desc), nullptr, nullptr);
+        if (adapter->FriendlyName)
+            WideCharToMultiByte(CP_UTF8, 0, adapter->FriendlyName, -1, fname, sizeof(fname), nullptr, nullptr);
+        const bool is_virtual = looks_virtual_interface(desc) || looks_virtual_interface(fname);
+        const bool has_gateway = adapter->FirstGatewayAddress != nullptr;
+        for (auto* ua = adapter->FirstUnicastAddress; ua; ua = ua->Next) {
             if (!ua->Address.lpSockaddr) continue;
             if (ua->Address.lpSockaddr->sa_family != AF_INET) continue;
             const auto* sa = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
@@ -103,10 +109,10 @@ std::vector<uint32_t> enumerate_local_ipv4(size_t max_count) {
             const uint32_t host_order = ntohl(ip);
             if (host_order == 0)                                  continue;
             if ((host_order & 0xFFFF0000u) == 0xA9FE0000u)         continue; // 169.254/16
-            out.push_back(ip);
+            all.push_back({ip, has_gateway, is_virtual});
         }
     }
-    return out;
+    return rank_lan_addresses(std::move(all), max_count);
 }
 
 // --- WinsockUdpSocket ---

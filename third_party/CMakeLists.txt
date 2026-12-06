@@ -60,3 +60,45 @@ add_library(monocypher STATIC
     monocypher/monocypher.c
 )
 target_include_directories(monocypher PUBLIC monocypher)
+
+# --- sentry-native (opt-in crash reporting, VIV-155) --------------------------
+# MIT; its breakpad backend is BSD 3-Clause.  Fetched rather than vendored: the
+# release archive is ~3,400 files, and pinning it by SHA-256 gives the same
+# reproducibility.  Offline builds point FETCHCONTENT_SOURCE_DIR_SENTRY at an
+# unpacked copy of the same archive, or turn VIVORA_CRASH_REPORTING off.
+#
+# breakpad, not crashpad: breakpad writes the minidump from inside the crashing
+# process, so Vivora stays one self-contained executable.  crashpad would add a
+# crashpad_handler binary that has to ship, be signed and be notarised beside
+# it, and run as a second process for every user.  The report is uploaded on
+# the next launch instead of straight away, which is fine for this purpose.
+#
+# No HTTP transport is built in (SENTRY_TRANSPORT none).  Uploads go through Qt
+# Network (src/app/gui/crash_uploader.cpp), so Linux needs no libcurl and every
+# platform shares one TLS stack, one proxy setting and one code path.
+if(VIVORA_BUILD_APP AND VIVORA_CRASH_REPORTING)
+    include(FetchContent)
+    set(SENTRY_BACKEND           breakpad CACHE STRING "" FORCE)
+    set(SENTRY_TRANSPORT         none     CACHE STRING "" FORCE)
+    set(SENTRY_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(SENTRY_BUILD_TESTS       OFF CACHE BOOL "" FORCE)
+    set(SENTRY_BUILD_EXAMPLES    OFF CACHE BOOL "" FORCE)
+    set(SENTRY_ENABLE_INSTALL    OFF CACHE BOOL "" FORCE)
+    # The Qt integration would turn qWarning() output into breadcrumbs, and our
+    # log lines carry peer codes and addresses.  Keep it off.
+    set(SENTRY_INTEGRATION_QT    OFF CACHE BOOL "" FORCE)
+    if(MSVC)
+        set(SENTRY_BUILD_RUNTIMESTATIC ON CACHE BOOL "" FORCE)   # our /MT CRT
+    endif()
+    # DOWNLOAD_EXTRACT_TIMESTAMP only exists from CMake 3.24; older CMake (3.22
+    # on Ubuntu 22.04) reads it as part of URL_HASH and fails to configure.
+    # The policy gives the same behaviour where it exists.
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(sentry
+        URL      https://github.com/getsentry/sentry-native/releases/download/0.17.6/sentry-native.zip
+        URL_HASH SHA256=40B4B70CBADA5BFAE5B73F8267831DD023EC676D9676FB0D890878F31D2B5055
+    )
+    FetchContent_MakeAvailable(sentry)
+endif()

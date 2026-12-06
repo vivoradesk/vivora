@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "host/session/host_session.h"
+#include "common/crypto/access_password.h"
+#include "common/protocol/ltr_message.h"
 #include "common/crypto/host_identity.h"
 #include "common/crypto/packet_crypto.h"
 #include "common/net/relay_protocol.h"
@@ -39,6 +41,7 @@ bool HostSession::start(uint16_t port) {
         log::info("HostSession", "Host public key: %s",
                   crypto::hex_encode(host_identity_.public_key, 32).c_str());
     }
+    load_access_password();
 
     socket_ = net::IUdpSocket::create();
     if (!socket_) return false;
@@ -78,7 +81,10 @@ bool HostSession::start(uint16_t port) {
 
     socket_->set_nonblocking(true);
     socket_->set_sendbuf(512 * 1024);
-    socket_->set_recvbuf(1024 * 1024);
+    // 8 MB like the viewer: a file sent to us arrives at up to ~100 MB/s,
+    // and poll() runs only between captures, which can be 15+ ms apart
+    // (VIV-194).  Linux caps this at net.core.rmem_max unless raised.
+    socket_->set_recvbuf(8 * 1024 * 1024);
 
     sender_ = std::make_unique<VideoSender>(*socket_);
     // Per-frame pooled FEC (VIV-82): one RS group per frame, parity as a % of
@@ -224,6 +230,8 @@ void HostSession::stop() {
 void HostSession::poll() {
     if (!socket_) return;
 
+    if (access_reload_pending_.exchange(false)) load_access_password();
+
     // Reset retransmit budget so NACK handling doesn't starve capture.
     if (sender_) sender_->reset_retx_budget();
 
@@ -265,6 +273,12 @@ void HostSession::poll() {
             if (s == host::ApprovalState::Approved) {
                 client.approved = true;
                 client.grant = approval_gate_->get_grant(key);   // VIV-60
+                if (client.view_only_requested) {                 // VIV-153
+                    client.grant.input     = false;
+                    client.grant.clipboard = false;
+                    client.grant.file_transfer = false;   // nor upload files (VIV-39)
+                }
+                if (client.files) client.files->set_allow_receive(client.grant.file_transfer);
                 log::info("HostSession",
                     "Client approved (input=%d clipboard=%d audio=%d file=%d)",
                     client.grant.input, client.grant.clipboard,
@@ -290,15 +304,35 @@ void HostSession::poll() {
                         (addr.ip >> 16) & 0xFF, (addr.ip >> 24) & 0xFF,
                         client.audio_port_pending);
                 }
+                send_grant(client);
                 log::info("HostSession", "Client approved — streaming starts");
-            } else if (s == host::ApprovalState::Rejected) {
-                log::info("HostSession", "Client rejected — disconnecting");
+            } else if (s == host::ApprovalState::Rejected
+                       || s == host::ApprovalState::PasswordRequired) {
+                // VIV-196: "use the password" only when there is one.
+                const bool need_pw = s == host::ApprovalState::PasswordRequired
+                                  && access_psk_set_;
+                log::info("HostSession", "Client rejected%s — disconnecting",
+                          need_pw ? " (password required)" : "");
                 // Tell the viewer explicitly so it shows "declined" and does
                 // NOT auto-reconnect into an endless reject→re-prompt loop
                 // (VIV-52).  Sent before eviction while the cipher is live.
-                send_disconnect(client, protocol::DisconnectReason::Rejected);
+                send_disconnect(client, need_pw ? protocol::DisconnectReason::PasswordRequired
+                                                : protocol::DisconnectReason::Rejected);
                 timed_out.push_back(addr);
                 continue;
+            } else if (now - client.last_pending_note >= std::chrono::seconds(1)) {
+                // VIV-196: still waiting.  Say so, and whether the password
+                // would do instead, so the viewer can offer to enter it.
+                client.last_pending_note = now;
+                protocol::Packet pkt;
+                pkt.header.type        = protocol::PacketType::ApprovalPending;
+                pkt.header.seq_no      = 0;
+                pkt.header.timestamp   = 0;
+                pkt.header.flags       = 0;
+                pkt.payload.assign(1, access_psk_set_ ? protocol::PENDING_BIT_PASSWORD_ACCEPTED : 0);
+                pkt.header.payload_len = 1;
+                auto wire = pkt.serialize();
+                send_sealed(client, wire);
             }
         }
 
@@ -308,6 +342,27 @@ void HostSession::poll() {
         if (since_ping > PING_INTERVAL_MS) {
             send_ping(client);
             client.last_ping_time = now;
+        }
+
+        // VIV-153: resend chat messages this viewer hasn't acked yet.
+        if (client.approved && client.chat.pending() > 0) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            for (const auto& p : client.chat.due(now_ms)) send_chat_payload(client, p);
+        }
+
+        // VIV-39: drive this viewer's file transfers and collect their events.
+        if (client.files && client.approved) {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            client.files->tick(now_ms);
+            for (auto& ev : client.files->take_events()) {
+                HostFileEvent he;
+                he.client_key = host::HostApprovalGate::make_key(addr.ip, addr.port);
+                he.from       = client_label(client);
+                he.ev         = std::move(ev);
+                if (file_events_.size() < 4096) file_events_.push_back(std::move(he));
+            }
         }
 
         // Feed RTT to sender for proactive K lowering (use worst RTT).
@@ -363,9 +418,13 @@ void HostSession::poll() {
                 audio_sender_->remove_destination(it->second.audio_dest);
             }
         }
+        if (auto it = clients_.find(addr); it != clients_.end())
+            release_held_input(it->second, "timed out");
         if (approval_gate_) {
             approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
         }
+        if (auto it = clients_.find(addr); it != clients_.end())
+            drain_files(it->second, "The viewer disconnected");
         clients_.erase(addr);
     }
 
@@ -529,6 +588,56 @@ void HostSession::clear_idr_needed() {
     }
 }
 
+bool HostSession::ltr_recovery_needed() const {
+    for (const auto& [addr, client] : clients_)
+        if (client.ltr_recovery_needed) return true;
+    return false;
+}
+
+bool HostSession::ltr_confirmed_by_recovering(uint32_t ts) const {
+    bool any = false;
+    for (const auto& [addr, client] : clients_) {
+        if (!client.ltr_recovery_needed) continue;
+        any = true;
+        if (std::find(client.ltr_acked.begin(), client.ltr_acked.end(), ts)
+            == client.ltr_acked.end())
+            return false;
+    }
+    return any;
+}
+
+std::vector<uint32_t> HostSession::ltr_recovering_last_decoded() const {
+    std::vector<uint32_t> out;
+    for (const auto& [addr, client] : clients_)
+        if (client.ltr_recovery_needed) out.push_back(client.ltr_last_decoded_ts);
+    return out;
+}
+
+void HostSession::clear_ltr_recovery_needed() {
+    for (auto& [addr, client] : clients_) client.ltr_recovery_needed = false;
+}
+
+void HostSession::send_ref_info(uint32_t frame_ts, uint8_t flags, uint32_t ref_ts) {
+    if (!socket_ || clients_.empty()) return;
+    protocol::RefInfoMessage msg;
+    msg.frame_ts = frame_ts;
+    msg.flags    = flags;
+    msg.ref_ts   = ref_ts;
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::RefInfo;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = frame_ts;
+    pkt.header.flags       = 0;
+    pkt.payload.resize(protocol::RefInfoMessage::WIRE_SIZE);
+    msg.serialize(pkt.payload.data());
+    pkt.header.payload_len = static_cast<uint16_t>(pkt.payload.size());
+    const auto wire = pkt.serialize();
+    for (auto& [addr, client] : clients_) {
+        if (!client.handshake_complete || !client.approved) continue;
+        send_sealed(client, wire);
+    }
+}
+
 double HostSession::rtt_ms() const {
     double worst = 0.0;
     for (const auto& [addr, client] : clients_) {
@@ -681,6 +790,13 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
         return;
     }
 
+    if (!client->confirmed) {
+        client->confirmed = true;
+        drop_stale_sessions(sender);
+        client = find_client(sender);   // the map changed; re-find to be safe
+        if (!client) return;
+    }
+
     auto h = protocol::PacketHeader::deserialize(opened);
     const uint8_t* payload     = opened + protocol::PacketHeader::WIRE_SIZE;
     const size_t   payload_len = opened_len - protocol::PacketHeader::WIRE_SIZE;
@@ -698,23 +814,99 @@ void HostSession::handle_packet(const uint8_t* data, size_t len, const net::Sock
             // (input capability off) — the viewer sees the screen but can't
             // control it.
             if (client && client->approved && client->grant.input) {
-                handle_input(payload, payload_len);
+                handle_input(*client, payload, payload_len);
             }
             break;
         case protocol::PacketType::IdrRequest:
-            client->idr_needed = true;
-            log::info("HostSession", "Client requested IDR (frame loss recovery)");
+            // VIV-119: a viewer that still holds confirmed long-term
+            // references says so, and the host may answer with a recovery
+            // picture instead.  Anything else is a plain IDR request, and
+            // means the viewer's decoder no longer holds its references.
+            if (payload_len >= 5 && (payload[0] & protocol::IDR_REQ_LTR_OK)
+                && !client->ltr_acked.empty()) {
+                client->ltr_recovery_needed = true;
+                client->ltr_last_decoded_ts = protocol::RefInfoMessage::get32(payload + 1);
+                log::info("HostSession", "Client requested recovery (frame loss, "
+                          "long-term reference acceptable)");
+            } else {
+                client->idr_needed = true;
+                client->ltr_acked.clear();
+                log::info("HostSession", "Client requested IDR (frame loss recovery)");
+            }
             // A viewer that missed a codec announcement feeds the new bitstream
             // to the wrong decoder, which fails and lands here — so repeating
             // the live codec on every IDR request is what heals a lost one.
             // Skipped while a negotiated switch is still pending: codec_ is
             // about to change, and announcing it would bounce the viewer.
             if (!codec_change_pending_) send_codec(*client);
+            // Same healing for the grant (VIV-153): every viewer asks for a
+            // keyframe right after it is approved, so a lost SessionGrant
+            // is repeated within one IDR retry.
+            if (client->approved) send_grant(*client);
+            break;
+        case protocol::PacketType::FrameAck:
+            // VIV-119: the viewer decoded this long-term reference intact.
+            if (payload_len >= 4) {
+                const uint32_t ts = protocol::RefInfoMessage::get32(payload);
+                auto& v = client->ltr_acked;
+                if (std::find(v.begin(), v.end(), ts) == v.end()) {
+                    v.push_back(ts);
+                    if (v.size() > 4) v.erase(v.begin());
+                }
+            }
             break;
         case protocol::PacketType::MonitorListRequest:
             // host_loop owns the capture platform — flag the request and let
             // it enumerate + reply on its next tick (VIV-50).
             monitor_list_requested_ = true;
+            break;
+        case protocol::PacketType::Chat: {
+            // VIV-153: only an approved viewer may talk to the host user.
+            if (!client->approved) break;
+            std::vector<uint8_t> reply;
+            std::string text;
+            const bool fresh = client->chat.receive(payload, payload_len, reply, text);
+            if (!reply.empty()) send_chat_payload(*client, reply);
+            if (fresh) {
+                IncomingChat in;
+                if (!client->device_name.empty()) {
+                    in.from = client->device_name;
+                } else {
+                    char ip[32];
+                    std::snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
+                        (sender.ip >> 0) & 0xFF, (sender.ip >> 8) & 0xFF,
+                        (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF);
+                    in.from = ip;
+                }
+                // One conversation for everybody: pass it on to the other
+                // viewers, labelled by the host (never by the sender).
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    Clock::now().time_since_epoch()).count();
+                size_t relayed = 0;
+                for (auto& [addr, other] : clients_) {
+                    if (&other == client) continue;
+                    if (!other.handshake_complete || !other.approved) continue;
+                    const auto p = other.chat.send(text, now_ms, in.from);
+                    if (p.empty()) continue;
+                    send_chat_payload(other, p);
+                    ++relayed;
+                }
+                in.text = std::move(text);
+                log::info("HostSession", "Chat from %s (%zu bytes), relayed to %zu viewer(s)",
+                          in.from.c_str(), in.text.size(), relayed);
+                if (chat_inbox_.size() < 256) chat_inbox_.push_back(std::move(in));
+            }
+            break;
+        }
+        case protocol::PacketType::FileTransfer:
+            // VIV-39: only approved viewers.  Whether their files are taken
+            // is the engine's allow_receive (the grant); the host's own
+            // offers to them work either way.
+            if (client->approved && client->files) {
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    Clock::now().time_since_epoch()).count();
+                client->files->on_packet(payload, payload_len, now_ms);
+            }
             break;
         case protocol::PacketType::SelectMonitor: {
             protocol::SelectMonitorMessage m;
@@ -826,6 +1018,37 @@ bool HostSession::send_sealed(ClientInfo& client, const std::vector<uint8_t>& wi
     return transport_send(sealed, sealed_len, client.addr) >= 0;
 }
 
+void HostSession::load_access_password() {
+    const std::string path = crypto::access_psk_path_for(host_identity_path_);
+    const bool was_set = access_psk_set_;
+    access_psk_set_ = crypto::load_access_psk(path, host_identity_.public_key, access_psk_);
+    if (!access_psk_set_) std::memset(access_psk_, 0, sizeof(access_psk_));
+    if (access_psk_set_ != was_set || !was_set)
+        log::info("HostSession", "Unattended access password: %s",
+                  access_psk_set_ ? "on" : "off");
+}
+
+void HostSession::send_access_reply(const net::SocketAddr& to,
+                                    protocol::AccessReplyCode code,
+                                    int64_t retry_after_ms) {
+    protocol::AccessReply reply;
+    reply.code = code;
+    const int64_t s = (retry_after_ms + 999) / 1000;
+    reply.retry_after_s = static_cast<uint16_t>(std::min<int64_t>(s, 0xFFFF));
+    uint8_t body[protocol::AccessReply::WIRE_SIZE];
+    reply.serialize(body);
+
+    protocol::Packet pkt;
+    pkt.header.type = protocol::PacketType::Control;
+    pkt.header.seq_no = 0;
+    pkt.header.timestamp = 0;
+    pkt.header.flags = 0;
+    pkt.payload.assign(body, body + sizeof(body));
+    pkt.header.payload_len = static_cast<uint16_t>(pkt.payload.size());
+    auto wire = pkt.serialize();
+    transport_send(wire.data(), wire.size(), to);
+}
+
 void HostSession::handle_hello(const uint8_t* payload, size_t len,
                                const net::SocketAddr& sender) {
     // Replay/flood damping (VIV-92): a valid msg1 that's captured and
@@ -855,6 +1078,71 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
 
     uint8_t inner[128] = {};
     int inner_len = handshake->read_message(payload, len, inner, sizeof(inner));
+
+    // VIV-151: a msg1 that does not open as plain IK may be a viewer using
+    // the unattended-access password (IKpsk1).  Plain goes first so viewers
+    // without a password are never slowed down or counted by the throttle.
+    bool via_password = false;
+    if (inner_len < 0 && access_psk_set_) {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            hello_now.time_since_epoch()).count();
+        char ip[32];
+        std::snprintf(ip, sizeof(ip), "%u.%u.%u.%u:%u",
+            (sender.ip >> 0) & 0xFF, (sender.ip >> 8) & 0xFF,
+            (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF, sender.port);
+
+        if (const int64_t wait = access_throttle_.blocked_for_ms(sender.ip, now_ms)) {
+            // Locked out: do not even try the key, so a locked attacker learns
+            // nothing from further guesses.
+            send_access_reply(sender, protocol::AccessReplyCode::LockedOut, wait);
+            return;
+        }
+        handshake = std::make_unique<crypto::HandshakeStateNK>();
+        if (!handshake->init_responder(host_identity_, access_psk_)) return;
+        inner_len = handshake->read_message(payload, len, inner, sizeof(inner));
+        if (inner_len < 0) {
+            // Only a msg1 whose static key opened is a real password attempt;
+            // anything else is noise or a viewer pinned to another host key,
+            // and counting it would let junk packets lock the owner out.
+            uint8_t who[32];
+            if (!handshake->peer_static_key(who)) {
+                log::warn("HostSession", "Noise msg1 rejected from %s", ip);
+                return;
+            }
+            const std::string who_hex = crypto::hex_encode(who, 32);
+            const bool locked = access_throttle_.record_failure(sender.ip, now_ms);
+            log::warn("HostSession", "Wrong access password from %s (viewer %s)",
+                      ip, crypto::key_fingerprint_hex(who_hex).c_str());
+            if (locked) {
+                log::warn("HostSession",
+                          "Too many wrong access passwords; password logins paused");
+                send_access_reply(sender, protocol::AccessReplyCode::LockedOut,
+                                  access_throttle_.blocked_for_ms(sender.ip, now_ms));
+            } else {
+                send_access_reply(sender, protocol::AccessReplyCode::WrongPassword, 0);
+            }
+            return;
+        }
+        access_throttle_.record_success(sender.ip);
+        via_password = true;
+    } else if (inner_len < 0) {
+        // No password here.  In IKpsk1 the psk is mixed in only after the
+        // static key, so a dummy psk still opens the viewer's static key: if
+        // it does, this was a genuine password attempt and the viewer deserves
+        // to hear why it cannot work, instead of waiting for its timeout.
+        static const uint8_t no_psk[32] = {};
+        auto probe = std::make_unique<crypto::HandshakeStateNK>();
+        uint8_t who[32];
+        if (probe->init_responder(host_identity_, no_psk)
+            && probe->read_message(payload, len, inner, sizeof(inner)) < 0
+            && probe->peer_static_key(who)) {
+            log::info("HostSession", "Password login attempt from %u.%u.%u.%u:%u, but no access password is set",
+                      (sender.ip >> 0) & 0xFF, (sender.ip >> 8) & 0xFF,
+                      (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF, sender.port);
+            send_access_reply(sender, protocol::AccessReplyCode::NoPassword, 0);
+            return;
+        }
+    }
     if (inner_len < 0) {
         log::warn("HostSession", "Noise msg1 rejected from %u.%u.%u.%u:%u",
                   (sender.ip >> 0) & 0xFF, (sender.ip >> 8) & 0xFF,
@@ -874,11 +1162,19 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // Preserve an existing approval when the SAME viewer (matching static
     // key) re-handshakes (VIV-92) — a dropped-msg2 retry or a replay must not
     // bounce an already-approved, streaming session back to a Pending prompt.
+    // VIV-107: also from another address -- the same viewer reconnecting from
+    // a new UDP port (or NAT rebinding) is authenticated by the same static
+    // key, so it keeps its approval and grant rather than prompting again.
     bool prior_approved = false;
-    if (ClientInfo* existing = find_client(sender)) {
-        if (existing->approved && existing->has_static_pubkey && have_client_pubkey
-            && std::memcmp(existing->static_pubkey, client_pubkey, 32) == 0) {
-            prior_approved = true;
+    CapabilityGrant prior_grant{};
+    if (have_client_pubkey) {
+        for (const auto& [addr, existing] : clients_) {
+            if (existing.approved && existing.has_static_pubkey
+                && std::memcmp(existing.static_pubkey, client_pubkey, 32) == 0) {
+                prior_approved = true;
+                prior_grant = existing.grant;
+                if (addr.ip == sender.ip && addr.port == sender.port) break;   // exact match wins
+            }
         }
     }
 
@@ -894,6 +1190,7 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     // VIV-112 appends after the name:  caps_len(1) | caps(caps_len).
     std::string client_name;
     uint8_t client_caps = CODEC_CAP_ALL_KNOWN;  // legacy client (no field) = both
+    uint8_t hello_flags = 0;                    // VIV-153; legacy client = none
     {
         const int name_off = static_cast<int>(sizeof(HELLO_MAGIC)) + 2;
         if (inner_len > name_off) {
@@ -908,6 +1205,14 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
                 const int caps_len = inner[caps_off];
                 if (caps_len >= 1 && caps_off + 1 + caps_len <= inner_len) {
                     client_caps = inner[caps_off + 1];   // byte 0 of the bitmask
+                }
+                // VIV-153 flags field right after the caps:
+                //   flags_len(1) | flags(flags_len)
+                const int flags_off = caps_off + 1 + caps_len;
+                if (flags_off < inner_len) {
+                    const int flags_len = inner[flags_off];
+                    if (flags_len >= 1 && flags_off + 1 + flags_len <= inner_len)
+                        hello_flags = inner[flags_off + 1];
                 }
             }
         }
@@ -966,6 +1271,21 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     client.probe_pending  = false;
     client.probe_scheduled = false;   // re-arm deferred probe on each HELLO
     client.decode_caps    = client_caps;   // VIV-112
+    client.device_name    = client_name;   // VIV-153 chat label
+    // VIV-153: a view-only request only ever narrows.  A re-handshake from the
+    // same, already-approved viewer keeps the narrowed grant even if the new
+    // HELLO drops the flag; anyone else at this address starts from its own.
+    {
+        const bool asked = (hello_flags & protocol::HELLO_FLAG_VIEW_ONLY) != 0;
+        if (!prior_approved) client.grant = host::CapabilityGrant{};
+        client.view_only_requested = asked || (prior_approved && client.view_only_requested);
+        if (client.view_only_requested) {
+            client.grant.input     = false;
+            client.grant.clipboard = false;
+            client.grant.file_transfer = false;   // nor upload files (VIV-39)
+        }
+    }
+    if (!client.files) setup_files(client, sender);   // VIV-39
 
     // VIV-112: flag host_loop to switch the live encoder if the negotiated
     // codec differs from what it's currently producing (codec_ tracks the live
@@ -1017,8 +1337,19 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     const bool dev_auto = util::env_flag("VIVORA_AUTO_ACCEPT");
     // prior_approved: same viewer re-handshaking an already-approved session —
     // keep it approved and skip the popup (VIV-92).
-    if (!approval_gate_ || dev_auto || prior_approved) {
+    // via_password: the viewer proved the unattended-access password inside
+    // the handshake (VIV-151), so nobody needs to be at the host to click.
+    if (!approval_gate_ || dev_auto || prior_approved || via_password) {
         client.approved = true;
+        if (prior_approved) {
+            client.grant = prior_grant;   // VIV-97/107
+            if (client.view_only_requested) {   // VIV-153: still only narrows
+                client.grant.input         = false;
+                client.grant.clipboard     = false;
+                client.grant.file_transfer = false;
+            }
+        }
+        if (client.files) client.files->set_allow_receive(client.grant.file_transfer);
         // VIV-65: honour the audio grant here too.  For a CLI/dev host with
         // no gate the grant defaults to audio=true; on a prior_approved
         // re-handshake client.grant carries the previously chosen value, so
@@ -1033,8 +1364,25 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
                       (client.audio_dest.ip >> 16) & 0xFF, (client.audio_dest.ip >> 24) & 0xFF,
                       client_audio_port);
         }
-        if (approval_gate_) approval_gate_->preapprove(
-            host::HostApprovalGate::make_key(sender.ip, sender.port));
+        const uint64_t gate_key = host::HostApprovalGate::make_key(sender.ip, sender.port);
+        if (approval_gate_ && via_password && !prior_approved) {
+            std::string peer_code, pubkey_hex;
+            if (have_client_pubkey) {
+                pubkey_hex = crypto::hex_encode(client_pubkey, 32);
+                peer_code  = peer_code::encode(client_pubkey);
+            }
+            char ip[32];
+            std::snprintf(ip, sizeof(ip), "%u.%u.%u.%u:%u",
+                (sender.ip >> 0) & 0xFF, (sender.ip >> 8) & 0xFF,
+                (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF, sender.port);
+            approval_gate_->notify_password_login(gate_key, peer_code, pubkey_hex,
+                                                  ip, client_name);
+        } else if (approval_gate_) {
+            approval_gate_->preapprove(gate_key);
+        }
+        if (via_password)
+            log::info("HostSession", "Viewer let in with the access password");
+        send_grant(client);   // VIV-153
     } else {
         // Pending — fire the popup.  The viewer's peer code + pubkey
         // fingerprint come from the static key the IK handshake just
@@ -1050,8 +1398,9 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
             (sender.ip >> 16) & 0xFF, (sender.ip >> 24) & 0xFF, sender.port);
         approval_gate_->notify_pending(
             host::HostApprovalGate::make_key(sender.ip, sender.port),
-            peer_code, pubkey_hex, ip, client_name);
-        log::info("HostSession", "Client %s awaiting approval", ip);
+            peer_code, pubkey_hex, ip, client_name, client.view_only_requested);
+        log::info("HostSession", "Client %s awaiting approval%s", ip,
+                  client.view_only_requested ? " (asks to view only)" : "");
     }
 
     // BW probe is delayed by ~250ms (see poll()).  Sending it here would
@@ -1150,6 +1499,56 @@ void HostSession::send_codec(ClientInfo& client) {
     pkt.header.timestamp   = 0;
     pkt.header.flags       = 0;
     pkt.payload.assign(1, static_cast<uint8_t>(codec_));
+    pkt.header.payload_len = 1;
+    auto wire = pkt.serialize();
+    send_sealed(client, wire);
+}
+
+void HostSession::send_chat_payload(ClientInfo& client,
+                                    const std::vector<uint8_t>& payload) {
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::Chat;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = 0;
+    pkt.header.flags       = 0;
+    pkt.payload            = payload;
+    pkt.header.payload_len = static_cast<uint16_t>(payload.size());
+    auto wire = pkt.serialize();
+    send_sealed(client, wire);
+}
+
+void HostSession::send_chat(const std::string& text) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+    size_t n = 0;
+    for (auto& [addr, client] : clients_) {
+        if (!client.handshake_complete || !client.approved) continue;
+        const auto payload = client.chat.send(text, now_ms);
+        if (payload.empty()) continue;
+        send_chat_payload(client, payload);
+        ++n;
+    }
+    log::info("HostSession", "Chat sent to %zu viewer(s) (%zu bytes)", n, text.size());
+}
+
+std::vector<IncomingChat> HostSession::take_chat() {
+    std::vector<IncomingChat> out;
+    out.swap(chat_inbox_);
+    return out;
+}
+
+void HostSession::send_grant(ClientInfo& client) {
+    uint8_t bits = 0;
+    if (client.grant.input)         bits |= protocol::GRANT_BIT_INPUT;
+    if (client.grant.clipboard)     bits |= protocol::GRANT_BIT_CLIPBOARD;
+    if (client.grant.audio)         bits |= protocol::GRANT_BIT_AUDIO;
+    if (client.grant.file_transfer) bits |= protocol::GRANT_BIT_FILE;
+    protocol::Packet pkt;
+    pkt.header.type        = protocol::PacketType::SessionGrant;
+    pkt.header.seq_no      = 0;
+    pkt.header.timestamp   = 0;
+    pkt.header.flags       = 0;
+    pkt.payload.assign(1, bits);
     pkt.header.payload_len = 1;
     auto wire = pkt.serialize();
     send_sealed(client, wire);
@@ -1380,17 +1779,101 @@ void HostSession::handle_bw_probe_ack(const uint8_t* payload, size_t len,
                     | (static_cast<uint32_t>(payload[5]) << 8)
                     | (static_cast<uint32_t>(payload[6]) << 16)
                     | (static_cast<uint32_t>(payload[7]) << 24);
-    client->probe_bw_bps = bw_bps;
-    client->probe_pending = false;
     uint16_t received = payload[2] | (static_cast<uint16_t>(payload[3]) << 8);
-    log::info("HostSession", "BW probe result: %u kbps (%u/%u received)",
-              bw_bps / 1000, received, BW_PROBE_COUNT);
+    // The receiver reports how fast the train drained through the bottleneck
+    // queue, which is the link rate even when the queue overflowed.  If part
+    // of the train was lost, that rate was not sustainable: scale it by the
+    // share that arrived (VIV-106: "99966 kbps (507/1000)" was half fiction).
+    uint32_t usable = bw_bps;
+    if (received > 0 && received < BW_PROBE_COUNT)
+        usable = static_cast<uint32_t>(static_cast<uint64_t>(bw_bps) * received / BW_PROBE_COUNT);
+    client->probe_bw_bps = usable;
+    client->probe_pending = false;
+    log::info("HostSession", "BW probe result: %u kbps (%u/%u received) -> %u kbps usable",
+              bw_bps / 1000, received, BW_PROBE_COUNT, usable / 1000);
 }
 
-void HostSession::handle_input(const uint8_t* payload, size_t len) {
-    // Accept input from any connected client.
+void HostSession::release_held_input(ClientInfo& client, const char* why) {
+    if (client.keys_down.empty() && client.buttons_down == 0) return;
+    log::info("HostSession", "Releasing %zu key(s) and button mask 0x%02X held by a viewer (%s)",
+              client.keys_down.size(), client.buttons_down, why);
+    if (input_injector_) {
+        for (const auto& [id, sv] : client.keys_down) {
+            protocol::InputEvent up;
+            up.type = protocol::InputEventType::KeyUp;
+            up.scan_code = sv.first;
+            up.vk_code = sv.second;
+            input_injector_->inject(up);
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (!(client.buttons_down & (1u << i))) continue;
+            protocol::InputEvent up;
+            up.type = protocol::InputEventType::MouseButton;
+            up.button = static_cast<protocol::MouseButton>(i + 1);
+            up.pressed = false;
+            input_injector_->inject(up);
+        }
+    }
+    client.keys_down.clear();
+    client.buttons_down = 0;
+}
+
+void HostSession::handle_input(ClientInfo& client, const uint8_t* payload, size_t len) {
     protocol::InputEvent event;
     if (protocol::InputEvent::deserialize(payload, len, event)) {
+        // VIV-97: track what this viewer holds, and reconcile its reports.
+        switch (event.type) {
+        case protocol::InputEventType::KeyDown:
+            client.keys_down[protocol::input_key_id(event)] = {event.scan_code, event.vk_code};
+            break;
+        case protocol::InputEventType::KeyUp:
+            client.keys_down.erase(protocol::input_key_id(event));
+            break;
+        case protocol::InputEventType::MouseButton:
+            if (event.pressed) client.buttons_down |= protocol::mouse_button_bit(event.button);
+            else client.buttons_down &= static_cast<uint8_t>(~protocol::mouse_button_bit(event.button));
+            break;
+        case protocol::InputEventType::State: {
+            // Release what we hold that the viewer no longer does.  Never
+            // press anything: a late State must not resurrect a key.
+            std::vector<std::pair<uint16_t, uint16_t>> release;
+            for (auto it = client.keys_down.begin(); it != client.keys_down.end();) {
+                if (std::find(event.keys_held.begin(), event.keys_held.end(), it->first)
+                    == event.keys_held.end()) {
+                    release.push_back(it->second);
+                    it = client.keys_down.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            const uint8_t stale_buttons = client.buttons_down & static_cast<uint8_t>(~event.buttons_held);
+            client.buttons_down &= event.buttons_held;
+            if (!release.empty() || stale_buttons)
+                log::warn("HostSession",
+                          "Input resync: releasing %zu key(s), button mask 0x%02X (a key-up was lost)",
+                          release.size(), stale_buttons);
+            if (input_injector_) {
+                for (const auto& [scan, vk] : release) {
+                    protocol::InputEvent up;
+                    up.type = protocol::InputEventType::KeyUp;
+                    up.scan_code = scan;
+                    up.vk_code = vk;
+                    input_injector_->inject(up);
+                }
+                for (int i = 0; i < 8; ++i) {
+                    if (!(stale_buttons & (1u << i))) continue;
+                    protocol::InputEvent up;
+                    up.type = protocol::InputEventType::MouseButton;
+                    up.button = static_cast<protocol::MouseButton>(i + 1);
+                    up.pressed = false;
+                    input_injector_->inject(up);
+                }
+            }
+            return;   // bookkeeping only; not user activity
+        }
+        default:
+            break;
+        }
         if (input_injector_) input_injector_->inject(event);
         // Touch last-input for the idle-timeout feature.  Updated for
         // every event, not just successful injection, because client
@@ -1406,6 +1889,97 @@ int64_t HostSession::seconds_since_last_input() const {
         Clock::now() - last_input_time_).count();
 }
 
+// ── VIV-39 file transfer ──────────────────────────────────────────────────────
+
+std::string HostSession::client_label(const ClientInfo& client) {
+    if (!client.device_name.empty()) return client.device_name;
+    char ip[32];
+    std::snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
+        (client.addr.ip >> 0) & 0xFF, (client.addr.ip >> 8) & 0xFF,
+        (client.addr.ip >> 16) & 0xFF, (client.addr.ip >> 24) & 0xFF);
+    return ip;
+}
+
+void HostSession::setup_files(ClientInfo& client, const net::SocketAddr& addr) {
+    // The engine's send callback looks the client up by address on every
+    // call: ClientInfo lives in a std::map, but a later erase must not leave
+    // a dangling pointer behind in a callback.
+    client.files = std::make_unique<protocol::FileTransferEngine>(
+        [this, addr](const std::vector<uint8_t>& payload) {
+            ClientInfo* c = find_client(addr);
+            if (!c || !c->handshake_complete) return;
+            protocol::Packet pkt;
+            pkt.header.type        = protocol::PacketType::FileTransfer;
+            pkt.header.seq_no      = 0;
+            pkt.header.timestamp   = 0;
+            pkt.header.flags       = 0;
+            pkt.payload            = payload;
+            pkt.header.payload_len = static_cast<uint16_t>(payload.size());
+            auto wire = pkt.serialize();
+            send_sealed(*c, wire);
+        });
+    client.files->set_receive_dir(file_receive_dir_.empty() && !file_receive_dir_set_
+        ? protocol::FileTransferEngine::default_download_dir() : file_receive_dir_);
+    client.files->set_allow_receive(false);   // until approved with the grant
+}
+
+void HostSession::drain_files(ClientInfo& client, const char* end_reason) {
+    if (!client.files) return;
+    client.files->cancel_all(end_reason);
+    const uint64_t key = host::HostApprovalGate::make_key(client.addr.ip, client.addr.port);
+    for (auto& ev : client.files->take_events()) {
+        HostFileEvent he;
+        he.client_key = key;
+        he.from       = client_label(client);
+        he.ev         = std::move(ev);
+        file_events_.push_back(std::move(he));
+    }
+}
+
+void HostSession::set_file_receive_dir(const std::string& dir) {
+    file_receive_dir_ = dir;
+    file_receive_dir_set_ = true;
+    for (auto& kv : clients_)
+        if (kv.second.files) kv.second.files->set_receive_dir(dir);
+}
+
+int HostSession::send_file(const std::string& utf8_path) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+    int n = 0;
+    for (auto& [addr, client] : clients_) {
+        if (!client.handshake_complete || !client.approved || !client.files) continue;
+        std::string err;
+        if (client.files->send_file(utf8_path, now_ms, &err) != 0) {
+            ++n;
+        } else {
+            log::warn("HostSession", "Can't send %s: %s", utf8_path.c_str(), err.c_str());
+            for (auto& ev : client.files->take_events()) {
+                HostFileEvent he{host::HostApprovalGate::make_key(addr.ip, addr.port),
+                                 client_label(client), std::move(ev)};
+                file_events_.push_back(std::move(he));
+            }
+            break;   // the same file fails the same way for everyone
+        }
+    }
+    log::info("HostSession", "Offered a file to %d viewer(s)", n);
+    return n;
+}
+
+void HostSession::cancel_file(uint64_t client_key, uint32_t id, bool incoming) {
+    for (auto& [addr, client] : clients_) {
+        if (host::HostApprovalGate::make_key(addr.ip, addr.port) != client_key) continue;
+        if (client.files) client.files->cancel(id, incoming);
+        return;
+    }
+}
+
+std::vector<HostFileEvent> HostSession::take_file_events() {
+    std::vector<HostFileEvent> out;
+    out.swap(file_events_);
+    return out;
+}
+
 void HostSession::disconnect_all_clients(protocol::DisconnectReason reason) {
     if (clients_.empty()) return;
     log::info("HostSession", "Force-disconnecting %zu client(s), reason %u",
@@ -1413,7 +1987,11 @@ void HostSession::disconnect_all_clients(protocol::DisconnectReason reason) {
     // Tell each viewer why while its cipher state is still live.  Without
     // this they only notice on the recv timeout, report nothing useful, and
     // then reconnect straight back into the same condition.
-    for (auto& kv : clients_) send_disconnect(kv.second, reason);
+    for (auto& kv : clients_) {
+        send_disconnect(kv.second, reason);
+        drain_files(kv.second, "The session ended");
+        release_held_input(kv.second, "disconnected");
+    }
     clients_.clear();
     state_ = SessionState::Disconnected;
     // Socket stays open — new HELLOs from fresh clients will land in
@@ -1435,7 +2013,7 @@ void HostSession::disconnect_client_by_pubkey(const std::string& pubkey_hex) {
 
         const net::SocketAddr addr = it->first;
         log::info("HostSession",
-            "Kicking client %u.%u.%u.%u:%u — device removed from account",
+            "Kicking client %u.%u.%u.%u:%u — removed by the owner or the account",
             (addr.ip >> 0) & 0xFF, (addr.ip >> 8) & 0xFF,
             (addr.ip >> 16) & 0xFF, (addr.ip >> 24) & 0xFF, addr.port);
 
@@ -1450,14 +2028,63 @@ void HostSession::disconnect_client_by_pubkey(const std::string& pubkey_hex) {
         // not auto-reconnect) instead of waiting ~5s for the recv timeout —
         // sent while the cipher is still live (VIV-52).
         send_disconnect(client, protocol::DisconnectReason::Kicked);
+        release_held_input(client, "kicked");
         if (audio_sender_) audio_sender_->remove_destination(client.audio_dest);
         if (approval_gate_)
             approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
+        drain_files(client, "The viewer was removed");
         clients_.erase(it);
 
         if (clients_.empty() && state_ == SessionState::Connected)
             state_ = SessionState::Disconnected;
         return;   // static keys are unique per client
+    }
+}
+
+size_t HostSession::viewer_count() const {
+    size_t n = 0;
+    for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+        bool seen = false;
+        if (it->second.has_static_pubkey) {
+            for (auto jt = clients_.begin(); jt != it; ++jt) {
+                if (jt->second.has_static_pubkey
+                    && std::memcmp(jt->second.static_pubkey, it->second.static_pubkey, 32) == 0) {
+                    seen = true;
+                    break;
+                }
+            }
+        }
+        if (!seen) ++n;
+    }
+    return n;
+}
+
+void HostSession::drop_stale_sessions(const net::SocketAddr& keep) {
+    auto kit = clients_.find(keep);
+    if (kit == clients_.end() || !kit->second.has_static_pubkey) return;
+    const ClientInfo& kept = kit->second;
+    std::vector<net::SocketAddr> stale;
+    for (const auto& [addr, c] : clients_) {
+        if (addr.ip == keep.ip && addr.port == keep.port) continue;
+        if (c.has_static_pubkey && std::memcmp(c.static_pubkey, kept.static_pubkey, 32) == 0)
+            stale.push_back(addr);
+    }
+    for (const auto& addr : stale) {
+        log::info("HostSession",
+                  "Dropping stale session %u.%u.%u.%u:%u — same viewer now on %u.%u.%u.%u:%u",
+                  (addr.ip >> 0) & 0xFF, (addr.ip >> 8) & 0xFF, (addr.ip >> 16) & 0xFF,
+                  (addr.ip >> 24) & 0xFF, addr.port, (keep.ip >> 0) & 0xFF, (keep.ip >> 8) & 0xFF,
+                  (keep.ip >> 16) & 0xFF, (keep.ip >> 24) & 0xFF, keep.port);
+        auto it = clients_.find(addr);
+        if (it == clients_.end()) continue;
+        release_held_input(it->second, "stale session");
+        // Same teardown as a timeout: the AudioSender entry aliases this
+        // session's cipher, and the gate entry would leave a prompt behind.
+        if (audio_sender_ && it->second.audio_registered)
+            audio_sender_->remove_destination(it->second.audio_dest);
+        if (approval_gate_)
+            approval_gate_->forget(host::HostApprovalGate::make_key(addr.ip, addr.port));
+        clients_.erase(it);
     }
 }
 

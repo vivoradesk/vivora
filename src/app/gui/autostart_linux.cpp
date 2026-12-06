@@ -72,6 +72,36 @@ bool Autostart::enabled() {
     return true;
 }
 
+void Autostart::refresh() {
+    // The Exec= line of the current entry names the copy that owns it.
+    QString registered;
+    QFile f(autostart_path());
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QTextStream in(&f);
+        while (!in.atEnd()) {
+            const QString line = in.readLine().trimmed();
+            if (!line.startsWith(QStringLiteral("Exec="))) continue;
+            QString v = line.mid(5).trimmed();
+            if (v.startsWith(QLatin1Char('"'))) {
+                const int end = v.indexOf(QLatin1Char('"'), 1);
+                v = end > 0 ? v.mid(1, end - 1) : v.mid(1);
+            } else if (const int sp = v.indexOf(QLatin1Char(' ')); sp > 0) {
+                v = v.left(sp);
+            }
+            registered = v;
+            break;
+        }
+    }
+    const QString self = launch_target();
+    const bool exists = !registered.isEmpty() && QFileInfo::exists(registered);
+    if (shouldClaim(registered, exists, self)) {
+        setEnabled(true);
+    } else {
+        log::info("Autostart", "Start-at-login belongs to %s — leaving it to that copy",
+                  registered.toUtf8().constData());
+    }
+}
+
 void Autostart::setEnabled(bool on) {
     const QString path = autostart_path();
 

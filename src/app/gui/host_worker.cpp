@@ -46,8 +46,20 @@ void HostWorker::start(const HostWorkerConfig& cfg) {
     // thread that switches between sessions creates ordering hazards
     // around platform_ lifetime.  Cost of thread create/destroy is in
     // single-digit ms which is irrelevant compared to encoder init.
+    //
+    // A thread that ended on its own (init failure) never went through
+    // stop(), so its connections are still here; drop them or the next
+    // session would run runOnWorkerThread twice (VIV-189).
+    thread_.disconnect();
     QObject::connect(&thread_, &QThread::started, this, [this] {
         runOnWorkerThread();
+        // QThread's default run() enters exec() after `started`, so the
+        // thread does not end when the host loop does.  A worker whose init
+        // failed then sat in that event loop forever: `finished` never fired,
+        // running_ stayed true, and every later Start sharing was ignored as
+        // "already running" (VIV-189).  quit() before exec() makes exec()
+        // return at once.
+        thread_.quit();
     }, Qt::DirectConnection);
     QObject::connect(&thread_, &QThread::finished, this, [this] {
         running_.store(false, std::memory_order_release);
@@ -59,7 +71,7 @@ void HostWorker::start(const HostWorkerConfig& cfg) {
 void HostWorker::stop() {
     if (!running_.load(std::memory_order_acquire)) return;
     stop_flag_.store(true, std::memory_order_release);
-    thread_.quit();        // no-op — we don't run an event loop, but cheap.
+    thread_.quit();        // ends the thread's exec() once the loop returns
     thread_.wait();        // blocks until runOnWorkerThread returns.
     // Drop the QThread::started/finished connections so a subsequent
     // start() can re-bind cleanly.
@@ -138,7 +150,11 @@ void HostWorker::runOnWorkerThread() {
     lcfg.idle_warning_sec   = cfg_.idle_warning_sec;
     lcfg.approval_gate      = cfg_.approval_gate;
     lcfg.clipboard          = cfg_.clipboard;   // VIV-22
+    lcfg.chat               = cfg_.chat;        // VIV-153
+    lcfg.file_receive_dir   = cfg_.file_receive_dir;   // VIV-39
+    lcfg.files              = cfg_.files;
     lcfg.rendezvous_refresh_flag = &rendezvous_refresh_flag_;
+    lcfg.access_password_reload_flag = &access_password_reload_flag_;
     // Bounce the idle warning through a queued connection so the toast
     // is raised on the GUI thread.  Lambda capture is fine — the worker
     // thread outlives the run_host_loop call.
@@ -154,7 +170,11 @@ void HostWorker::runOnWorkerThread() {
     std::string loop_error;
     lcfg.error_out = &loop_error;
     const int rc = vivora::run_host_loop(*platform_, lcfg);
-    if (rc != 0 && !loop_error.empty()) {
+    if (rc == vivora::kHostLoopCaptureLost) {
+        // Not a failure to report: capture died mid-share (VIV-192) and
+        // the controller restarts sharing once stopped() arrives.
+        emit captureLost();
+    } else if (rc != 0 && !loop_error.empty()) {
         // The return code used to be dropped on the floor, so a loop that
         // gave up before it ever ran looked exactly like a normal stop.
         emit initFailed(QString::fromStdString(loop_error));

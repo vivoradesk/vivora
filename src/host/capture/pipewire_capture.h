@@ -18,9 +18,11 @@ namespace vivora::host {
 // both Wayland (where there is no other path) and X11 (compositors expose
 // a PipeWire remote too).
 //
-// Stage 1 deliverable: opens portal session, connects to PipeWire, and
-// invokes the frame callback with metadata for each arriving buffer.
-// DMA-BUF import + VAAPI surface mapping is left to Stage 3.
+// Opens the portal session, connects to PipeWire and invokes the frame
+// callback for each arriving buffer.  The stream offers DMA-BUF formats
+// first (VIV-197: the frame stays in GPU memory and the encoder imports
+// it) and shared memory as the fallback; request_shm() drops DMA-BUF for
+// the rest of the session when the consumer can't use it.
 //
 // Lifetime: init() drives the portal request flow (synchronous from the
 // caller's POV; under the hood it pumps a private dbus loop until the
@@ -35,8 +37,15 @@ public:
         uint32_t height = 0;
         // SPA video format (e.g. SPA_VIDEO_FORMAT_BGRA, _NV12, _RGBx).
         uint32_t format = 0;
-        // Plane stride in bytes (for SHM); 0 for DMA-BUF (modifier-dependent).
+        // Plane stride in bytes, for SHM and DMA-BUF alike.
         uint32_t stride = 0;
+        // DMA-BUF only: where the plane starts in the buffer, its DRM
+        // fourcc and layout modifier, and a counter that changes whenever
+        // PipeWire adds or removes buffers (fds get reused across that).
+        uint32_t offset = 0;
+        uint32_t drm_format = 0;
+        uint64_t modifier = 0;
+        uint32_t buffer_generation = 0;
         // Mapped pixel data for SHM frames (PW_STREAM_FLAG_MAP_BUFFERS).
         // null when dmabuf_fd >= 0.  Valid only for the duration of the
         // callback — caller must encode/copy synchronously.
@@ -102,11 +111,26 @@ public:
     // after init() succeeds.
     bool start();
 
+    // The consumer can't use DMA-BUF frames (encoder without import
+    // support, or an import that failed): renegotiate to shared memory for
+    // the rest of this capture session.  Safe from any thread, including
+    // the frame callback; takes effect a few frames later.  Setting
+    // VIVORA_PW_SHM=1 skips DMA-BUF from the start.
+    void request_shm();
+
     // Stop streaming, tear down PipeWire and the portal session.
     void stop();
 
     uint32_t width()  const;
     uint32_t height() const;
+
+    // True once a stream that was delivering frames has been out of the
+    // STREAMING state for grace_ms, or has hit an error (VIV-192).  That is
+    // what a suspend/resume or a screencast stopped from the GNOME indicator
+    // looks like: the stream drops to PAUSED/UNCONNECTED and never comes
+    // back, while the rest of the host keeps advertising itself.  Cheap;
+    // safe to poll from the host loop.
+    bool stream_lost(int grace_ms = 5000) const;
 
     // True once at least one valid SPA_META_Cursor has been observed.
     // Until that happens cursor_state() returns the default (visible=false)

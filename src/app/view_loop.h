@@ -7,8 +7,10 @@
 #include "app/view_platform.h"
 #include "app/video_pipeline.h"
 #include "client/net/client_session.h"
+#include "client/net/ltr_receiver.h"
 #include "common/utils/spsc_ring.h"
 #include "common/utils/types.h"
+#include <QPointer>
 #include <atomic>
 #include <mutex>
 #include <cstdint>
@@ -17,7 +19,12 @@
 #include <thread>
 #include <vector>
 
+class QFileDialog;
+
 namespace vivora {
+
+class ChatPanel;
+class FileTransferPanel;
 
 struct ViewLoopConfig {
     const char* host_ip = nullptr;
@@ -57,6 +64,12 @@ struct ViewLoopConfig {
     // forwarded to the host inside PerfReport as a hard controller clamp.
     uint16_t view_fps_cap  = 0;
     uint32_t view_max_kbps = 0;
+    // VIV-178: name sent to the host in HELLO; null/empty = the OS hostname.
+    const char* device_name = nullptr;
+    // VIV-153: ask the host for a view-only session (no input, no clipboard).
+    bool view_only = false;
+    // VIV-39: files to send to the host once connected (CLI --send-file).
+    std::vector<std::string> send_files;
     // VIV-54 auto-reconnect budget in milliseconds (client_reconnect_timeout).
     // 0 = disabled (Connected → Disconnected on host timeout, the legacy CLI
     // behaviour).  The GUI populates this from Settings (default 5 min).
@@ -64,6 +77,9 @@ struct ViewLoopConfig {
     // Display label for the reconnect banner ("Reconnecting to <peer>…").
     // Empty falls back to a generic wording.
     const char* peer_label = nullptr;
+    // Unattended-access password for this host (VIV-151).  Empty = ask the
+    // host's user to approve, as before.
+    std::string access_password;
 };
 
 // Iterable view-loop state machine.  Split out of the legacy
@@ -93,6 +109,15 @@ public:
     // to the destructor so callers can re-query exit_code afterwards.
     bool iter();
 
+    // A file transfer is running; the driver should call iter() more often.
+    bool files_active() const { return session_.files_active(); }
+
+    // VIV-196: waiting for the person at the host to accept, and the host
+    // said its access password would do as well.  False once frames flow.
+    bool password_offered() const {
+        return frames_decoded_ == 0 && session_.password_offered();
+    }
+
     int exit_code() const { return exit_code_; }
 
     // Why init() returned false, phrased for a user, or empty when it
@@ -111,6 +136,10 @@ public:
         PeerNotFound,           // rendezvous answered, that peer is not there
         HostUnreachable,        // peer found, but the session never came up
         RelayRefused,           // the relay turned our license down (VIV-143)
+        WrongPassword,          // the host refused our access password (VIV-151)
+        PasswordLocked,         // ...and is refusing more attempts for now
+        NoPassword,             // the host has no access password set
+        PasswordRequired,       // nobody can accept there; its password would (VIV-196)
     };
     ConnectFailure connect_failure() const { return connect_failure_; }
 
@@ -145,7 +174,28 @@ private:
 
     // Loop-local state lifted from the original function locals.
     bool      got_keyframe_      = false;
+    // VIV-119 long-term references the decoder holds (legacy path; the
+    // threaded path keeps its own on the decode thread).
+    client::LtrReceiver ltr_;
+    uint64_t  ltr_recoveries_    = 0;   // recovery pictures accepted
+    uint64_t  keyframes_resynced_ = 0;  // keyframes used to resync
+    // Pictures fed since a recovery picture was accepted, while the decoder
+    // has not yet shown one (-1 = not watching).  See RECOVERY_WATCH_FRAMES.
+    int       recovery_watch_    = -1;
+    uint32_t  last_fed_ts_       = 0;    // wire ts of the last picture decoded
+public:
+    // A decoder that takes a recovery picture without complaint may still
+    // never output another frame (the MF HEVC decoder does, when a
+    // reference it lacks is listed).  If this many pictures go in after a
+    // recovery and nothing comes out, give up on long-term references and
+    // resync with an IDR: a frozen picture is never acceptable.
+    static constexpr int RECOVERY_WATCH_FRAMES = 6;
+private:
     uint64_t  frames_decoded_    = 0;
+    // True once platform.render() has reported a frame.  From then on only
+    // rendered frames are counted: a frame fed this tick and shown the next
+    // would otherwise count twice and the HUD would read ~50% high.
+    bool      render_reports_    = false;
     uint64_t  last_drops_        = 0;
     TimePoint last_idr_request_{};
     TimePoint last_log_time_{};
@@ -173,6 +223,28 @@ private:
     // loop on the next iter().  Atomic: the input callback may fire from the
     // platform's event pump while the menu toggles from the UI thread.
     std::atomic<bool> view_only_{false};
+    // What the menu shows for view-only (ViewOnlyState, VIV-153).
+    uint8_t view_only_state(const client::ClientSession& session) const;
+
+    // VIV-153 text chat.  The panel is created on first use, on this (the
+    // Qt) thread; pump_chat() hands it what the host sent, once per iter.
+    std::unique_ptr<ChatPanel> chat_panel_;
+    void open_chat(bool activate);
+    void pump_chat(client::ClientSession& session);
+
+    // VIV-39 file transfer.  The panel is created on first use, on this (the
+    // Qt) thread; pump_files() feeds it the session's events once per iter.
+    std::unique_ptr<FileTransferPanel> file_panel_;
+    bool cli_files_sent_ = false;
+    // The "Send files" picker.  Non-modal: a modal one would run its own event
+    // loop inside this loop's tick, and the stream would freeze (then time
+    // out) for as long as it stays open.  Owned here, deleted in teardown().
+    // QPointer: it is parented to the stream window and may die with it.
+    QPointer<QFileDialog> file_dialog_;
+    void open_file_panel(bool activate);
+    void send_files(const std::vector<std::string>& paths);
+    void pick_and_send_files();
+    void pump_files(client::ClientSession& session);
     std::atomic<bool> user_disconnect_{false};
 
     // Session uptime for the menu header pill (VIV-74) — stamped once the
@@ -186,6 +258,20 @@ private:
     int       forced_monitor_ms_   = 5000;
     bool      forced_monitor_sent_ = false;
     // Send the forced switch once the delay has elapsed.  No-op when unset.
+    // VIV-97: what the user holds down right now, reported to the host every
+    // INPUT_STATE_MS while anything is held and INPUT_STATE_TAIL times after
+    // everything is released, so a lost key-up cannot stick on the host.
+    static constexpr int INPUT_STATE_MS = 250;
+    static constexpr int INPUT_STATE_TAIL = 3;
+    std::vector<uint16_t> held_keys_;
+    uint8_t held_buttons_ = 0;
+    int state_tail_ = 0;
+    TimePoint last_state_sent_{};
+    void track_input(const protocol::InputEvent& ev);
+    void maybe_send_input_state();
+    void maybe_test_lost_keyup();
+    int test_keyup_stage_ = 0;
+    TimePoint test_keyup_at_{};
     void maybe_force_monitor(client::ClientSession& session);
 
     // Status-overlay driving (VIV-62): "Connecting…" / "Waiting for host to
@@ -196,6 +282,10 @@ private:
     TimePoint   disconnect_at_{};
     static constexpr int DISCONNECT_LINGER_MS = 1800;
     void update_status(const char* text);
+    // The host ended the session on purpose (declined, kicked, wrong
+    // password): show why and linger briefly.  Returns false once the loop
+    // should exit.
+    bool linger_host_disconnect(client::ClientSession& session);
 
     // VIV-54 auto-reconnect UI driving.  peer_label_ backs the banner text;
     // prev_state_ lets iter() spot the Reconnecting → Connected edge so it can
@@ -222,6 +312,8 @@ private:
         bool     keyframe  = false;
         bool     heartbeat = false;
         bool     discontinuity = false;  // VIV-82: refs broken (frame dropped before)
+        // VIV-119: what the host said about this picture (flags 0 = nothing).
+        protocol::RefInfoMessage ref{};
     };
     bool                 threaded_ = false;
     IVideoPipeline*      pipeline_ = nullptr;
@@ -238,6 +330,14 @@ private:
     uint64_t   decode_count_ = 0, render_count_ = 0;
 
     std::atomic<bool>    decode_needs_idr_{false};  // decode → main: reject
+    // VIV-119, decode → main: the decoder holds confirmed long-term
+    // references (so a loss may ask for a recovery picture), and the
+    // references to confirm to the host.
+    std::atomic<bool>     ltr_can_recover_{false};
+    std::atomic<bool>     ltr_reset_req_{false};   // main flushed the decoder
+    std::atomic<uint32_t> ltr_last_fed_ts_{0};     // see last_fed_ts_
+    std::mutex            ltr_ack_mu_;
+    std::vector<uint32_t> ltr_acks_;
     bool                 iter_threaded();
     void                 decode_thread_proc();
 

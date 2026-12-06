@@ -24,6 +24,9 @@ ViewSession::ViewSession(QObject* parent) : QObject(parent) {
     // 1ms idle-sleep; the QTimer paces us for the common case where the
     // network and the decoder both have something to do.
     tick_.setInterval(16);
+    // Precise: a coarse Windows timer resolves to ~15.6 ms, which would turn
+    // the 2 ms file-transfer cadence below back into 16 ms.
+    tick_.setTimerType(Qt::PreciseTimer);
     connect(&tick_, &QTimer::timeout, this, &ViewSession::onTick);
 }
 
@@ -96,6 +99,8 @@ bool ViewSession::start(const GuiViewConfig& cfg) {
     loop_cfg_.relay_server       = cfg_.relay_server.empty()       ? nullptr : cfg_.relay_server.c_str();
     loop_cfg_.relay_session_hex  = cfg_.relay_session_hex.empty()  ? nullptr : cfg_.relay_session_hex.c_str();
     loop_cfg_.license_file       = cfg_.license_file.empty()       ? nullptr : cfg_.license_file.c_str();
+    loop_cfg_.access_password    = cfg_.access_password;
+    loop_cfg_.device_name        = cfg_.device_name.empty()        ? nullptr : cfg_.device_name.c_str();
     loop_cfg_.stop_flag          = &stop_flag_;
     // VIV-23: GUI asks the user before trusting a new / changed peer key.
     loop_cfg_.interactive_trust  = true;
@@ -105,6 +110,7 @@ bool ViewSession::start(const GuiViewConfig& cfg) {
     // VIV-54: auto-reconnect budget (the loop derives the banner peer label
     // from peer_pubkey_hex, so no separate label plumbing is needed).
     loop_cfg_.reconnect_timeout_ms = cfg_.reconnect_timeout_ms;
+    loop_cfg_.view_only            = cfg_.view_only;   // VIV-153
 
     // VIV-22: clipboard sync client-side.  ClipboardSync watches QClipboard
     // on this (GUI) thread; the loop drains/fills the bridge every iter().
@@ -199,6 +205,22 @@ void ViewSession::stop() {
 void ViewSession::onTick() {
     if (!loop_) return;
     const bool keep_going = loop_->iter();
+    if (keep_going) {
+        // VIV-194: the file engine sends whatever its pacing allowed since
+        // the last call, so at 16 ms that is a 16 ms lump on the wire, queued
+        // ahead of our input and stretching the host's video queue.  Poll
+        // every 2 ms while a transfer runs.
+        const int want = loop_->files_active() ? 2 : 16;
+        if (tick_.interval() != want) tick_.setInterval(want);
+        const bool offered = loop_->password_offered();
+        if (offered != passwordOffered_) {
+            passwordOffered_ = offered;
+            emit passwordOfferChanged(offered);
+        }
+    } else if (passwordOffered_) {
+        passwordOffered_ = false;
+        emit passwordOfferChanged(false);
+    }
     if (!keep_going) {
         // VIV-54: a live session can end mid-flight because the host's key
         // changed during an auto-reconnect (possible MITM).  Capture the

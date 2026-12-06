@@ -17,6 +17,9 @@ enum class ApprovalState : int {
     Pending  = 0,
     Approved = 1,
     Rejected = 2,
+    // Refused, but the access password would let this viewer in (VIV-196):
+    // the Windows service, where nobody is there to accept.
+    PasswordRequired = 3,
 };
 
 // Per-connection capabilities granted when the user accepts (VIV-60).
@@ -25,14 +28,15 @@ enum class ApprovalState : int {
 //   audio         — stream host audio to this viewer (enforced, VIV-65 —
 //                   when false the viewer's audio destination is never
 //                   registered with AudioSender, so no audio is sent)
-//   file_transfer — accept file-transfer offers (honoured once VIV-39 lands)
-// input/clipboard/audio are enforced today; file_transfer flag is carried +
-// stored so the feature can gate on it when implemented.
+//   file_transfer — accept files this viewer sends (enforced, VIV-39).  On
+//                   by default like input: a viewer with keyboard control
+//                   can already put any file on the machine.
+// All four are enforced.
 struct CapabilityGrant {
     bool input         = true;
     bool clipboard     = true;
     bool audio         = true;
-    bool file_transfer = false;
+    bool file_transfer = true;
 };
 
 // Shared object that gates incoming host connections behind a user
@@ -51,6 +55,14 @@ public:
         const std::string& peer_code,
         const std::string& pubkey_hex,
         const std::string& ip_port,
+        const std::string& device_name,
+        bool view_only_requested)>;
+    // A viewer got in with the access password (VIV-151): nobody was asked.
+    using PasswordLoginCallback = std::function<void(
+        uint64_t key,
+        const std::string& peer_code,
+        const std::string& pubkey_hex,
+        const std::string& ip_port,
         const std::string& device_name)>;
 
     // Address-key helper.  Stable per (ip, port) tuple.
@@ -63,6 +75,28 @@ public:
         cb_ = std::move(cb);
     }
 
+    // Fired (worker thread) when a viewer got in with the unattended-access
+    // password and so skipped the prompt (VIV-151).  Same arguments as the
+    // pending callback.  The GUI uses it to tell the user someone connected
+    // and, if enabled, to remember the viewer as trusted.
+    void set_password_login_callback(PasswordLoginCallback cb) {
+        std::lock_guard<std::mutex> lock(mu_);
+        password_cb_ = std::move(cb);
+    }
+    void notify_password_login(uint64_t key,
+                               const std::string& peer_code,
+                               const std::string& pubkey_hex,
+                               const std::string& ip_port,
+                               const std::string& device_name) {
+        PasswordLoginCallback cb_copy;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            states_[key] = ApprovalState::Approved;
+            cb_copy = password_cb_;
+        }
+        if (cb_copy) cb_copy(key, peer_code, pubkey_hex, ip_port, device_name);
+    }
+
     // Called by HostSession when a new client has just finished its
     // handshake but is held back from receiving frames until approval.
     // Records Pending and fires the callback (which must be safe to
@@ -71,14 +105,16 @@ public:
                         const std::string& peer_code,
                         const std::string& pubkey_hex,
                         const std::string& ip_port,
-                        const std::string& device_name) {
+                        const std::string& device_name,
+                        bool view_only_requested = false) {
         OnPendingCallback cb_copy;
         {
             std::lock_guard<std::mutex> lock(mu_);
             states_[key] = ApprovalState::Pending;
             cb_copy = cb_;
         }
-        if (cb_copy) cb_copy(key, peer_code, pubkey_hex, ip_port, device_name);
+        if (cb_copy) cb_copy(key, peer_code, pubkey_hex, ip_port, device_name,
+                             view_only_requested);
     }
 
     // GUI thread sets the resolution after the popup closes.  No-op if
@@ -120,9 +156,21 @@ public:
     // HostSession calls this when a client is erased (timeout or
     // explicit reject) so we don't leak stale entries.
     void forget(uint64_t key) {
+        std::function<void(uint64_t)> cb_copy;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            states_.erase(key);
+            grants_.erase(key);
+            cb_copy = ended_cb_;
+        }
+        if (cb_copy) cb_copy(key);
+    }
+
+    // Fired (worker thread) from forget(): the client at `key` is gone.  The
+    // GUI uses it to end the "connected with your password" banner (VIV-151).
+    void set_ended_callback(std::function<void(uint64_t key)> cb) {
         std::lock_guard<std::mutex> lock(mu_);
-        states_.erase(key);
-        grants_.erase(key);
+        ended_cb_ = std::move(cb);
     }
 
     // VIV-52 immediate session kick.  The GUI thread queues the lowercase
@@ -147,6 +195,8 @@ private:
     std::unordered_map<uint64_t, CapabilityGrant> grants_;
     std::unordered_set<std::string> kick_pubkeys_;
     OnPendingCallback cb_;
+    PasswordLoginCallback password_cb_;
+    std::function<void(uint64_t)> ended_cb_;
 };
 
 } // namespace vivora::host

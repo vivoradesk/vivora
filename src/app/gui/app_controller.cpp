@@ -4,8 +4,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <thread>
 #include "app/gui/app_controller.h"
+#include "app/gui/machine_install.h"
+#include "app/gui/service_link.h"
+#include "app/chat_sound.h"
+#include "app/gui/wake_on_lan.h"
+#include <QFileDialog>
 
+#include <QTime>
 #include <QFontDatabase>
 
 #include "app/gui/address_book.h"
@@ -18,6 +26,7 @@
 #include "app/gui/view_session.h"
 #endif
 
+#include "common/crypto/access_password.h"
 #include "common/crypto/host_identity.h"
 #include "common/crypto/license_pubkey.h"
 #include "common/crypto/license_token.h"
@@ -28,12 +37,14 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QJsonObject>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QUrl>
 
@@ -136,6 +147,46 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     hostWorker_ = std::make_unique<HostWorker>(this);
     myDevices_  = std::make_unique<DeviceMeshModel>(this);   // VIV-52
 
+    // VIV-152 machine-wide install: the service hosts, this app only views.
+    machineService_ = machine_install::service_installed();
+    if (machineService_) {
+        machinePeerCode_ = machine_install::machine_peer_code();
+        log::info("AppController", "Vivora service present (code %s); app sharing disabled",
+                  machinePeerCode_.isEmpty() ? "not yet published"
+                                             : machinePeerCode_.toUtf8().constData());
+        // VIV-195: the service's viewers reach the person here through this.
+        serviceLink_ = std::make_unique<ServiceLink>(this);
+        serviceLink_->onChat = [this](const QString& from, const QString& text) {
+            deliverHostChat(from, text);
+        };
+        serviceLink_->onFileEvent = [this](const vivora::host::HostFileEvent& he) {
+            deliverHostFileEvent(he);
+        };
+        connect(serviceLink_.get(), &ServiceLink::connectedChanged,
+                this, &AppController::serviceLinkedChanged);
+        connect(serviceLink_.get(), &ServiceLink::viewersChanged, this, [this] {
+            clientCount_ = serviceLink_->viewers();
+            emit clientCountChanged();
+        });
+        serviceLink_->start();
+        if (machinePeerCode_.isEmpty()) {
+            // A service installed a moment ago publishes its code on its
+            // first start; look again for a while.
+            auto* t = new QTimer(this);
+            t->setInterval(3000);
+            connect(t, &QTimer::timeout, this, [this, t] {
+                const QString c = machine_install::machine_peer_code();
+                if (c.isEmpty()) return;
+                machinePeerCode_ = c;
+                emit machinePeerCodeChanged();
+                t->stop();
+                t->deleteLater();
+            });
+            t->start();
+        }
+    }
+    machine_install::retire_per_user_install();
+
     // VIV-53 approval gate.  Lives here (shared_ptr) and gets handed
     // to the worker via HostWorkerConfig.  The callback runs on the
     // worker thread; we bounce to the GUI thread via QMetaObject so
@@ -145,13 +196,14 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                                        const std::string& peer_code,
                                        const std::string& pubkey_hex,
                                        const std::string& ip_port,
-                                       const std::string& device_name) {
+                                       const std::string& device_name,
+                                       bool view_only) {
         QString k        = QString::number(key);
         QString code     = QString::fromStdString(peer_code);
         QString pubkey   = QString::fromStdString(pubkey_hex);
         QString ip       = QString::fromStdString(ip_port);
         QString name     = QString::fromStdString(device_name);
-        QMetaObject::invokeMethod(this, [this, k, code, pubkey, ip, name] {
+        QMetaObject::invokeMethod(this, [this, k, code, pubkey, ip, name, view_only] {
             // Apply the approval policy here (GUI thread) so HostSession
             // stays dumb — it just reports Pending, we decide.
             //   0 = always_prompt        → show dialog
@@ -188,16 +240,19 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                 || (mode == 1 && recognized);
             if (autoAccept) {
                 // An account device with no address-book row gets FULL
-                // control (input+clipboard+audio ON, file OFF) — the fixed
+                // control (input, clipboard, audio and files) — the fixed
                 // product decision for own-device auto-accept.  If a peer row
                 // already exists, keep reusing its stored grant (VIV-60) so a
                 // view-only trusted peer stays view-only.
+                // VIV-39: a stored grantFile=false predates file transfer (the
+                // toggle could not be switched on), so it is no real choice;
+                // follow the input grant there instead.
                 const bool gi = peer ? peer->grantInput     : true;
                 const bool gc = peer ? peer->grantClipboard : true;
                 const bool ga = peer ? peer->grantAudio     : true;
-                const bool gf = peer ? peer->grantFile      : false;
+                const bool gf = peer ? (peer->grantFile || peer->grantInput) : true;
                 if (accountDevice && !peer)
-                    approveConnection(k, false, true, true, true, false);
+                    approveConnection(k, false, true, true, true, true);
                 else
                     approveConnection(k, false, gi, gc, ga, gf);
                 return;
@@ -208,20 +263,109 @@ AppController::AppController(QObject* parent) : QObject(parent) {
             if (tray_) tray_->notify("Vivora — incoming connection",
                 QString("A peer (%1) wants to view your desktop.").arg(ip));
             emit connectionApprovalRequested(k, code, pubkey, ip,
-                                             recognized, seenCount, name);
+                                             recognized, seenCount, name,
+                                             view_only);
+        }, Qt::QueuedConnection);
+    });
+    // VIV-151: a viewer got in with the unattended-access password.  Nobody
+    // clicked anything, so say so, and remember the device if the user asked
+    // for that (it then skips the password next time, and can be revoked by
+    // clearing its trusted flag in the address book).
+    approvalGate_->set_password_login_callback([this](uint64_t key,
+                                                      const std::string& peer_code,
+                                                      const std::string& pubkey_hex,
+                                                      const std::string& ip_port,
+                                                      const std::string& device_name) {
+        const QString code   = QString::fromStdString(peer_code);
+        const QString pubkey = QString::fromStdString(pubkey_hex);
+        const QString ip     = QString::fromStdString(ip_port);
+        const QString name   = QString::fromStdString(device_name);
+        QMetaObject::invokeMethod(this, [this, key, code, pubkey, ip, name] {
+            if (peers_ && !pubkey.isEmpty()) {
+                peers_->touchIncoming(pubkey, code);
+                if (settings_ && settings_->rememberPasswordDevices())
+                    peers_->setTrustedByPubkey(pubkey, true);
+            }
+            const QString who = name.isEmpty() ? (code.isEmpty() ? ip : code) : name;
+            const QString msg = QString("%1 connected with your access password.").arg(who);
+            // Nobody approved this one, so it must not slip past unseen.
+            // Main.qml shows a banner for as long as the session lasts, and
+            // it has no close button: the viewer controls this desktop and
+            // would otherwise be able to click it away.  When the session
+            // ends the row stays, now with a close button.
+            PasswordSession ps;
+            ps.id      = ++passwordSessionSeq_;
+            ps.gateKey = key;
+            ps.name    = who;
+            ps.pubkey  = pubkey;
+            ps.since   = QTime::currentTime().toString("HH:mm");
+            ps.active  = true;
+            passwordSessions_.append(ps);
+            emit passwordSessionsChanged();
+            if (tray_) tray_->notify("Vivora", msg);
+        }, Qt::QueuedConnection);
+    });
+    approvalGate_->set_ended_callback([this](uint64_t key) {
+        QMetaObject::invokeMethod(this, [this, key] {
+            // Still waiting for an answer: there is nobody left to answer
+            // for, so take the question down (VIV-196).
+            const QString k = QString::number(key);
+            if (pendingApprovals_.remove(k)) {
+                log::info("AppController", "Viewer at key=%llu left before an answer; prompt withdrawn",
+                          static_cast<unsigned long long>(key));
+                emit connectionApprovalWithdrawn(k);
+            }
+            bool changed = false;
+            for (PasswordSession& ps : passwordSessions_) {
+                if (!ps.active || ps.gateKey != key) continue;
+                // The viewer is gone, so the row may now be dismissed.
+                ps.active = false;
+                ps.until  = QTime::currentTime().toString("HH:mm");
+                changed   = true;
+            }
+            if (changed) {
+                trimEndedPasswordSessions();
+                emit passwordSessionsChanged();
+            }
         }, Qt::QueuedConnection);
     });
     connect(hostWorker_.get(), &HostWorker::stopped, this, [this] {
         sharing_     = false;
         clientCount_ = 0;
+        bool endedAny = false;
+        for (PasswordSession& ps : passwordSessions_) {
+            if (!ps.active) continue;
+            ps.active = false;
+            ps.until  = QTime::currentTime().toString("HH:mm");
+            endedAny  = true;
+        }
+        if (endedAny) {
+            trimEndedPasswordSessions();
+            emit passwordSessionsChanged();
+        }
         // VIV-22: the worker thread has exited (stop() joins), so nothing
         // touches the bridge anymore — safe to drop the clipboard pair.
         hostClipboardSync_.reset();
         hostClipboardBridge_.reset();
+        hostChatBridge_.reset();   // VIV-153
+        hostFileBridge_.reset();   // VIV-39
         emit sharingChanged();
         emit clientCountChanged();
         if (tray_) tray_->setSharing(sharing_, clientCount_);
         log::info("AppController", "Host worker stopped");
+        autoRestarting_ = false;   // that share is over, however it started
+        if (restartPending_) {
+            restartPending_ = false;
+            scheduleSharingRestart();
+        }
+    });
+    connect(hostWorker_.get(), &HostWorker::captureLost, this, [this] {
+        // VIV-192: the share is ending because capture died, not because
+        // anyone asked.  Start it again once the worker has unwound --
+        // the same thing a manual Pause + Resume does.
+        log::warn("AppController", "Screen capture lost -- sharing will restart");
+        restartPending_ = true;
+        restartDelayMs_ = 2000;
     });
     connect(hostWorker_.get(), &HostWorker::initWarning, this,
             [this](QString reason) {
@@ -235,6 +379,22 @@ AppController::AppController(QObject* parent) : QObject(parent) {
             [this](QString reason) {
         log::error("AppController", "Host init failed: %s",
                    reason.toUtf8().constData());
+        // VIV-192: an automatic restart that failed (say the portal is not
+        // ready yet right after resume) keeps trying, quietly and slower.
+        if (autoRestarting_) {
+            autoRestarting_ = false;
+            restartPending_ = true;
+            restartDelayMs_ = 10000;
+            pollTimer_.stop();
+            if (sharing_) {
+                sharing_     = false;
+                clientCount_ = 0;
+                emit sharingChanged();
+                emit clientCountChanged();
+            }
+            if (tray_) tray_->setSharing(false, 0);
+            return;
+        }
         // VIV-111: roll the advertised state back to "not sharing" so the UI /
         // tray never claim an active share the host can't actually serve.  The
         // stopped() signal also clears this once the worker thread unwinds, but
@@ -279,9 +439,19 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         hostWorker_->requestRendezvousRefresh();
     });
 
-    pollTimer_.setInterval(500);
+    // 250 ms: also the delay before a viewer's chat message shows (VIV-153).
+    pollTimer_.setInterval(250);
     connect(&pollTimer_, &QTimer::timeout, this, [this] {
         if (!hostWorker_->running()) return;
+        // VIV-153: chat from viewers.
+        if (hostChatBridge_) {
+            for (auto& line : hostChatBridge_->take_inbound())
+                deliverHostChat(QString::fromStdString(line.from), QString::fromStdString(line.text));
+        }
+        // VIV-39: file transfers with viewers.
+        if (hostFileBridge_) {
+            for (const auto& he : hostFileBridge_->take_events()) deliverHostFileEvent(he);
+        }
         const int n = hostWorker_->clientCount();
         if (n != clientCount_) {
             clientCount_ = n;
@@ -362,7 +532,8 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                 "424242", "civic-panda-4644",
                 "6d2e0c4a7f3b9e1182a4c5d6e7f8091a2b3c4d5e6f70812233445566778899aa",
                 "198.51.100.24:62378", /*recognized=*/false, /*seenCount=*/0,
-                "John's MacBook Pro");
+                "John's MacBook Pro",
+                qEnvironmentVariableIsSet("VIVORA_FAKE_APPROVAL_VIEW_ONLY"));
         });
     }
 }
@@ -379,6 +550,7 @@ void AppController::setTray(Tray* tray) {
     connect(tray_, &Tray::quitRequested,     this, &AppController::quit);
     tray_->setSharing(sharing_, clientCount_);
     tray_->setPro(licensePro_);
+    if (machineService_) tray_->setMachineMode();
 }
 
 void AppController::loadIdentity() {
@@ -392,10 +564,245 @@ void AppController::loadIdentity() {
     // VIV-23: canonical short fingerprint for out-of-band verification.
     myFingerprint_ = QString::fromStdString(crypto::key_fingerprint(kp.public_key));
     emit identityChanged();
+    refreshAccessPasswordState();
+}
+
+// -- Unattended access (VIV-151) ---------------------------------------------
+
+void AppController::refreshAccessPasswordState() {
+    // VIV-184: with the service hosting, the password that counts is the
+    // service's, and only the service can say whether it has one.
+    if (machineService_) {
+        const bool set = machine_install::machine_access_password_state() == 1;
+        if (set != accessPasswordSet_) {
+            accessPasswordSet_ = set;
+            emit accessPasswordChanged();
+        }
+        return;
+    }
+    crypto::KeyPair kp;
+    bool set = false;
+    if (crypto::load_or_create_host_identity(kp, "")) {
+        uint8_t psk[crypto::ACCESS_PSK_SIZE];
+        set = crypto::load_access_psk(crypto::access_psk_path_for(), kp.public_key, psk);
+        std::memset(psk, 0, sizeof(psk));
+    }
+    kp.wipe();
+    if (set != accessPasswordSet_) {
+        accessPasswordSet_ = set;
+        emit accessPasswordChanged();
+    }
+}
+
+int AppController::minAccessPasswordLength() const {
+    return static_cast<int>(crypto::MIN_ACCESS_PASSWORD_LEN);
+}
+
+bool AppController::setAccessPassword(const QString& password) {
+    std::string pw = password.toStdString();
+    if (pw.size() < crypto::MIN_ACCESS_PASSWORD_LEN || accessPasswordBusy_) return false;
+    accessPasswordBusy_ = true;
+    emit accessPasswordChanged();
+    QPointer<AppController> self(this);
+    if (machineService_) {
+        // VIV-184: the service's password, set by an elevated copy of this
+        // exe.  It blocks on the UAC prompt, so off the GUI thread too.
+        std::thread([self, pw = std::move(pw)]() mutable {
+            const auto r = machine_install::set_machine_access_password(pw);
+            std::fill(pw.begin(), pw.end(), '\0');
+            QMetaObject::invokeMethod(qApp, [self, r] {
+                if (self) self->finishMachinePasswordChange(r, true);
+            }, Qt::QueuedConnection);
+        }).detach();
+        return true;
+    }
+    // Argon2id takes a few hundred ms and 64 MiB: keep it off the GUI thread.
+    std::thread([self, pw = std::move(pw)]() mutable {
+        bool ok = false;
+        crypto::KeyPair kp;
+        if (crypto::load_or_create_host_identity(kp, "")) {
+            uint8_t psk[crypto::ACCESS_PSK_SIZE];
+            ok = crypto::derive_access_psk(pw, kp.public_key, psk)
+              && crypto::save_access_psk(crypto::access_psk_path_for(), kp.public_key, psk);
+            std::memset(psk, 0, sizeof(psk));
+        }
+        kp.wipe();
+        std::fill(pw.begin(), pw.end(), '\0');
+        QMetaObject::invokeMethod(qApp, [self, ok] {
+            if (!self) return;
+            self->accessPasswordBusy_ = false;
+            self->refreshAccessPasswordState();
+            emit self->accessPasswordChanged();
+            if (self->hostWorker_) self->hostWorker_->requestAccessPasswordReload();
+            log::info("AppController", "Access password %s", ok ? "saved" : "NOT saved");
+            emit self->toastRequested(ok
+                ? QStringLiteral("Access password saved")
+                : QStringLiteral("Could not save the access password"));
+        }, Qt::QueuedConnection);
+    }).detach();
+    return true;
+}
+
+void AppController::clearAccessPassword() {
+    if (machineService_) {
+        if (accessPasswordBusy_) return;
+        accessPasswordBusy_ = true;
+        emit accessPasswordChanged();
+        QPointer<AppController> self(this);
+        std::thread([self] {
+            const auto r = machine_install::clear_machine_access_password();
+            QMetaObject::invokeMethod(qApp, [self, r] {
+                if (self) self->finishMachinePasswordChange(r, false);
+            }, Qt::QueuedConnection);
+        }).detach();
+        return;
+    }
+    const bool ok = crypto::clear_access_psk(crypto::access_psk_path_for());
+    refreshAccessPasswordState();
+    if (hostWorker_) hostWorker_->requestAccessPasswordReload();
+    log::info("AppController", "Access password %s", ok ? "cleared" : "NOT cleared");
+    emit toastRequested(ok ? QStringLiteral("Password access turned off")
+                           : QStringLiteral("Could not remove the access password"));
+}
+
+void AppController::finishMachinePasswordChange(machine_install::ElevatedResult r, bool set) {
+    using machine_install::ElevatedResult;
+    accessPasswordBusy_ = false;
+    refreshAccessPasswordState();
+    emit accessPasswordChanged();
+    log::info("AppController", "Service access password %s: %s", set ? "set" : "clear",
+              r == ElevatedResult::Ok ? "done"
+              : r == ElevatedResult::Cancelled ? "cancelled" : "failed");
+    QString msg;
+    if (r == ElevatedResult::Ok)
+        msg = set ? QStringLiteral("Access password saved")
+                  : QStringLiteral("Password access turned off");
+    else if (r == ElevatedResult::Cancelled)
+        msg = QStringLiteral("Not changed: this needs administrator rights");
+    else
+        msg = set ? QStringLiteral("Could not save the access password")
+                  : QStringLiteral("Could not remove the access password");
+    emit toastRequested(msg);
+}
+
+void AppController::connectWithPassword(const QString& peerCodeOrHex,
+                                        const QString& password,
+                                        bool viewOnly) {
+    // VIV-196: entered while the plain connect still waits for someone to
+    // accept -- that one is no longer wanted.
+    if (ViewSession* waiting = offeredViews_.take(peerCodeOrHex)) {
+        log::info("AppController", "Password entered while waiting; replacing that session");
+        waiting->supersede();
+        emit passwordOfferEnded(peerCodeOrHex);
+    }
+    connectToPeer(peerCodeOrHex, QString(), viewOnly, password);
+}
+
+QVariantList AppController::passwordSessions() const {
+    QVariantList out;
+    for (const PasswordSession& ps : passwordSessions_) {
+        QVariantMap m;
+        m["key"]    = QString::number(ps.id);
+        m["name"]   = ps.name;
+        m["since"]  = ps.since;
+        m["until"]  = ps.until;
+        m["active"] = ps.active;
+        out.append(m);
+    }
+    return out;
+}
+
+void AppController::disconnectPasswordSession(const QString& key) {
+    const quint64 id = key.toULongLong();
+    for (const PasswordSession& ps : passwordSessions_) {
+        if (ps.id != id || !ps.active || ps.pubkey.isEmpty()) continue;
+        // The owner wants this device out, so it must not come straight
+        // back as a remembered device: drop the trust "Remember password
+        // devices" gave it.  It can still return with the password.
+        if (peers_) peers_->setTrustedByPubkey(ps.pubkey, false);
+        // Kick by static key; the worker drops the viewer on its next poll
+        // and the gate's ended callback then marks the row ended.
+        if (approvalGate_)
+            approvalGate_->request_kick(ps.pubkey.toLower().toStdString());
+        log::info("AppController", "Password session %s disconnected by the owner",
+                  ps.name.toUtf8().constData());
+        return;
+    }
+}
+
+void AppController::trimEndedPasswordSessions() {
+    // Ended rows are history, so only the newest few are worth the space; the
+    // banner must not grow down the window when nobody dismisses them.  Live
+    // rows are never dropped: each is someone on this desktop right now.
+    constexpr int kMaxEnded = 3;
+    int ended = 0;
+    for (const PasswordSession& ps : passwordSessions_)
+        if (!ps.active) ++ended;
+    // Rows are in arrival order, so the first ended ones are the oldest.
+    for (int i = 0; i < passwordSessions_.size() && ended > kMaxEnded;) {
+        if (!passwordSessions_[i].active) {
+            passwordSessions_.removeAt(i);
+            --ended;
+        } else {
+            ++i;
+        }
+    }
+}
+
+void AppController::dismissPasswordSession(const QString& key) {
+    const quint64 id = key.toULongLong();
+    for (int i = 0; i < passwordSessions_.size(); ++i) {
+        // Only ended rows: a live one stays until its viewer has left.
+        if (passwordSessions_[i].id == id && !passwordSessions_[i].active) {
+            passwordSessions_.removeAt(i);
+            emit passwordSessionsChanged();
+            return;
+        }
+    }
+}
+
+void AppController::scheduleSharingRestart() {
+    // A restart that then ran for a good while used none of the budget:
+    // the next suspend, days later, starts counting from zero again.
+    const auto now = std::chrono::steady_clock::now();
+    if (lastAutoRestart_ != std::chrono::steady_clock::time_point{}
+        && now - lastAutoRestart_ > std::chrono::minutes(10))
+        autoRestarts_ = 0;
+    lastAutoRestart_ = now;
+    if (autoRestarts_ >= 30) {
+        log::warn("AppController", "Sharing restart gave up after %d attempts",
+                  autoRestarts_);
+        emit toastRequested(QStringLiteral(
+            "Screen sharing stopped and could not be restarted. Resume it to try again."));
+        if (tray_) tray_->notify("Vivora: sharing stopped",
+                                 "Screen capture stopped. Resume sharing to try again.");
+        return;
+    }
+    ++autoRestarts_;
+    log::info("AppController", "Restarting sharing in %d ms (attempt %d)",
+              restartDelayMs_, autoRestarts_);
+    restartPending_ = true;   // a Pause before the timer fires cancels it
+    QTimer::singleShot(restartDelayMs_, this, [this] {
+        if (!restartPending_ || sharing_) return;
+        restartPending_ = false;
+        autoRestarting_ = true;
+        startSharing();
+    });
 }
 
 void AppController::startSharing() {
     if (sharing_) return;
+    if (machineService_) {
+        // VIV-152: the service already hosts this machine on the same port.
+        log::info("AppController", "Not sharing from the app: the Vivora service hosts this machine");
+        return;
+    }
+    // A start the user asked for resets the automatic-restart budget
+    // (VIV-192); an automatic one spends it.
+    if (!autoRestarting_) {
+        autoRestarts_   = 0;
+        restartPending_ = false;
+    }
 
 #ifdef VIVORA_MACOS
     // VIV-111: preflight the Screen Recording (TCC) grant BEFORE flipping into
@@ -455,6 +862,11 @@ void AppController::startSharing() {
     // would double-delete in ~AppController).
     hostClipboardSync_   = std::make_unique<ClipboardSync>(hostClipboardBridge_);
     wc.clipboard         = hostClipboardBridge_;
+    hostChatBridge_      = std::make_shared<vivora::ChatBridge>();   // VIV-153
+    wc.chat              = hostChatBridge_;
+    hostFileBridge_      = std::make_shared<vivora::FileBridge>();   // VIV-39
+    wc.files             = hostFileBridge_;
+    wc.file_receive_dir  = fileReceiveDir().toStdString();
 
     sharing_     = true;
     clientCount_ = 0;
@@ -471,6 +883,9 @@ void AppController::startSharing() {
 }
 
 void AppController::stopSharing() {
+    // A Pause also cancels a pending automatic restart (VIV-192).
+    restartPending_ = false;
+    autoRestarting_ = false;
     if (!sharing_) return;
     log::info("AppController", "Stop sharing requested");
     pollTimer_.stop();
@@ -479,9 +894,11 @@ void AppController::stopSharing() {
 }
 
 void AppController::connectToPeer(const QString& peerCodeOrHex,
-                                 const QString& accountPubkeyHex) {
-    log::info("AppController", "Connect requested: %s",
-              peerCodeOrHex.toUtf8().constData());
+                                 const QString& accountPubkeyHex,
+                                 bool viewOnly,
+                                 const QString& accessPassword) {
+    log::info("AppController", "Connect requested: %s%s",
+              peerCodeOrHex.toUtf8().constData(), viewOnly ? " (view-only)" : "");
 #if defined(VIVORA_WINDOWS) || defined(VIVORA_MACOS) || defined(VIVORA_LINUX)
     // Whether this dial skipped the Vivora relay because there is no Pro
     // licence.  Captured into the finished() handler below so a failure can
@@ -508,8 +925,12 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
         relayGatedThisDial = gated;
     }
     vc.license_file       = settings_->licenseFile().toStdString();
+    vc.access_password    = accessPassword.toStdString();
     vc.view_fps_cap       = settings_->viewFpsCap();
     vc.view_max_kbps      = settings_->viewMaxKbps();
+    // VIV-178: the host shows the name chosen in My devices, not the hostname.
+    vc.device_name        = settings_->deviceName().toStdString();
+    vc.view_only          = viewOnly;   // VIV-153
     // VIV-54: keep the stream window open and auto-reconnect for up to the
     // configured budget when the host drops (minutes → ms; 0 = disabled).
     vc.reconnect_timeout_ms = static_cast<uint32_t>(
@@ -517,8 +938,24 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
 
     auto vs = std::make_unique<ViewSession>(this);
     ViewSession* vs_ptr = vs.get();
+    // VIV-196: offer the password while this waits for approval.
+    connect(vs_ptr, &ViewSession::passwordOfferChanged, this,
+            [this, vs_ptr, dial = peerCodeOrHex, viewOnly](bool offered) {
+        if (offered) {
+            offeredViews_.insert(dial, vs_ptr);
+            emit passwordOffered(dial, viewOnly);
+            emit showWindowRequested();
+        } else if (offeredViews_.value(dial) == vs_ptr) {
+            offeredViews_.remove(dial);
+            emit passwordOfferEnded(dial);
+        }
+    });
     connect(vs_ptr, &ViewSession::finished, this,
-            [this, vs_ptr, dial = peerCodeOrHex, relayGatedThisDial] {
+            [this, vs_ptr, dial = peerCodeOrHex, relayGatedThisDial, viewOnly] {
+        if (offeredViews_.value(dial) == vs_ptr) {   // VIV-196
+            offeredViews_.remove(dial);
+            emit passwordOfferEnded(dial);
+        }
         // VIV-54: capture a pending TOFU trust question (host key changed during
         // an auto-reconnect) BEFORE the session is destroyed by erase().
         const bool trustBroken = vs_ptr->trustPromptPending();
@@ -539,6 +976,14 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
         const bool relayWouldHelp  =
             relayGatedThisDial &&
             vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::HostUnreachable;
+        // VIV-151: the host refused our password -- ask again rather than toast.
+        // VIV-196: or it wants one we did not give.
+        const bool passwordRefused =
+            vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::WrongPassword
+            || vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::PasswordLocked
+            || vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::PasswordRequired;
+        // VIV-196: replaced by a password dial; nothing to tell the user.
+        const bool superseded = vs_ptr->superseded();
         // VIV-143: the relay rejected the token we hold.  Pull a fresh one now
         // rather than at the next hourly check, so a retry can succeed.
         if (vs_ptr->connectFailure() == ViewLoopState::ConnectFailure::RelayRefused
@@ -568,11 +1013,15 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
                 break;
             }
         }
-        log::info("AppController", "View session ended (%d remaining)", activeViews_);
+        log::info("AppController", "View session ended (%d remaining, failure=%d)", activeViews_,
+                  static_cast<int>(vs_ptr->connectFailure()));
         // Raise the same VIV-23 dialog the initial-connect path uses; on
         // consent resolveTrustPrompt() re-pins and re-dials `dial`.
-        if (trustBroken) {
+        if (superseded) {
+            // fall through to nothing: the password session took over
+        } else if (trustBroken) {
             trustDial_   = dial;
+            trustViewOnly_ = viewOnly;
             trustCode_   = code;
             trustNewHex_ = newHex;
             const QString newFp = QString::fromStdString(
@@ -580,6 +1029,9 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
             const QString oldFp = QString::fromStdString(
                 crypto::key_fingerprint_hex(oldHex.toStdString()));
             emit trustPromptRequested(code, newFp, oldFp, mismatch);
+            emit showWindowRequested();
+        } else if (passwordRefused) {
+            emit passwordRequired(dial, failReason, viewOnly);
             emit showWindowRequested();
         } else if (neverConnected) {
             // Say WHY.  This used to be one balloon reading "Could not connect
@@ -639,6 +1091,118 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
 #endif
 }
 
+void AppController::reportWakeInfo(bool force) {
+    if (!settings_ || !cloud_.hasToken()) return;
+    const WakeInfo info = collectWakeInfo();
+    const QString key = info.macs.join(',') + '|' + info.broadcasts.join(',');
+    if (!force && key == lastWakeInfo_) return;
+    lastWakeInfo_ = key;
+    log::info("AppController", "Wake info: %s", key.toUtf8().constData());
+    cloud_.reportWakeInfo(settings_->clientId(), info.macs, info.broadcasts);
+}
+
+void AppController::wakeDevice(const QString& deviceId, const QString& deviceName) {
+    if (deviceId.isEmpty()) return;
+    log::info("AppController", "Wake requested for %s", deviceId.toUtf8().constData());
+    wakeNames_.insert(deviceId, deviceName);
+    cloud_.wakeDevice(deviceId);
+}
+
+void AppController::deliverHostChat(const QString& from, const QString& text) {
+    emit hostChatReceived(from, text);
+    if (tray_) tray_->notify(QStringLiteral("Message from %1").arg(from), text);
+    play_chat_sound(/*with_tray_balloon=*/tray_ != nullptr);
+}
+
+void AppController::deliverHostFileEvent(const vivora::host::HostFileEvent& he) {
+    using E = vivora::protocol::FileTransferEngine::Event;
+    const E& e = he.ev;
+    static const char* const kState[] = {
+        "offered", "started", "progress", "completed", "failed", "cancelled"};
+    QVariantMap t;
+    t["key"]      = QString::number(he.client_key);
+    t["id"]       = static_cast<int>(e.id);
+    t["incoming"] = e.incoming;
+    t["from"]     = QString::fromStdString(he.from);
+    t["name"]     = QString::fromStdString(e.name);
+    t["size"]     = static_cast<double>(e.size);
+    t["done"]     = static_cast<double>(e.done);
+    t["state"]    = QString(kState[e.type]);
+    t["path"]     = QString::fromStdString(e.path);
+    t["error"]    = QString::fromStdString(e.error);
+    emit hostFileEvent(t);
+    // The person at the host should know a file arrived: it may have come
+    // from a session they didn't start.
+    if (e.incoming && e.type == E::Started)
+        emit toastRequested(QString("Receiving %1 from %2")
+                                .arg(t["name"].toString(), t["from"].toString()));
+    if (e.incoming && e.type == E::Completed && tray_)
+        tray_->notify(QString("File from %1").arg(t["from"].toString()),
+                      QString("%1 saved to %2").arg(
+                          t["name"].toString(),
+                          QFileInfo(t["path"].toString()).absolutePath()));
+}
+
+bool AppController::serviceLinked() const {
+    return serviceLink_ && serviceLink_->connected();
+}
+
+bool AppController::sendHostChat(const QString& text) {
+    const QString t = text.trimmed();
+    if (t.isEmpty() || clientCount_ <= 0) return false;
+    if (serviceLinked()) return serviceLink_->sendChat(t);   // VIV-195
+    if (!hostChatBridge_ || !sharing_) return false;
+    hostChatBridge_->push_outbound(t.toStdString());
+    return true;
+}
+
+QString AppController::fileReceiveDir() const {
+    const QString d = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    return QDir::toNativeSeparators(d.isEmpty() ? QDir::homePath() : d);
+}
+
+void AppController::pickAndSendFiles() {
+    if (serviceLinked() && clientCount_ > 0) {   // VIV-195: the service sends them
+        const QStringList files = QFileDialog::getOpenFileNames(
+            nullptr, "Send files to the viewers",
+            QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
+        for (const QString& f : files) serviceLink_->sendFile(f);
+        return;
+    }
+    if (!hostFileBridge_ || !sharing_ || clientCount_ <= 0) {
+        emit toastRequested("Nobody is connected to send files to.");
+        return;
+    }
+    const QStringList files = QFileDialog::getOpenFileNames(
+        nullptr, "Send files to the viewers",
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
+    for (const QString& f : files) {
+        vivora::FileBridge::Command c;
+        c.type = vivora::FileBridge::Command::Send;
+        c.path = f.toStdString();
+        hostFileBridge_->push_command(std::move(c));
+    }
+}
+
+void AppController::cancelHostFile(const QString& clientKey, int id, bool incoming) {
+    if (serviceLinked()) {   // VIV-195
+        serviceLink_->cancelFile(clientKey.toULongLong(), static_cast<uint32_t>(id), incoming);
+        return;
+    }
+    if (!hostFileBridge_) return;
+    vivora::FileBridge::Command c;
+    c.type       = vivora::FileBridge::Command::Cancel;
+    c.client_key = clientKey.toULongLong();
+    c.id         = static_cast<uint32_t>(id);
+    c.incoming   = incoming;
+    hostFileBridge_->push_command(std::move(c));
+}
+
+void AppController::showFileInFolder(const QString& path) {
+    if (path.isEmpty()) return;
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+}
+
 void AppController::connectToAccountDevice(const QString& peerCode,
                                            const QString& pubkeyHex) {
     // VIV-52: connecting to one of our own account devices.  Pre-pin its
@@ -680,6 +1244,8 @@ void AppController::resolveTrustPrompt(bool trust) {
     // trustDial_.  Trusting persists the pin (replacing a mismatched one)
     // and simply re-dials — the retry then passes the pin check.
     const QString dial = trustDial_;
+    const bool viewOnly = trustViewOnly_;
+    trustViewOnly_ = false;
     const QString code = trustCode_;
     const QString hex  = trustNewHex_;
     trustDial_.clear();
@@ -705,7 +1271,7 @@ void AppController::resolveTrustPrompt(bool trust) {
     }
     log::info("AppController", "Pinned key for '%s' — reconnecting",
               code.toUtf8().constData());
-    connectToPeer(dial);
+    connectToPeer(dial, QString(), viewOnly);
 }
 
 void AppController::copyToClipboard(const QString& text) {
@@ -1012,8 +1578,19 @@ void AppController::logIn(const QString& email, const QString& password) {
     cloud_.login(email, password);
 }
 
-void AppController::logOut() {
+void AppController::logOut(bool leaveAccount) {
     stopDeviceMesh();            // VIV-52: drop presence + stream first
+
+    // VIV-182: clearing the token alone left this device's row in the
+    // account, so every other device in it kept auto-accepting this one
+    // (own devices skip the prompt in every approval mode) after the user
+    // had signed out.  Delete the row while we still hold the token;
+    // deleteDevice() builds the request right away, so clearing the token
+    // below does not race it.  Signing in again re-registers the device.
+    if (leaveAccount && cloud_.hasToken()) {
+        log::info("AppController", "Signing out: removing this device from the account");
+        cloud_.deleteDevice(settings_->clientId());
+    }
 
     // VIV-52: fully disconnect this device BOTH ways so a removed device stops
     // sharing and stops viewing.  stopSharing() no-ops when not hosting; each
@@ -1068,7 +1645,14 @@ void AppController::openUpgradePage() {
 // ── Device mesh (VIV-52) ────────────────────────────────────────────────────
 
 QString AppController::meshDeviceName() const {
-    // Human-friendly default label for this install: the machine hostname.
+    // The name the user gave this install in My devices (VIV-178).  Every
+    // (re-)register sends it, so it must be the stored one: sending the
+    // hostname here used to undo a rename on the next start.
+    if (settings_) {
+        const QString chosen = settings_->deviceName();
+        if (!chosen.isEmpty()) return chosen;
+    }
+    // Default label: the machine hostname.
     QString host = QSysInfo::machineHostName();
     return host.isEmpty() ? QStringLiteral("This device") : host;
 }
@@ -1088,6 +1672,30 @@ void AppController::wireDeviceMesh() {
     connect(&cloud_, &CloudClient::devicesFetched, this,
             [this](const QJsonArray& devices) {
         myDevices_->setDevices(devices);
+        // VIV-178: adopt this install's name from the account, so a rename
+        // (here or from another device) survives a restart and reaches the
+        // hosts this device connects to.
+        if (settings_) {
+            for (const QJsonValue& v : devices) {
+                const QJsonObject o = v.toObject();
+                if (!o.value("is_current").toBool()) continue;
+                const QString name = o.value("name").toString().trimmed();
+                if (!name.isEmpty() && name != meshDeviceName()) {
+                    log::info("AppController", "Device name is now '%s'",
+                              name.toUtf8().constData());
+                    settings_->setDeviceName(name);
+                }
+                break;
+            }
+        }
+        // First sign-in on this install (or first start with this fix):
+        // registration waited for this list so it would not overwrite a name
+        // the account already holds.  Register now, with the adopted name.
+        if (meshRegisterAfterFetch_) {
+            meshRegisterAfterFetch_ = false;
+            cloud_.registerDevice(settings_->clientId(), meshDeviceName(),
+                                  meshDeviceOs(), myPubkeyHex_, myPeerCode_);
+        }
         // VIV-52: diff the account's active-membership set against the prior
         // snapshot; any pubkey that LEFT (removed device, or one that just
         // went key_changed) gets queued for an immediate session kick.  The
@@ -1142,7 +1750,7 @@ void AppController::wireDeviceMesh() {
             && !myDevices_->containsCurrent()) {
             log::info("AppController",
                 "This device is no longer in the account mesh — signing out");
-            logOut();
+            logOut(/*leaveAccount=*/false);   // already removed
         }
     });
     connect(&cloud_, &CloudClient::devicesError, this, [this](const QString& msg) {
@@ -1166,6 +1774,29 @@ void AppController::wireDeviceMesh() {
         // and re-fetch so is_current comes back true on the next /devices/me.
         meshRegistered_ = true;
         scheduleRefresh();
+        reportWakeInfo(/*force=*/true);   // VIV-153
+    });
+    // VIV-153 Wake-on-LAN.  A wake for some device of this account: send the
+    // packets if we were picked as a relay (an online device on its network).
+    connect(&cloud_, &CloudClient::wakeRelayRequested, this,
+            [this](const QStringList& macs, const QStringList& broadcasts,
+                   const QStringList& relays) {
+        if (!settings_ || !relays.contains(settings_->clientId())) return;
+        log::info("AppController", "Relaying Wake-on-LAN for %lld MAC(s)",
+                  static_cast<long long>(macs.size()));
+        sendWakePackets(macs, broadcasts);
+    });
+    connect(&cloud_, &CloudClient::wakeResult, this,
+            [this](const QString& deviceId, bool ok, int relays, const QString& message) {
+        const QString name = wakeNames_.take(deviceId);
+        const QString who  = name.isEmpty() ? QStringLiteral("the device") : name;
+        if (ok) {
+            emit toastRequested(relays == 1
+                ? QStringLiteral("Wake-up sent to %1 through another of your devices.").arg(who)
+                : QStringLiteral("Wake-up sent to %1 through %2 of your devices.").arg(who).arg(relays));
+        } else {
+            emit toastRequested(QStringLiteral("Couldn't wake %1: %2").arg(who, message));
+        }
     });
     connect(&cloud_, &CloudClient::deviceDeleted, this,
             [scheduleRefresh](const QString&) { scheduleRefresh(); });
@@ -1178,13 +1809,16 @@ void AppController::wireDeviceMesh() {
     // VIV-52 heartbeat 410 → this device was removed from the account: sign
     // out so we stop presence + drop the token, killing the resurrect loop
     // (a plain 404 would otherwise re-register us right back in).
-    connect(&cloud_, &CloudClient::deviceRevoked, this, [this] { logOut(); });
+    connect(&cloud_, &CloudClient::deviceRevoked, this,
+            [this] { logOut(/*leaveAccount=*/false); });   // already removed
 
     // 60s presence ping while signed in.
     meshHeartbeatTimer_.setInterval(60'000);
     connect(&meshHeartbeatTimer_, &QTimer::timeout, this, [this] {
-        if (cloud_.hasToken())
+        if (cloud_.hasToken()) {
             cloud_.heartbeat(settings_->clientId(), myPeerCode_);
+            reportWakeInfo(/*force=*/false);   // VIV-153: only if it changed
+        }
     });
 
     // deviceMeshTier depends on both the account session and the license tier,
@@ -1198,8 +1832,16 @@ void AppController::startDeviceMesh() {
     const QString id = settings_->clientId();
     log::info("AppController", "Device mesh: registering %s (%s)",
               id.toUtf8().constData(), meshDeviceOs().toUtf8().constData());
-    cloud_.registerDevice(id, meshDeviceName(), meshDeviceOs(),
-                          myPubkeyHex_, myPeerCode_);
+    if (settings_->deviceName().isEmpty()) {
+        // No name stored here yet, so the account may know a better one (the
+        // device was renamed before this install kept names).  Registering
+        // with the hostname now would overwrite it; register once the
+        // device list is in (devicesFetched).
+        meshRegisterAfterFetch_ = true;
+    } else {
+        cloud_.registerDevice(id, meshDeviceName(), meshDeviceOs(),
+                              myPubkeyHex_, myPeerCode_);
+    }
     cloud_.startDeviceStream();
     meshHeartbeatTimer_.start();
     refreshDevices();
@@ -1207,6 +1849,7 @@ void AppController::startDeviceMesh() {
 }
 
 void AppController::stopDeviceMesh() {
+    meshRegisterAfterFetch_ = false;
     meshHeartbeatTimer_.stop();
     meshRefreshDebounce_.stop();
     cloud_.stopDeviceStream();
@@ -1250,7 +1893,10 @@ void AppController::wireUpdate() {
         emit updateChanged();
         log::info("Update", "banner: %s available", latest.toUtf8().constData());
     });
-    update_.check(QStringLiteral("https://vivora.dev/version.json"));
+    // VIV-152: an administrator can turn the check off for the machine (no
+    // request to vivora.dev at all; updates come through their own tooling).
+    if (settings_->updateCheckAllowed())
+        update_.check(QStringLiteral("https://vivora.dev/version.json"));
 }
 
 void AppController::wireAnnouncements() {

@@ -44,6 +44,7 @@ struct Api {
     decltype(&::pw_stream_dequeue_buffer)   stream_dequeue_buffer;
     decltype(&::pw_stream_queue_buffer)     stream_queue_buffer;
     decltype(&::pw_stream_set_active)       stream_set_active;
+    decltype(&::pw_stream_update_params)    stream_update_params;
     decltype(&::pw_stream_state_as_string)  stream_state_as_string;
     decltype(&::pw_thread_loop_new)         thread_loop_new;
     decltype(&::pw_thread_loop_destroy)     thread_loop_destroy;
@@ -86,6 +87,7 @@ const Api& api();
 #define pw_stream_dequeue_buffer   (::vivora::host::pwdyn::api().stream_dequeue_buffer)
 #define pw_stream_queue_buffer     (::vivora::host::pwdyn::api().stream_queue_buffer)
 #define pw_stream_set_active       (::vivora::host::pwdyn::api().stream_set_active)
+#define pw_stream_update_params    (::vivora::host::pwdyn::api().stream_update_params)
 #define pw_stream_state_as_string  (::vivora::host::pwdyn::api().stream_state_as_string)
 #define pw_thread_loop_new         (::vivora::host::pwdyn::api().thread_loop_new)
 #define pw_thread_loop_destroy     (::vivora::host::pwdyn::api().thread_loop_destroy)

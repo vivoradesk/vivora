@@ -4,6 +4,7 @@
 #if defined(VIVORA_MACOS) || defined(VIVORA_LINUX)
 
 #include "common/net/posix_socket.h"
+#include "common/net/lan_rank.h"
 #include "common/utils/log.h"
 
 #include <sys/socket.h>
@@ -68,9 +69,10 @@ SocketAddr resolve_host(const char* host, uint16_t port) {
 
 std::vector<uint32_t> enumerate_local_ipv4(size_t max_count) {
     std::vector<uint32_t> out;
+    std::vector<LanAddress> all;
     ifaddrs* ifa_list = nullptr;
     if (getifaddrs(&ifa_list) != 0 || !ifa_list) return out;
-    for (ifaddrs* ifa = ifa_list; ifa && out.size() < max_count; ifa = ifa->ifa_next) {
+    for (ifaddrs* ifa = ifa_list; ifa; ifa = ifa->ifa_next) {
         if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
         if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
         const auto* sa = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
@@ -79,10 +81,12 @@ std::vector<uint32_t> enumerate_local_ipv4(size_t max_count) {
         const uint32_t host_order = ntohl(ip);
         if (host_order == 0)                                 continue;
         if ((host_order & 0xFFFF0000u) == 0xA9FE0000u)        continue;
-        out.push_back(ip);
+        // No cheap per-interface gateway here; the name alone separates
+        // docker0/virbr0/utun from eth0/wlan0/en0 (VIV-102).
+        all.push_back({ip, false, looks_virtual_interface(ifa->ifa_name ? ifa->ifa_name : "")});
     }
     freeifaddrs(ifa_list);
-    return out;
+    return rank_lan_addresses(std::move(all), max_count);
 }
 
 // --- PosixUdpSocket ---

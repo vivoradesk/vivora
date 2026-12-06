@@ -4,9 +4,13 @@
 #pragma once
 
 #include "common/codec/video_codec.h"
+#include "common/crypto/access_throttle.h"
 #include "common/crypto/noise_nk.h"
+#include "common/protocol/packet.h"
 #include "common/net/socket.h"
+#include "common/protocol/chat_channel.h"
 #include "common/protocol/clipboard_message.h"
+#include "common/protocol/file_transfer.h"
 #include "common/protocol/cursor_message.h"
 #include "common/protocol/monitor_info.h"
 #include "common/protocol/stream_info.h"
@@ -77,6 +81,19 @@ struct ClientInfo {
     uint8_t   static_pubkey[32] = {};
     bool      has_static_pubkey = false;
     TimePoint last_hello_time{};
+    // A sealed packet from this address has decrypted: the viewer is really
+    // talking to us here (VIV-107).  Other sessions with the same static key
+    // are then stale -- a reconnect from a new port, or the losers of a
+    // same-NAT candidate race -- and are dropped at once instead of lingering
+    // until the 5 s timeout, halving the bitrate meanwhile.
+    bool      confirmed = false;
+
+    // What this viewer's input has pressed on the host and not yet released
+    // (VIV-97): key id -> (scan, vk) to replay the release, and a mouse
+    // button bitmask.  Reconciled against the viewer's State reports, and
+    // released in full when the session ends.
+    std::map<uint16_t, std::pair<uint16_t, uint16_t>> keys_down;
+    uint8_t buttons_down = 0;
 
     // Where audio packets are sent for this client (client IP + the
     // audio_port the client advertised in its HELLO).  Mirrored into
@@ -111,6 +128,44 @@ struct ClientInfo {
     // "both" so a legacy client that sends no caps is treated as fully capable —
     // preserving the pre-VIV-112 host-dictates behaviour for it.
     uint8_t decode_caps = CODEC_CAP_ALL_KNOWN;
+
+    // The viewer asked to watch only (HELLO_FLAG_VIEW_ONLY, VIV-153).  Caps
+    // the grant: whatever the host user ticks, input and clipboard stay off.
+    bool view_only_requested = false;
+
+    // VIV-196: when the viewer was last told it is waiting for approval.
+    std::chrono::steady_clock::time_point last_pending_note{};
+
+    // VIV-153 text chat with this viewer, and the name it gave in its HELLO
+    // (labels its messages for the person at the host).
+    protocol::ChatChannel chat;
+    std::string           device_name;
+
+    // VIV-39 file transfer with this viewer, created at handshake.  Its
+    // transfers are labelled with device_name above.
+    std::unique_ptr<protocol::FileTransferEngine> files;
+
+    // VIV-119 long-term-reference recovery.  `ltr_recovery_needed`: this
+    // viewer lost a frame and said a recovery picture from a reference it
+    // confirmed would do (IdrRequest with IDR_REQ_LTR_OK).  `ltr_acked`:
+    // the reference pictures (by wire timestamp) it confirmed decoding,
+    // newest last.  An empty IdrRequest means its decoder lost them all.
+    bool ltr_recovery_needed = false;
+    std::vector<uint32_t> ltr_acked;
+    uint32_t ltr_last_decoded_ts = 0;   // from that request: last picture decoded
+};
+
+// A chat message from a viewer, handed to the GUI (VIV-153).
+struct IncomingChat {
+    std::string from;   // the viewer's device name, or its address
+    std::string text;
+};
+
+// A file-transfer event for the GUI, tagged with which viewer (VIV-39).
+struct HostFileEvent {
+    uint64_t                              client_key = 0;   // HostApprovalGate::make_key
+    std::string                           from;             // viewer device name / address
+    protocol::FileTransferEngine::Event   ev;
 };
 
 class HostSession {
@@ -135,6 +190,14 @@ public:
     // the platform-native path from default_host_key_path().  Must be called
     // before start() — we load the key once at startup.
     void set_host_identity_path(const std::string& path) { host_identity_path_ = path; }
+
+    // Unattended-access password (VIV-151).  start() loads the derived key
+    // from access_psk_path_for(host identity path); no file = no password,
+    // and every viewer goes through the approval gate as before.  Call this
+    // from any thread after the file changed (set or cleared in Settings):
+    // the next poll() re-reads it.
+    void request_access_password_reload() { access_reload_pending_ = true; }
+    bool access_password_enabled() const { return access_psk_set_; }
 
     // Host's long-term Curve25519 public key, as a 64-char lowercase hex
     // string.  Use this to print on startup / show in a QR so the client can
@@ -244,6 +307,9 @@ public:
     // Aggregate state across all clients.
     SessionState state() const { return state_; }
     size_t client_count() const { return clients_.size(); }
+    // Distinct viewers: sessions sharing a static key count once (VIV-107).
+    // What the bitrate split should divide by.
+    size_t viewer_count() const;
 
     // Seconds since the host last received a mouse / keyboard event from
     // ANY client.  0 if no input has ever been received this session.
@@ -269,6 +335,20 @@ public:
     // True if ANY client needs an IDR (new connect or explicit request).
     bool idr_needed() const;
     void clear_idr_needed();
+
+    // VIV-119: true if a viewer asked for a recovery picture rather than an
+    // IDR.  ltr_confirmed_by_recovering(ts): every such viewer confirmed the
+    // reference picture `ts`.  Clearing happens when the host answers, with
+    // either a recovery picture or an IDR (which satisfies it too).
+    bool ltr_recovery_needed() const;
+    bool ltr_confirmed_by_recovering(uint32_t ts) const;
+    // The last decoded picture of each viewer waiting for a recovery.
+    std::vector<uint32_t> ltr_recovering_last_decoded() const;
+    void clear_ltr_recovery_needed();
+
+    // VIV-119: tell every viewer what the next picture is (see
+    // ltr_message.h).  Sent just before that picture's fragments.
+    void send_ref_info(uint32_t frame_ts, uint8_t flags, uint32_t ref_ts);
 
     // Worst-case RTT across all clients (for bitrate controller).
     double rtt_ms() const;
@@ -379,9 +459,22 @@ public:
     // enabled; the prepared wires are re-broadcast once ~150ms later from
     // poll() for UDP-loss resilience (receiver dedups by clip_id).
     void send_clipboard(const protocol::ClipboardMessage& msg);
+
+    // VIV-39 file transfer.  Files viewers send land in `dir` (UTF-8),
+    // provided their grant allows it.  send_file() offers a file to every
+    // approved viewer and returns how many it went to.
+    void set_file_receive_dir(const std::string& dir);
+    int  send_file(const std::string& utf8_path);
+    void cancel_file(uint64_t client_key, uint32_t id, bool incoming);
+    std::vector<HostFileEvent> take_file_events();
     // Pop the latest fully-reassembled clipboard received from any approved
     // viewer since the last call (latest wins).  Returns false if none.
     bool take_new_clipboard(protocol::ClipboardMessage& out);
+
+    // VIV-153 text chat.  send_chat() goes to every approved viewer;
+    // take_chat() pops what viewers sent since the last call.
+    void send_chat(const std::string& text);
+    std::vector<IncomingChat> take_chat();
 
     // True when a new client just connected since last check.
     // True when at least one connected client is NOT on this machine.  A
@@ -418,7 +511,11 @@ private:
     // encryption layer lives in exactly one place.
     bool send_sealed(ClientInfo& client, const std::vector<uint8_t>& wire);
     void handle_pong(const uint8_t* payload, size_t len, const net::SocketAddr& sender);
-    void handle_input(const uint8_t* payload, size_t len);
+    // VIV-107: drop every other session of the viewer confirmed at `keep`.
+    void drop_stale_sessions(const net::SocketAddr& keep);
+    void handle_input(ClientInfo& client, const uint8_t* payload, size_t len);
+    // Release everything `client` holds down on the host (VIV-97).
+    void release_held_input(ClientInfo& client, const char* why);
     void handle_bw_probe_ack(const uint8_t* payload, size_t len, const net::SocketAddr& sender);
     void send_ping(ClientInfo& client);
     // Seal + send a single-reason-byte Disconnect to `client` so the viewer
@@ -426,6 +523,9 @@ private:
     // reject and kick paths only; a plain idle timeout stays silent.
     void send_disconnect(ClientInfo& client, protocol::DisconnectReason reason);
     void send_codec(ClientInfo& client);   // one client's share of announce_codec()
+    // Tell the viewer what it was granted (SessionGrant, VIV-153), so it stops
+    // sending input the host would drop and shows why.
+    void send_grant(ClientInfo& client);
     void send_bw_probe(ClientInfo& client);
 
     ClientInfo* find_client(const net::SocketAddr& addr);
@@ -532,6 +632,20 @@ private:
     protocol::ClipboardMessage pending_clipboard_{};
     bool                       pending_clipboard_valid_ = false;
 
+    // VIV-153: chat from viewers, waiting for take_chat().
+    std::vector<IncomingChat> chat_inbox_;
+    void send_chat_payload(ClientInfo& client, const std::vector<uint8_t>& payload);
+    // VIV-39 file transfer.
+    std::string                file_receive_dir_;
+    // Set once anyone chose the directory; then an empty one means "take no
+    // files" rather than "the default Downloads" (VIV-195: the service as
+    // SYSTEM must never fall back to the system profile's folder).
+    bool                       file_receive_dir_set_ = false;
+    std::vector<HostFileEvent> file_events_;
+    void setup_files(ClientInfo& client, const net::SocketAddr& addr);
+    void drain_files(ClientInfo& client, const char* end_reason);
+    static std::string client_label(const ClientInfo& client);
+
     // STUN discovery: target server (zeroed = disabled) and the result
     // captured at start() for external signaling to pick up.
     net::SocketAddr stun_server_{};
@@ -571,8 +685,21 @@ private:
     crypto::KeyPair host_identity_{};
     std::string     host_identity_path_;
 
+    // Unattended-access password key (VIV-151), see access_password.h.
+    uint8_t           access_psk_[32] = {};
+    bool              access_psk_set_ = false;
+    std::atomic<bool> access_reload_pending_{false};
+    crypto::AccessThrottle access_throttle_;
+    void load_access_password();
+    void send_access_reply(const net::SocketAddr& to, protocol::AccessReplyCode code,
+                           int64_t retry_after_ms);
+
     // Bandwidth probe constants.
-    static constexpr uint16_t BW_PROBE_COUNT = 1000;
+    // 500 x 1200 B = 600 KB at line rate.  The old 1000-packet train (1.2 MB)
+    // overflowed consumer router queues, losing half of itself and the live
+    // stream with it, then an IDR storm (VIV-106).  The receiver measures
+    // first-to-last dispersion, so the count only sets the burst size.
+    static constexpr uint16_t BW_PROBE_COUNT = 500;
     static constexpr uint16_t BW_PROBE_SIZE  = 1200;
     static constexpr int64_t  BW_PROBE_TIMEOUT_MS = 10000;
 

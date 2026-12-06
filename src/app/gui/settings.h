@@ -8,6 +8,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <optional>
+
 namespace vivora::gui {
 
 // Persistent settings exposed to QML.  Backed by QSettings (writes to a
@@ -52,6 +54,10 @@ class Settings : public QObject {
     // VIV-65: initial value of the approval dialog's Audio grant toggle.
     // When on, freshly prompted connections default to receiving host audio.
     Q_PROPERTY(bool    audioGrantDefault READ audioGrantDefault WRITE setAudioGrantDefault NOTIFY changed)
+    // VIV-151: a viewer that got in with the access password is added to the
+    // address book as trusted, so it is not asked for the password again.
+    Q_PROPERTY(bool    rememberPasswordDevices READ rememberPasswordDevices
+               WRITE setRememberPasswordDevices NOTIFY changed)
     // Appearance.  theme: 0=light, 1=dark, 2=system.  Stored now; the
     // app is light-only today, dark/system land with the theme engine.
     Q_PROPERTY(int     theme           READ theme           WRITE setTheme           NOTIFY changed)
@@ -67,6 +73,13 @@ class Settings : public QObject {
     // bitrate clamp for streams this client watches.
     Q_PROPERTY(int     viewFpsCap      READ viewFpsCap      WRITE setViewFpsCap      NOTIFY changed)
     Q_PROPERTY(int     viewMaxKbps     READ viewMaxKbps     WRITE setViewMaxKbps     NOTIFY changed)
+    // VIV-152 machine policy (common/utils/policy.h), read once at start.
+    // rendezvousManaged / relayManaged: the administrator set that server;
+    // the getter returns it and the setter is ignored.  locked: LockSettings,
+    // every setter below is ignored and the dialog greys its pages out.
+    Q_PROPERTY(bool    rendezvousManaged READ rendezvousManaged CONSTANT)
+    Q_PROPERTY(bool    relayManaged      READ relayManaged      CONSTANT)
+    Q_PROPERTY(bool    locked            READ locked            CONSTANT)
 
 public:
     explicit Settings(QObject* parent = nullptr);
@@ -90,11 +103,17 @@ public:
     int     approvalMode() const;        void setApprovalMode(int);
     bool    singleSessionLock() const;   void setSingleSessionLock(bool);
     bool    audioGrantDefault() const;   void setAudioGrantDefault(bool);
+    bool    rememberPasswordDevices() const; void setRememberPasswordDevices(bool);
     int     theme() const;               void setTheme(int);
     bool    hdrPassthrough() const;      void setHdrPassthrough(bool);
     int     hostFps() const;             void setHostFps(int);
     int     viewFpsCap() const;          void setViewFpsCap(int);
     int     viewMaxKbps() const;         void setViewMaxKbps(int);
+    bool    rendezvousManaged() const    { return policy_rendezvous_.has_value(); }
+    bool    relayManaged() const         { return policy_relay_.has_value(); }
+    bool    locked() const               { return locked_; }
+    // VIV-152 UpdateCheck policy: false means never fetch version.json.
+    bool    updateCheckAllowed() const   { return update_check_; }
 
     // VIV-31 account/license cloud.  Persisted but not exposed as Q_PROPERTY
     // (QML talks to AppController's account state); the account setters do not
@@ -105,6 +124,9 @@ public:
     QString accountRefreshToken() const; void setAccountRefreshToken(const QString&);
     QString accountEmail() const;        void setAccountEmail(const QString&);
     QString accountUserId() const;       void setAccountUserId(const QString&);
+    // VIV-178: this device's name as chosen in My devices.  Empty = use the
+    // OS hostname.  Sent to hosts in HELLO and re-registered with the cloud.
+    QString deviceName() const;          void setDeviceName(const QString&);
 
     // VIV-70 announcements: ids the user has already seen / dismissed so the
     // launch modal doesn't re-show them.  Not Q_PROPERTY.
@@ -120,7 +142,15 @@ signals:
     void changed();
 
 private:
+    // Writes a user setting unless the administrator locked them (VIV-152).
+    // Every Q_PROPERTY setter goes through here.
+    bool writable() const { return !locked_; }
+
     QSettings q_;
+    std::optional<QString> policy_rendezvous_;
+    std::optional<QString> policy_relay_;
+    bool locked_       = false;
+    bool update_check_ = true;
 };
 
 } // namespace vivora::gui

@@ -6,13 +6,19 @@ add_library(vivora_common STATIC
     utils/metrics.cpp
     utils/peer_code.cpp
     utils/thread_priority.cpp
+    utils/crash_tags.cpp
+    utils/policy.cpp
     protocol/packet.cpp
+    codec/hevc_sps.cpp
     protocol/clipboard_message.cpp
+    protocol/chat_channel.cpp
+    protocol/file_transfer.cpp
     net/socket.cpp
     net/frame_fragmenter.cpp
     net/frame_assembler.cpp
     net/fec_codec.cpp
     net/stun_client.cpp
+    net/wake_on_lan.cpp
     net/rendezvous_protocol.cpp
     net/relay_protocol.cpp
     audio/audio_codec.cpp
@@ -21,10 +27,13 @@ add_library(vivora_common STATIC
     audio/audio_platform_stub.cpp
     crypto/random.cpp
     crypto/noise_nk.cpp
+    crypto/access_password.cpp
+    crypto/access_throttle.cpp
     crypto/host_identity.cpp
     crypto/license_token.cpp
     crypto/packet_crypto.cpp
     crypto/peer_pin.cpp
+    codec/h264_sps.cpp
 )
 
 target_link_libraries(vivora_common PUBLIC opus speex_resampler monocypher)
@@ -35,7 +44,7 @@ if(WIN32)
         audio/wasapi_loopback.cpp
         audio/wasapi_output.cpp
     )
-    target_link_libraries(vivora_common PUBLIC ws2_32 ole32 avrt bcrypt shell32)
+    target_link_libraries(vivora_common PUBLIC ws2_32 ole32 avrt bcrypt shell32 advapi32)
 else()
     target_sources(vivora_common PRIVATE net/posix_socket.cpp)
 endif()

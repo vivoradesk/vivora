@@ -86,6 +86,17 @@ Window {
         }
     }
 
+    // VIV-152: shown at the top of every page an administrator has locked.
+    component ManagedNote: Label {
+        visible: App.settings.locked
+        text: "These settings are managed by your administrator."
+        color: theme.warn
+        font.pixelSize: 12
+        wrapMode: Text.WordWrap
+        Layout.fillWidth: true
+        Layout.bottomMargin: 8
+    }
+
     // A labelled row: title + helper text on the left, control(s) on the
     // right.  Mirrors the mockup's two-column field layout.  Controls
     // injected by the caller land in the inner `ctrl` RowLayout, so they
@@ -98,6 +109,9 @@ Window {
         Layout.fillWidth: true
         Layout.topMargin: 12
         spacing: 16
+        // The cream controls look the same disabled; dim the row so a page
+        // an administrator locked (VIV-152) does not look editable.
+        opacity: enabled ? 1 : 0.55
         ColumnLayout {
             Layout.preferredWidth: 180
             Layout.alignment: Qt.AlignTop
@@ -718,15 +732,21 @@ Window {
                 // ── 3: Network ───────────────────────────────────────
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Network"
                         subtitle: "How Vivora reaches your peers. Defaults are tuned for low-latency LAN; tweak only if you know what you need."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Rendezvous server"
-                        help: "Where peers find each other by code."
+                        help: App.settings.rendezvousManaged
+                              ? "Set by your administrator."
+                              : "Where peers find each other by code."
                         CreamField {
                             Layout.preferredWidth: 220
+                            readOnly: App.settings.rendezvousManaged
+                            opacity: readOnly ? 0.6 : 1
                             placeholderText: "rdv.vivora.dev:7000"
                             text: App.settings.rendezvous
                             onEditingFinished: App.settings.rendezvous = text
@@ -772,10 +792,12 @@ Window {
                 // its screen.  The client-side counterpart is Viewing (9).
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Hosting"
                         subtitle: "Encoding and capture when this device shares its screen. Auto picks the best available hardware encoder."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Codec"
                         help: "HEVC is smaller; H.264 is most compatible."
@@ -846,13 +868,17 @@ Window {
                 }
 
                 // ── 5: Security ──────────────────────────────────────
+                // Locked per field, not per page: the fingerprint's Copy
+                // button stays usable when an administrator locks the rest.
                 ColumnLayout {
                     spacing: 0
                     SectionTitle {
                         title: "Security"
                         subtitle: "Who can connect to your desktop, and how connections are approved."
                     }
+                    ManagedNote {}
                     Field {
+                        enabled: !App.settings.locked
                         title: "Approve connections"
                         help: "What happens when someone connects with your code."
                         CreamCombo {
@@ -863,7 +889,165 @@ Window {
                             onActivated: App.settings.approvalMode = currentIndex
                         }
                     }
+                    // VIV-151 unattended access.  The password itself is never
+                    // shown again or stored: only a key derived from it.
                     Field {
+                        id: unattendedField
+                        enabled: !App.settings.locked
+                        title: "Unattended access"
+                        // With the Vivora service hosting (machine install),
+                        // this is the service's password: it works on the
+                        // sign-in screen too, and changing it needs an
+                        // administrator (one UAC prompt).
+                        help: App.machineService
+                              ? "Anyone with this password can connect and control this "
+                                + "computer without anyone accepting, even on the sign-in "
+                                + "screen. Changing it needs administrator rights."
+                              : "Anyone with this password can connect and control this "
+                                + "computer without you accepting. Leave it off unless "
+                                + "you need to reach this machine when nobody is at it."
+                        property bool editing: false
+                        property string err: ""
+
+                        ColumnLayout {
+                            spacing: 8
+                            // State + actions.
+                            RowLayout {
+                                visible: !unattendedField.editing
+                                spacing: 8
+                                Label {
+                                    text: App.accessPasswordSet ? "On" : "Off"
+                                    color: App.accessPasswordSet ? theme.accent : theme.textMuted
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                    Layout.preferredWidth: 32
+                                }
+                                Rectangle {
+                                    Layout.preferredHeight: 32
+                                    Layout.preferredWidth: setPwLbl.implicitWidth + 28
+                                    radius: 8; color: theme.ctrlBg
+                                    border.color: theme.border; border.width: 1
+                                    Label { id: setPwLbl; anchors.centerIn: parent
+                                            text: App.accessPasswordSet ? "Change password…"
+                                                                        : "Set password…"
+                                            color: theme.text; font.pixelSize: 13 }
+                                    MouseArea { anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: { unattendedField.err = ""
+                                                     unattendedField.editing = true
+                                                     newPw.forceActiveFocus() } }
+                                }
+                                Rectangle {
+                                    visible: App.accessPasswordSet
+                                    Layout.preferredHeight: 32
+                                    Layout.preferredWidth: offPwLbl.implicitWidth + 28
+                                    radius: 8; color: theme.ctrlBg
+                                    border.color: theme.border; border.width: 1
+                                    Label { id: offPwLbl; anchors.centerIn: parent
+                                            text: "Turn off"
+                                            color: theme.warn; font.pixelSize: 13 }
+                                    MouseArea { anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: App.clearAccessPassword() }
+                                }
+                            }
+                            // Entry.
+                            ColumnLayout {
+                                visible: unattendedField.editing
+                                spacing: 6
+                                CreamField {
+                                    id: newPw
+                                    Layout.preferredWidth: 260
+                                    placeholderText: "New password (at least "
+                                                     + App.minAccessPasswordLength() + " characters)"
+                                    echoMode: TextInput.Password
+                                    onAccepted: repeatPw.forceActiveFocus()
+                                }
+                                CreamField {
+                                    id: repeatPw
+                                    Layout.preferredWidth: 260
+                                    placeholderText: "Repeat password"
+                                    echoMode: TextInput.Password
+                                    onAccepted: unattendedField.save()
+                                }
+                                Label {
+                                    visible: unattendedField.err.length > 0
+                                    text: unattendedField.err
+                                    color: theme.warn
+                                    font.pixelSize: 12
+                                    wrapMode: Text.WordWrap
+                                    Layout.preferredWidth: 260
+                                }
+                                RowLayout {
+                                    spacing: 8
+                                    Rectangle {
+                                        Layout.preferredHeight: 32
+                                        Layout.preferredWidth: savePwLbl.implicitWidth + 28
+                                        radius: 8; color: theme.accent
+                                        opacity: App.accessPasswordBusy ? 0.5 : 1
+                                        Label { id: savePwLbl; anchors.centerIn: parent
+                                                text: "Save"; color: "#ffffff"
+                                                font.pixelSize: 13; font.bold: true }
+                                        MouseArea { anchors.fill: parent
+                                            enabled: !App.accessPasswordBusy
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: unattendedField.save() }
+                                    }
+                                    Rectangle {
+                                        Layout.preferredHeight: 32
+                                        Layout.preferredWidth: cancelPwLbl.implicitWidth + 28
+                                        radius: 8; color: theme.ctrlBg
+                                        border.color: theme.border; border.width: 1
+                                        Label { id: cancelPwLbl; anchors.centerIn: parent
+                                                text: "Cancel"; color: theme.text
+                                                font.pixelSize: 13 }
+                                        MouseArea { anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: unattendedField.reset() }
+                                    }
+                                    BusyIndicator {
+                                        running: App.accessPasswordBusy
+                                        visible: App.accessPasswordBusy
+                                        Layout.preferredHeight: 24
+                                        Layout.preferredWidth: 24
+                                    }
+                                }
+                            }
+                        }
+
+                        function reset() {
+                            newPw.text = ""
+                            repeatPw.text = ""
+                            err = ""
+                            editing = false
+                        }
+                        function save() {
+                            if (newPw.text.length < App.minAccessPasswordLength()) {
+                                err = "Use at least " + App.minAccessPasswordLength() + " characters."
+                                return
+                            }
+                            if (newPw.text !== repeatPw.text) {
+                                err = "The two passwords don't match."
+                                return
+                            }
+                            if (App.setAccessPassword(newPw.text)) reset()
+                        }
+                    }
+                    Field {
+                        // The service keeps its own list of trusted viewers.
+                        visible: App.accessPasswordSet && !App.machineService
+                        enabled: !App.settings.locked
+                        title: "Remember password devices"
+                        help: "A device that connected with the password is trusted "
+                              + "from then on and skips it. To revoke, choose "
+                              + "“Stop auto-accepting” on it under Recent."
+                        CreamSwitch {
+                            checked: App.settings.rememberPasswordDevices
+                            onToggled: App.settings.rememberPasswordDevices = checked
+                        }
+                    }
+                    Field {
+                        enabled: !App.settings.locked
                         title: "Audio on by default"
                         help: "Pre-select the Audio grant when approving a new connection."
                         CreamSwitch {
@@ -872,12 +1056,31 @@ Window {
                         }
                     }
                     Field {
+                        enabled: !App.settings.locked
                         title: "Idle disconnect"
                         help: "Disconnect viewers after this many minutes of no input."
                         CreamSpin {
                             from: 1; to: 120
                             value: App.settings.idleTimeoutMin
                             onModified: (v) => App.settings.idleTimeoutMin = v
+                        }
+                    }
+                    // VIV-155 opt-in crash reporting.
+                    Field {
+                        readonly property var cr: App.crash
+                        enabled: !App.settings.locked
+                        title: "Crash reports"
+                        help: !cr || !cr.available
+                              ? "Not available in this build."
+                              : (cr.policyLocked ? "Set by your administrator. " : "")
+                                + "When on, a crash sends the call stack, Vivora version, OS, GPU and "
+                                + "encoder to " + cr.endpointHost + ". Never peer codes, addresses, "
+                                + "keys, clipboard, files or screen contents."
+                        CreamSwitch {
+                            enabled: !!App.crash && App.crash.available && !App.crash.policyLocked
+                            opacity: enabled ? 1 : 0.45
+                            checked: !!App.crash && App.crash.enabled
+                            onToggled: App.crash.setEnabled(checked)
                         }
                     }
                     Field {
@@ -924,15 +1127,21 @@ Window {
                 // ── 6: Self-hosted relay ─────────────────────────────
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Self-hosted relay"
                         subtitle: "Run your own relay for full sovereignty. Leave blank to use the Vivora-managed relay."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Relay server"
-                        help: "host:port of your relay daemon."
+                        help: App.settings.relayManaged
+                              ? "Set by your administrator."
+                              : "host:port of your relay daemon."
                         CreamField {
                             Layout.preferredWidth: 220
+                            readOnly: App.settings.relayManaged
+                            opacity: readOnly ? 0.6 : 1
                             placeholderText: "relay.vivora.dev:7100"
                             text: App.settings.relay
                             onEditingFinished: App.settings.relay = text
@@ -1062,10 +1271,12 @@ Window {
                 // the stack so the existing panel indices stay stable.
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Startup"
                         subtitle: "How Vivora behaves when you sign in to this computer."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Start at login"
                         help: App.settings.startAtLoginSupported
@@ -1085,10 +1296,12 @@ Window {
                 // panel indices stay stable (same pattern as Startup).
                 ColumnLayout {
                     spacing: 0
+                    enabled: !App.settings.locked
                     SectionTitle {
                         title: "Viewing"
                         subtitle: "Limits for streams you watch from this device. Also adjustable mid-stream from the in-stream menu (Ctrl+F1)."
                     }
+                    ManagedNote {}
                     Field {
                         title: "Max framerate"
                         help: "Ceiling for the adaptive framerate when viewing. Auto lets it probe up to what this device sustains."

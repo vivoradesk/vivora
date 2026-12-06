@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "app/view_loop.h"
+#include "app/chat_sound.h"
+#include "client/render/chat_panel.h"
+#include "client/render/file_transfer_panel.h"
+#include <QApplication>
+#include <QFileDialog>
+#include <QStandardPaths>
+#include <algorithm>
 #include "common/crypto/host_identity.h"
 #include "common/net/socket.h"
 #include "common/protocol/cursor_message.h"
@@ -60,6 +67,9 @@ bool ViewLoopState::handle_reconnect_ui() {
         session_.request_idr();
         last_idr_request_ = Clock::now();
         if (platform_) platform_->flush_decoder();
+        ltr_.reset();
+        ltr_reset_req_.store(true, std::memory_order_release);   // threaded path
+        ltr_can_recover_.store(false, std::memory_order_release);
     }
     prev_state_ = st;
 
@@ -82,6 +92,10 @@ bool ViewLoopState::handle_reconnect_ui() {
 void ViewLoopState::teardown() {
     if (torn_down_) return;
     torn_down_ = true;
+    chat_panel_.reset();   // a Qt window: drop it before the platform goes
+    file_panel_.reset();   // a Qt window: drop it before the platform goes
+    delete file_dialog_;   // its callbacks capture this; parented to the window
+    file_dialog_ = nullptr;
     // Stop the decode thread before the session/platform (and the pipeline it
     // drives) are torn down (VIV-81).
     if (decode_running_.exchange(false)) {
@@ -94,12 +108,191 @@ void ViewLoopState::teardown() {
 // Per-frame lifecycle tracing (VIV-82): VIVORA_FTRACE=1 logs recv→submit→
 // decode/drop/reject→render + every IDR request, each with the frame seq, to
 // pinpoint where frames are lost under loss.  Off by default (very chatty).
+void ViewLoopState::open_chat(bool activate) {
+    if (!chat_panel_) {
+        chat_panel_ = std::make_unique<ChatPanel>();
+        chat_panel_->set_peer(QString::fromStdString(peer_label_));
+        QObject::connect(chat_panel_.get(), &ChatPanel::sendRequested,
+                         [this](const QString& text) {
+            if (session_.send_chat(text.toStdString()))
+                chat_panel_->add_message(QString(), true, text);
+            else
+                chat_panel_->add_note("Not connected. The message was not sent.");
+        });
+    }
+    chat_panel_->show_near(platform_ ? platform_->overlay_anchor() : nullptr, activate);
+}
+
+void ViewLoopState::pump_chat(client::ClientSession& session) {
+    auto msgs = session.take_chat();
+    if (msgs.empty()) return;
+    // Pop the panel up without taking the keyboard from the stream: the
+    // viewer may be mid-typing on the remote machine.
+    open_chat(/*activate=*/false);
+    for (const auto& m : msgs)
+        chat_panel_->add_message(QString::fromStdString(m.from), false,
+                                 QString::fromStdString(m.text));
+    play_chat_sound();
+}
+
+uint8_t ViewLoopState::view_only_state(const client::ClientSession& session) const {
+    if (session.view_only_requested()) return VIEW_ONLY_REQUESTED;
+    if (!session.host_allows_input())  return VIEW_ONLY_BY_HOST;
+    return view_only_.load(std::memory_order_relaxed) ? VIEW_ONLY_LOCAL : VIEW_ONLY_OFF;
+}
+
+void ViewLoopState::open_file_panel(bool activate) {
+    if (!file_panel_) {
+        file_panel_ = std::make_unique<FileTransferPanel>();
+        QObject::connect(file_panel_.get(), &FileTransferPanel::cancelRequested,
+                         [this](uint32_t id, bool incoming) { session_.cancel_file(id, incoming); });
+        QObject::connect(file_panel_.get(), &FileTransferPanel::sendFilesRequested,
+                         [this]() { pick_and_send_files(); });
+    }
+    file_panel_->show_near(platform_ ? platform_->overlay_anchor() : nullptr, activate);
+}
+
+void ViewLoopState::send_files(const std::vector<std::string>& paths) {
+    for (const auto& p : paths) {
+        std::string err;
+        if (session_.send_file(p, &err) == 0)
+            log::warn("VIEW", "Can't send %s: %s", p.c_str(), err.c_str());
+        else
+            log::info("VIEW", "Sending %s", p.c_str());
+    }
+    pump_files(session_);   // show the rows right away
+}
+
+void ViewLoopState::pick_and_send_files() {
+    if (file_dialog_) {   // already open: bring it forward instead of a second one
+        file_dialog_->raise();
+        file_dialog_->activateWindow();
+        return;
+    }
+    // Non-modal on purpose (see file_dialog_).  On Windows Qt runs a
+    // non-modal native dialog on its own thread, so the tick keeps going.
+    file_dialog_ = new QFileDialog(platform_ ? platform_->overlay_anchor() : nullptr,
+                                   "Send files to the host",
+                                   QStandardPaths::writableLocation(
+                                       QStandardPaths::DocumentsLocation));
+    file_dialog_->setFileMode(QFileDialog::ExistingFiles);
+    file_dialog_->setAcceptMode(QFileDialog::AcceptOpen);
+    file_dialog_->setWindowModality(Qt::NonModal);
+    QObject::connect(file_dialog_, &QFileDialog::filesSelected, file_dialog_,
+                     [this](const QStringList& picked) {
+        std::vector<std::string> paths;
+        for (const QString& f : picked) paths.push_back(f.toStdString());
+        if (!paths.empty()) send_files(paths);
+    });
+    QObject::connect(file_dialog_, &QFileDialog::finished, file_dialog_, [this](int) {
+        if (file_dialog_) file_dialog_->deleteLater();
+        file_dialog_ = nullptr;
+    });
+    file_dialog_->show();
+}
+
+void ViewLoopState::pump_files(client::ClientSession& session) {
+    // CLI --send-file: queue once the session is up.
+    if (!cli_files_sent_ && cfg_ && !cfg_->send_files.empty()
+        && session.state() == client::SessionState::Connected) {
+        cli_files_sent_ = true;
+        send_files(cfg_->send_files);
+        return;
+    }
+    auto events = session.take_file_events();
+    if (events.empty()) return;
+    for (const auto& e : events) {
+        using E = protocol::FileTransferEngine::Event;
+        if (e.type == E::Completed || e.type == E::Failed || e.type == E::Cancelled
+            || e.type == E::Started) {
+            log::info("VIEW", "File %s %s: %s%s%s", e.incoming ? "from host" : "to host",
+                      e.name.c_str(),
+                      e.type == E::Completed ? "done" : e.type == E::Started ? "started"
+                      : e.type == E::Failed ? "failed" : "cancelled",
+                      e.path.empty() && e.error.empty() ? "" : " - ",
+                      !e.path.empty() ? e.path.c_str() : e.error.c_str());
+        }
+    }
+    // Only the GUI gets a panel; a headless CLI session just logs.
+    if (!platform_ || (!platform_->overlay_anchor() && !QApplication::instance())) return;
+    if (!file_panel_ || !file_panel_->isVisible()) open_file_panel(/*activate=*/false);
+    for (const auto& e : events) file_panel_->on_event(e);
+}
+
 static bool ftrace() {
     static const bool on = [] {
         const char* e = std::getenv("VIVORA_FTRACE");
         return e && e[0] == '1';
     }();
     return on;
+}
+
+void ViewLoopState::track_input(const protocol::InputEvent& ev) {
+    using protocol::InputEventType;
+    if (ev.type == InputEventType::KeyDown) {
+        const uint16_t id = protocol::input_key_id(ev);
+        if (std::find(held_keys_.begin(), held_keys_.end(), id) == held_keys_.end()
+            && held_keys_.size() < protocol::InputEvent::MAX_HELD_KEYS)
+            held_keys_.push_back(id);
+    } else if (ev.type == InputEventType::KeyUp) {
+        const uint16_t id = protocol::input_key_id(ev);
+        held_keys_.erase(std::remove(held_keys_.begin(), held_keys_.end(), id), held_keys_.end());
+        if (held_keys_.empty() && held_buttons_ == 0) state_tail_ = INPUT_STATE_TAIL;
+    } else if (ev.type == InputEventType::MouseButton) {
+        const uint8_t bit = protocol::mouse_button_bit(ev.button);
+        if (ev.pressed) held_buttons_ |= bit;
+        else held_buttons_ &= static_cast<uint8_t>(~bit);
+        if (held_keys_.empty() && held_buttons_ == 0) state_tail_ = INPUT_STATE_TAIL;
+    }
+}
+
+void ViewLoopState::maybe_send_input_state() {
+    if (session_.state() != client::SessionState::Connected) return;
+    const bool holding = !held_keys_.empty() || held_buttons_ != 0;
+    if (!holding && state_tail_ == 0) return;
+    const auto now = Clock::now();
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_state_sent_).count()
+        < INPUT_STATE_MS)
+        return;
+    last_state_sent_ = now;
+    if (!holding) --state_tail_;
+    protocol::InputEvent st;
+    st.type = protocol::InputEventType::State;
+    st.buttons_held = held_buttons_;
+    st.keys_held = held_keys_;
+    session_.send_input(st);
+}
+
+// Test hook (VIV-97): VIVORA_TEST_LOST_KEYUP=1 presses F24 (a key nothing
+// listens to) and "loses" its release: the viewer forgets it holds it but
+// never sends the KeyUp.  The host must release it from the next State.
+void ViewLoopState::maybe_test_lost_keyup() {
+    // "1": lose the key-up.  "2": never release at all (kill the viewer to
+    // check the host releases on timeout).
+    static const char mode = [] {
+        const char* e = std::getenv("VIVORA_TEST_LOST_KEYUP");
+        return e ? e[0] : '0';
+    }();
+    if ((mode != '1' && mode != '2') || test_keyup_stage_ >= 2 || frames_decoded_ == 0) return;
+    if (mode == '2' && test_keyup_stage_ == 1) return;
+    if (session_.state() != client::SessionState::Connected) return;
+    protocol::InputEvent k;
+    k.scan_code = 0x76;   // F24, set 1
+    k.vk_code = 0x87;     // VK_F24
+    const auto now = Clock::now();
+    if (test_keyup_stage_ == 0) {
+        k.type = protocol::InputEventType::KeyDown;
+        track_input(k);
+        session_.send_input(k);
+        test_keyup_at_ = now;
+        test_keyup_stage_ = 1;
+        log::info("VIEW", "VIVORA_TEST_LOST_KEYUP: F24 down sent");
+    } else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - test_keyup_at_).count() > 1500) {
+        k.type = protocol::InputEventType::KeyUp;
+        track_input(k);   // released here, but the KeyUp is "lost"
+        test_keyup_stage_ = 2;
+        log::info("VIEW", "VIVORA_TEST_LOST_KEYUP: F24 up NOT sent (simulated loss)");
+    }
 }
 
 void ViewLoopState::maybe_force_monitor(client::ClientSession& session) {
@@ -129,6 +322,9 @@ int ViewLoopState::min_idr_interval_ms() {
 void ViewLoopState::decode_thread_proc() {
     pipeline_->on_decode_thread_start();
     bool got_kf = false;
+    client::LtrReceiver ltr;   // VIV-119, see LtrReceiver
+    int watch = -1;            // see RECOVERY_WATCH_FRAMES
+    ltr_can_recover_.store(false, std::memory_order_release);
     CompressedFrame cf;
     // Per-second decode counters — logged only under VIVORA_FTRACE (VIV-82).
     uint64_t d_pop=0, d_sub=0, d_prod=0, d_dropf=0, d_flag=0, d_rej=0, d_poolfull=0;
@@ -152,6 +348,10 @@ void ViewLoopState::decode_thread_proc() {
             continue;
         }
         ++d_pop;
+        if (ltr_reset_req_.exchange(false, std::memory_order_acq_rel)) {
+            ltr.reset();   // the main thread flushed the decoder (reconnect)
+            got_kf = false;
+        }
         // Network loss: a frame delivered right after a dropped one has a broken
         // reference chain — decoding it (and its successors) greys/tears the
         // picture.  The assembler tags it discontinuity; drop from here until the
@@ -173,6 +373,7 @@ void ViewLoopState::decode_thread_proc() {
         //    reject → IDR → a self-sustaining churn.  A fresh context per
         //    keyframe breaks the cycle.  MF/VTB don't have the leak, and for
         //    them a per-keyframe flush would pointlessly drop in-flight frames.
+        const protocol::RefInfoMessage* info = cf.ref.flags ? &cf.ref : nullptr;
         if (cf.keyframe) {
             const bool recovery = !got_kf;
             got_kf = true;
@@ -183,6 +384,14 @@ void ViewLoopState::decode_thread_proc() {
             } else if (ftrace()) {
                 log::info("FTRACE", "KEYFRAME seq=%u (no flush)", cf.seq);
             }
+        } else if (!got_kf && ltr.accepts(info)) {
+            // VIV-119: predicted only from a long-term reference this decoder
+            // holds -- a clean resync point.  No flush: that would throw the
+            // reference away.
+            got_kf = true;
+            watch = 0;
+            log::info("VIEW", "Recovered from long-term reference (seq=%u, %zu bytes)",
+                      cf.seq, cf.data.size());
         } else if (!got_kf) {
             // Keyframe gating: drop P-frames until the first keyframe of a GOP.
             // Keep asking for an IDR while starved — otherwise, after a loss-
@@ -204,9 +413,19 @@ void ViewLoopState::decode_thread_proc() {
             session_.note_decoder_rejected();
             got_kf = false;
             pipeline_->reinit_decoder();
+            ltr.reset();   // a rebuilt decoder holds no references: real IDR
+            ltr_can_recover_.store(false, std::memory_order_release);
             decode_needs_idr_.store(true, std::memory_order_release);
             continue;
         }
+        ltr_last_fed_ts_.store(cf.timestamp, std::memory_order_release);
+        if (ltr.on_decoded(cf.timestamp, cf.keyframe, info)) {
+            std::lock_guard<std::mutex> lk(ltr_ack_mu_);
+            ltr_acks_.push_back(cf.timestamp);
+        }
+        if (cf.keyframe) watch = -1;
+        else if (watch >= 0) ++watch;
+        ltr_can_recover_.store(ltr.can_recover(), std::memory_order_release);
         // An accepted keyframe SATISFIES any pending keyframe request — clear
         // the sticky flag.  Leaving it set let the main loop fire a stale
         // IDR request whose reset_video_stream() marked a discontinuity →
@@ -223,6 +442,7 @@ void ViewLoopState::decode_thread_proc() {
             if (ps == PollStatus::PoolFull) { ++d_poolfull; break; }
             if (ps != PollStatus::Produced) break;     // Empty
             ++d_prod;
+            watch = -1;   // the decoder is producing again
             if (ftrace()) log::info("FTRACE", "decoded seq=%u", h.seq);
             session_.note_decoder_accepted();
             // Q2 full: re-reserve the slot (NOT recycle — recycle would make the
@@ -231,6 +451,18 @@ void ViewLoopState::decode_thread_proc() {
                 if (ftrace()) log::info("FTRACE", "Q2FULL drop decoded seq=%u", h.seq);
                 pipeline_->unreserve(h);
             }
+        }
+        if (watch >= RECOVERY_WATCH_FRAMES) {
+            // VIV-119 safety net, see RECOVERY_WATCH_FRAMES.
+            log::warn("VIEW", "No picture after a long-term-reference recovery "
+                              "(%d fed) — reinit + IDR", watch);
+            watch  = -1;
+            got_kf = false;
+            pipeline_->reinit_decoder();
+            ltr.reset();
+            ltr_can_recover_.store(false, std::memory_order_release);
+            decode_needs_idr_.store(true, std::memory_order_release);
+            continue;
         }
         {
             const double ms = std::chrono::duration<double, std::milli>(
@@ -256,6 +488,8 @@ bool ViewLoopState::iter_threaded() {
     }
     if (!platform.pump_events()) return false;
     session.poll();
+    pump_chat(session);   // VIV-153
+    pump_files(session);   // VIV-39
 
     // VIV-54: while reconnecting, show the banner and hold the window open,
     // skipping normal frame handling.  Also fires the resume IDR on success.
@@ -325,6 +559,8 @@ bool ViewLoopState::iter_threaded() {
         session.request_monitor_list();
     }
     maybe_force_monitor(session);
+    maybe_send_input_state();
+    maybe_test_lost_keyup();
 
     // Status overlay before the first frame (VIV-62).
     if (frames_decoded_ == 0) {
@@ -340,17 +576,7 @@ bool ViewLoopState::iter_threaded() {
         // VIV-52: the host ended the session on purpose (declined approval or
         // removed this device).  Show the terminal reason and linger briefly,
         // whether or not frames were flowing — never a reconnect banner.
-        if (session.host_disconnected()) {
-            if (!disconnecting_) {
-                disconnecting_ = true;
-                disconnect_at_ = Clock::now();
-                update_status(session.disconnect_status_text());
-            }
-            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
-                Clock::now() - disconnect_at_).count();
-            if (waited > DISCONNECT_LINGER_MS) return false;
-            return true;
-        }
+        if (session.host_disconnected()) return linger_host_disconnect(session);
         if (frames_decoded_ > 0) {
             log::info("VIEW", "Disconnected from host");
             return false;
@@ -398,10 +624,12 @@ bool ViewLoopState::iter_threaded() {
                                     "(reset_video_stream + request_idr)",
                                     (unsigned long long)(drops - last_drops_));
             session.reset_video_stream();
-            session.request_idr();
+            const bool ltr_ok = ltr_can_recover_.load(std::memory_order_acquire);
+            session.request_idr(ltr_ok, ltr_last_fed_ts_.load(std::memory_order_acquire));
             last_idr_request_ = now;
-            log::warn("VIEW", "Frame loss (%llu dropped) — requested IDR",
-                      (unsigned long long)(drops - last_drops_));
+            log::warn("VIEW", "Frame loss (%llu dropped) — requested %s",
+                      (unsigned long long)(drops - last_drops_),
+                      ltr_ok ? "recovery" : "IDR");
         } else if (ftrace()) {
             log::info("FTRACE", "loss dropped=%llu but IDR THROTTLED (%lldms<%d) "
                       "— decode thread keeps dropping meanwhile",
@@ -434,6 +662,7 @@ bool ViewLoopState::iter_threaded() {
         cf.keyframe  = nf.keyframe;
         cf.heartbeat = nf.heartbeat;
         cf.discontinuity = nf.discontinuity;  // VIV-82: broken refs → drop, no grey
+        if (!session.ref_info(nf.timestamp, cf.ref)) cf.ref = {};
         if (!q1_->try_push(cf)) {
             // Q1 full — decode thread far behind; force a clean resync.
             if (ftrace()) log::info("FTRACE", "Q1FULL drop recv seq=%u -> IDR", cf.seq);
@@ -455,10 +684,23 @@ bool ViewLoopState::iter_threaded() {
                                     "(reset_video_stream + request_idr)");
             decode_needs_idr_.store(false, std::memory_order_release);
             session.reset_video_stream();
-            session.request_idr();
+            // Starved of a resync point (not a decode error): a recovery
+            // picture will do if the decoder still holds references.
+            const bool ltr_ok = ltr_can_recover_.load(std::memory_order_acquire);
+            session.request_idr(ltr_ok, ltr_last_fed_ts_.load(std::memory_order_acquire));
             last_idr_request_ = now;
-            log::warn("VIEW", "decode-error IDR requested (threaded)");
+            log::warn("VIEW", ltr_ok ? "resync requested, recovery acceptable (threaded)"
+                                     : "decode-error IDR requested (threaded)");
         }
+    }
+    // VIV-119: confirm long-term references the decode thread decoded.
+    {
+        std::vector<uint32_t> acks;
+        {
+            std::lock_guard<std::mutex> lk(ltr_ack_mu_);
+            acks.swap(ltr_acks_);
+        }
+        for (uint32_t ts : acks) session.send_frame_ack(ts);
     }
 
     // Cursor + stream-size sync (same as legacy).
@@ -586,6 +828,7 @@ bool ViewLoopState::iter_threaded() {
             ? static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
                   now_check - session_start_).count())
             : 0;
+        v.view_only = view_only_state(session);
         std::snprintf(v.decoder, sizeof(v.decoder), "%s",
 #if defined(VIVORA_LINUX)
                       "SW HEVC"
@@ -602,6 +845,31 @@ bool ViewLoopState::iter_threaded() {
 
     if (rendered == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return true;
+}
+
+bool ViewLoopState::linger_host_disconnect(client::ClientSession& session) {
+    if (!disconnecting_) {
+        disconnecting_ = true;
+        disconnect_at_ = Clock::now();
+        update_status(session.disconnect_status_text());
+        // VIV-151: the GUI reopens its password prompt on these.
+        const auto r = session.disconnect_reason();
+        if (r == protocol::DisconnectReason::WrongPassword
+            || r == protocol::DisconnectReason::PasswordLocked
+            || r == protocol::DisconnectReason::NoPassword
+            || r == protocol::DisconnectReason::PasswordRequired) {
+            init_error_      = session.disconnect_status_text();
+            connect_failure_ = r == protocol::DisconnectReason::WrongPassword
+                ? ConnectFailure::WrongPassword
+                : r == protocol::DisconnectReason::PasswordLocked
+                ? ConnectFailure::PasswordLocked
+                : r == protocol::DisconnectReason::PasswordRequired
+                ? ConnectFailure::PasswordRequired : ConnectFailure::NoPassword;
+        }
+    }
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - disconnect_at_).count();
+    return waited <= DISCONNECT_LINGER_MS;
 }
 
 bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
@@ -650,6 +918,8 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
         exit_code_ = 1;
         return false;
     }
+
+    session_.set_access_password(cfg.access_password);
 
     if (cfg.stun_server && *cfg.stun_server) {
         net::SocketAddr stun = net::resolve_host_port(cfg.stun_server);
@@ -748,6 +1018,11 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     // User-configured viewing caps (Settings → Viewing, 0 = none).
     session_.set_fps_cap(cfg.view_fps_cap);
     session_.set_bitrate_cap_kbps(cfg.view_max_kbps);
+    // VIV-178: the name the user gave this device, shown on the host.
+    if (cfg.device_name && *cfg.device_name) session_.set_device_name(cfg.device_name);
+    // VIV-153: a view-only session is asked for in the HELLO.
+    session_.set_view_only_request(cfg.view_only);
+    if (cfg.view_only) log::info("VIEW", "Connecting view-only");
     // VIV-54 auto-reconnect budget (0 = disabled, legacy behaviour).
     session_.set_reconnect_timeout_ms(cfg.reconnect_timeout_ms);
     // Human-readable peer label for the reconnect banner: prefer the caller's
@@ -803,6 +1078,7 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     // view-only is engaged from the in-stream menu (VIV-74).
     platform.set_input_callback([this](const protocol::InputEvent& ev) {
         if (view_only_.load(std::memory_order_relaxed)) return;
+        track_input(ev);   // VIV-97
         session_.send_input(ev);
     });
 
@@ -837,6 +1113,12 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     // thumbnail/number-key → switch.  Both run on this loop thread (the menu
     // callbacks fire from Qt's event pump inside pump_events()).
     actions.request_monitors = [this]() { session_.request_monitor_list(); };
+    actions.open_chat        = [this]() { open_chat(/*activate=*/true); };   // VIV-153
+    actions.send_files       = [this]() { pick_and_send_files(); };   // VIV-39
+    platform.set_file_drop_callback([this](const std::vector<std::string>& files) {
+        open_file_panel(/*activate=*/false);
+        send_files(files);
+    });
     actions.select_monitor   = [this](uint32_t idx) {
         session_.select_monitor(static_cast<uint8_t>(idx));
     };
@@ -885,6 +1167,8 @@ bool ViewLoopState::iter() {
     if (!platform.pump_events()) return false;
 
     session.poll();
+    pump_chat(session);   // VIV-153
+    pump_files(session);   // VIV-39
 
     // VIV-54: while reconnecting, show the banner and hold the window open,
     // skipping normal frame handling.  Also fires the resume IDR on success.
@@ -902,6 +1186,7 @@ bool ViewLoopState::iter() {
                   session.host_codec() == VideoCodec::HEVC ? "HEVC" : "H.264");
         decoder_ready_ = false;
         got_keyframe_  = false;
+        ltr_.reset();
         session.request_idr();
         last_idr_request_ = Clock::now();
     }
@@ -943,6 +1228,8 @@ bool ViewLoopState::iter() {
         session.request_monitor_list();
     }
     maybe_force_monitor(session);
+    maybe_send_input_state();
+    maybe_test_lost_keyup();
 
     // Status overlay (VIV-62): before the first frame, tell the user what's
     // happening instead of a blank window.  Cleared once frames flow.
@@ -960,6 +1247,9 @@ bool ViewLoopState::iter() {
     // reaches Disconnected after the connect/silence timeouts in
     // ClientSession, so the initial Connecting phase is unaffected.
     if (session.state() == client::SessionState::Disconnected) {
+        // Host ended it on purpose (declined, kicked, wrong password): same
+        // terminal handling as iter_threaded(), not the "unreachable" guess.
+        if (session.host_disconnected()) return linger_host_disconnect(session);
         if (frames_decoded_ > 0) {
             log::info("VIEW", "Disconnected from host");
             return false;
@@ -1009,12 +1299,21 @@ bool ViewLoopState::iter() {
             now - last_idr_request_).count();
         if (got_keyframe_ && since_idr_req > min_idr_interval_ms()) {
             session.reset_video_stream();
-            session.request_idr();
             last_idr_request_ = now;
             got_keyframe_ = false;
-            platform.flush_decoder();
-            log::warn("VIEW", "Frame loss detected (%llu dropped), dropped buffered + requested IDR + flush",
-                (unsigned long long)(drops - last_drops_));
+            if (ltr_.can_recover()) {
+                // VIV-119: keep the decoder (and the long-term references in
+                // it) and ask for a recovery picture.  Frames are dropped
+                // until one arrives, exactly as while waiting for an IDR.
+                session.request_idr(/*ltr_ok=*/true, last_fed_ts_);
+                log::warn("VIEW", "Frame loss detected (%llu dropped), requested recovery",
+                    (unsigned long long)(drops - last_drops_));
+            } else {
+                session.request_idr();
+                platform.flush_decoder();
+                log::warn("VIEW", "Frame loss detected (%llu dropped), dropped buffered + requested IDR + flush",
+                    (unsigned long long)(drops - last_drops_));
+            }
         }
         last_drops_ = drops;
     }
@@ -1028,9 +1327,10 @@ bool ViewLoopState::iter() {
         auto since_idr_req = std::chrono::duration_cast<std::chrono::milliseconds>(
             now - last_idr_request_).count();
         if (since_idr_req > min_idr_interval_ms()) {
-            session.request_idr();
+            session.request_idr(ltr_.can_recover(), last_fed_ts_);
             last_idr_request_ = now;
-            log::warn("VIEW", "No keyframe yet, requesting IDR");
+            log::warn("VIEW", "No keyframe yet, requesting %s",
+                      ltr_.can_recover() ? "recovery" : "IDR");
         }
     }
 
@@ -1038,11 +1338,32 @@ bool ViewLoopState::iter() {
     int frames_fed = 0;
     net::AssembledFrame net_frame;
     while (session.pop_frame(net_frame)) {
+        protocol::RefInfoMessage ref_msg;
+        const protocol::RefInfoMessage* info =
+            session.ref_info(net_frame.timestamp, ref_msg) ? &ref_msg : nullptr;
+        // A frame right after a gap has a broken reference chain.  The loss
+        // block above normally catches the gap first, but not when it was
+        // throttled; never decode across one (no-artifact rule).
+        if (got_keyframe_ && net_frame.discontinuity && !net_frame.keyframe) {
+            got_keyframe_ = false;
+            log::info("VIEW", "Discontinuity at seq=%u, waiting for a resync point",
+                      net_frame.seq_no);
+        }
         if (!got_keyframe_) {
             if (net_frame.keyframe) {
                 got_keyframe_ = true;
                 platform.flush_decoder();
+                ltr_.reset();
+                ++keyframes_resynced_;
                 log::info("VIEW", "Got keyframe seq=%u (%zu bytes), starting decode",
+                          net_frame.seq_no, net_frame.data.size());
+            } else if (ltr_.accepts(info)) {
+                // VIV-119: predicted only from a long-term reference this
+                // decoder holds.  No flush -- that would drop the reference.
+                got_keyframe_ = true;
+                ++ltr_recoveries_;
+                recovery_watch_ = 0;
+                log::info("VIEW", "Recovered from long-term reference seq=%u (%zu bytes)",
                           net_frame.seq_no, net_frame.data.size());
             } else {
                 log::info("VIEW", "Pre-keyframe: dropping P-frame seq=%u", net_frame.seq_no);
@@ -1064,6 +1385,11 @@ bool ViewLoopState::iter() {
         if (decoded_ok) {
             frames_fed++;
             session.note_decoder_accepted();
+            last_fed_ts_ = net_frame.timestamp;
+            if (ltr_.on_decoded(net_frame.timestamp, net_frame.keyframe, info))
+                session.send_frame_ack(net_frame.timestamp);
+            if (net_frame.keyframe) recovery_watch_ = -1;
+            else if (recovery_watch_ >= 0) ++recovery_watch_;
         } else if (net_frame.heartbeat) {
             // Decoder didn't like a heartbeat: harmless, next one ~18ms
             // later will replace it.  Skip the IDR cycle.
@@ -1074,6 +1400,7 @@ bool ViewLoopState::iter() {
             // any sign of corruption means we drop to clean restart.
             got_keyframe_ = false;
             platform.flush_decoder();
+            ltr_.reset();
             auto now = Clock::now();
             auto since_idr_req = std::chrono::duration_cast<std::chrono::milliseconds>(
                 now - last_idr_request_).count();
@@ -1122,6 +1449,19 @@ bool ViewLoopState::iter() {
 
     const auto ren_start = Clock::now();
     int rendered = platform.render();
+    if (rendered > 0) recovery_watch_ = -1;   // the recovery shows: done watching
+    else if (recovery_watch_ >= RECOVERY_WATCH_FRAMES) {
+        // VIV-119 safety net, see RECOVERY_WATCH_FRAMES.
+        log::warn("VIEW", "No picture after a long-term-reference recovery "
+                          "(%d fed) — flushing and requesting IDR", recovery_watch_);
+        recovery_watch_ = -1;
+        got_keyframe_   = false;
+        platform.flush_decoder();
+        ltr_.reset();
+        session.reset_video_stream();
+        session.request_idr();
+        last_idr_request_ = Clock::now();
+    }
     if (rendered > 0) {
         const double ms = std::chrono::duration<double, std::milli>(
             Clock::now() - ren_start).count();
@@ -1130,7 +1470,9 @@ bool ViewLoopState::iter() {
         if (ms > render_max_ms_) render_max_ms_ = ms;
         ++render_count_;
     }
-    frames_decoded_ += rendered > 0 ? rendered : frames_fed;
+    // Platforms whose render() never reports a count fall back to frames fed.
+    if (rendered > 0) render_reports_ = true;
+    frames_decoded_ += render_reports_ ? rendered : frames_fed;
 
     // FPS logging + HUD stats update.  Runs once per second by wall clock.
     auto now_check = Clock::now();
@@ -1194,6 +1536,7 @@ bool ViewLoopState::iter() {
             ? static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
                   now - session_start_).count())
             : 0;
+        v.view_only = view_only_state(session);
         std::snprintf(v.decoder, sizeof(v.decoder), "%s",
 #if defined(VIVORA_LINUX)
                       "SW HEVC"

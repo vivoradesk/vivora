@@ -8,6 +8,7 @@
 #include "host/encode/video_encoder.h"
 #include <d3d11.h>
 #include <wrl/client.h>
+#include <deque>
 #include <queue>
 
 // Forward declarations — AMF loaded dynamically
@@ -16,6 +17,7 @@ namespace amf {
     class AMFContext;
     class AMFComponent;
     class AMFData;
+    class AMFSurface;
 }
 
 namespace vivora {
@@ -32,6 +34,9 @@ public:
     bool encode_skip(ID3D11Texture2D* texture, uint64_t pts_us) override;
     bool get_packet(EncodedPacket& packet) override;
     void request_idr() override;
+    int  ltr_slots() const override { return ltr_slots_; }
+    void mark_ltr(int slot) override { if (slot >= 0 && slot < ltr_slots_) mark_slot_ = slot; }
+    void recover_from_ltr(int slot) override { if (slot >= 0 && slot < ltr_slots_) recover_slot_ = slot; }
     void set_bitrate(uint32_t bitrate_bps) override;
     const EncoderConfig& get_config() const override { return config_; }
 
@@ -39,9 +44,27 @@ private:
     bool load_amf();
     bool create_encoder();
     void drain_output();
+    // Applies a pending IDR / LTR request to the next input surface.
+    // Returns true when the surface carries an IDR or a recovery picture,
+    // i.e. something a heartbeat tick must not tag as a heartbeat.
+    bool apply_picture_requests(amf::AMFSurface* surface);
 
     EncoderConfig config_;
     bool idr_requested_ = false;
+    // VIV-119 long-term references.  0 slots = unsupported or disabled.
+    int  ltr_slots_    = 0;
+    int  mark_slot_    = -1;   // pending mark request for the next input
+    int  recover_slot_ = -1;   // pending recovery request for the next input
+    static constexpr int kLtrSlots = 2;
+    // What was asked of each input still inside the encoder, oldest first.
+    // AMF emits one output per input, in order (multi-slice output, the
+    // exception, disables LTR), so drain_output() pops one per output.
+    struct Inflight {
+        int8_t mark    = -1;
+        int8_t recover = -1;
+        bool   special = false;   // IDR or recovery: never a heartbeat
+    };
+    std::deque<Inflight> inflight_;
 
     // AMF handles
     HMODULE amf_dll_ = nullptr;
