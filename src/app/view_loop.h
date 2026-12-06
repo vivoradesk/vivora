@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
 #include "app/view_platform.h"
 #include "app/video_pipeline.h"
@@ -66,6 +67,9 @@ struct ViewLoopConfig {
     // any reassembled host clipboard into the inbound slot for the
     // GUI-thread ClipboardSync.  CLI leaves this null → feature off.
     std::shared_ptr<ClipboardBridge> clipboard;
+    // Phone apps only (the desktop has its chat window): the host's chat
+    // lines arrive as "inbound", what the phone typed leaves as "outbound".
+    std::shared_ptr<ChatBridge> chat;
     // User-configured viewing caps (Settings → Viewing; 0 = none).
     // fps cap bounds the client's PerfReport ratchet; the bitrate cap is
     // forwarded to the host inside PerfReport as a hard controller clamp.

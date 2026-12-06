@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
 #include "app/view_platform.h"
 #include "common/protocol/monitor_info.h"
@@ -33,10 +34,12 @@ public:
     static constexpr uint16_t kDataSaverFps  = 30;
     static constexpr uint32_t kDataSaverKbps = 2000;
 
-    MobileControls() : clipboard_(std::make_shared<ClipboardBridge>()) {}
+    MobileControls()
+        : clipboard_(std::make_shared<ClipboardBridge>()), chat_(std::make_shared<ChatBridge>()) {}
 
-    // Goes into ViewLoopConfig::clipboard.
+    // Go into ViewLoopConfig::clipboard and ::chat.
     std::shared_ptr<ClipboardBridge> clipboard() const { return clipboard_; }
+    std::shared_ptr<ChatBridge> chat() const { return chat_; }
 
     // ---- UI thread ----
 
@@ -81,6 +84,11 @@ public:
         text->assign(m.data.begin(), m.data.end());
         return true;
     }
+
+    // Chat with the person at the host (VIV-153).
+    void send_chat(const std::string& text) { chat_->push_outbound(text); }
+    // The host's lines since the last call; `from` empty = the person there.
+    std::vector<ChatBridge::Line> take_chat() { return chat_->take_inbound(); }
 
     StatsView stats() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -146,6 +154,7 @@ private:
     }
 
     std::shared_ptr<ClipboardBridge> clipboard_;
+    std::shared_ptr<ChatBridge> chat_;
     mutable std::mutex mu_;
     MenuActions actions_;
     std::deque<std::function<void(const MenuActions&)>> commands_;
