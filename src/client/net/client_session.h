@@ -264,6 +264,9 @@ public:
     // compares it with the codec its decoder was built for and rebuilds on a
     // mismatch.
     VideoCodec host_codec() const { return host_codec_; }
+    // Host-features byte from HELLO_ACK (protocol::HOST_FEATURE_*); 0 for a
+    // host that predates it (VIV-161).
+    uint8_t host_features() const { return host_features_; }
 
     // VIV-112: advertise which codecs this client can decode (VideoCodecCaps
     // bitmask).  Set once, before start()/the first HELLO, from the platform
@@ -404,6 +407,7 @@ private:
     protocol::ChatChannel    chat_;
     std::vector<ChatLine>    chat_inbox_;
     bool    view_only_request_ = false;
+    uint8_t    host_features_ = 0;
     // VIV-112: which codecs this client can decode, advertised to the host in
     // HELLO so it negotiates a codec we can actually play.  Defaults to "both"
     // (the pre-VIV-112 assumption) until the app layer sets the real probe

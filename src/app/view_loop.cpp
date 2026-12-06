@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "app/view_loop.h"
+#if VIVORA_VIEW_QT_PANELS
 #include "app/chat_sound.h"
 #include "client/render/chat_panel.h"
 #include "client/render/file_transfer_panel.h"
 #include <QApplication>
 #include <QFileDialog>
 #include <QStandardPaths>
+#endif
 #include <algorithm>
 #include "common/crypto/host_identity.h"
 #include "common/net/socket.h"
@@ -19,6 +21,7 @@
 #include "common/utils/types.h"
 #include "client/net/client_session.h"
 #include "client/decode/codec_caps.h"
+#include "client/input/touch_input.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -92,10 +95,12 @@ bool ViewLoopState::handle_reconnect_ui() {
 void ViewLoopState::teardown() {
     if (torn_down_) return;
     torn_down_ = true;
+#if VIVORA_VIEW_QT_PANELS
     chat_panel_.reset();   // a Qt window: drop it before the platform goes
     file_panel_.reset();   // a Qt window: drop it before the platform goes
     delete file_dialog_;   // its callbacks capture this; parented to the window
     file_dialog_ = nullptr;
+#endif
     // Stop the decode thread before the session/platform (and the pipeline it
     // drives) are torn down (VIV-81).
     if (decode_running_.exchange(false)) {
@@ -108,6 +113,7 @@ void ViewLoopState::teardown() {
 // Per-frame lifecycle tracing (VIV-82): VIVORA_FTRACE=1 logs recv→submit→
 // decode/drop/reject→render + every IDR request, each with the frame seq, to
 // pinpoint where frames are lost under loss.  Off by default (very chatty).
+#if VIVORA_VIEW_QT_PANELS
 void ViewLoopState::open_chat(bool activate) {
     if (!chat_panel_) {
         chat_panel_ = std::make_unique<ChatPanel>();
@@ -135,12 +141,25 @@ void ViewLoopState::pump_chat(client::ClientSession& session) {
     play_chat_sound();
 }
 
+#else
+// No chat window on the phone apps yet: log what the host sent so it is
+// not silently lost, and keep the inbox from growing.
+void ViewLoopState::open_chat(bool) {}
+
+void ViewLoopState::pump_chat(client::ClientSession& session) {
+    for (const auto& m : session.take_chat())
+        log::info("VIEW", "Chat from %s (no chat window here): %zu bytes", m.from.c_str(),
+                  m.text.size());
+}
+#endif
+
 uint8_t ViewLoopState::view_only_state(const client::ClientSession& session) const {
     if (session.view_only_requested()) return VIEW_ONLY_REQUESTED;
     if (!session.host_allows_input())  return VIEW_ONLY_BY_HOST;
     return view_only_.load(std::memory_order_relaxed) ? VIEW_ONLY_LOCAL : VIEW_ONLY_OFF;
 }
 
+#if VIVORA_VIEW_QT_PANELS
 void ViewLoopState::open_file_panel(bool activate) {
     if (!file_panel_) {
         file_panel_ = std::make_unique<FileTransferPanel>();
@@ -151,6 +170,10 @@ void ViewLoopState::open_file_panel(bool activate) {
     }
     file_panel_->show_near(platform_ ? platform_->overlay_anchor() : nullptr, activate);
 }
+
+#else
+void ViewLoopState::open_file_panel(bool) {}
+#endif
 
 void ViewLoopState::send_files(const std::vector<std::string>& paths) {
     for (const auto& p : paths) {
@@ -163,6 +186,7 @@ void ViewLoopState::send_files(const std::vector<std::string>& paths) {
     pump_files(session_);   // show the rows right away
 }
 
+#if VIVORA_VIEW_QT_PANELS
 void ViewLoopState::pick_and_send_files() {
     if (file_dialog_) {   // already open: bring it forward instead of a second one
         file_dialog_->raise();
@@ -191,6 +215,10 @@ void ViewLoopState::pick_and_send_files() {
     file_dialog_->show();
 }
 
+#else
+void ViewLoopState::pick_and_send_files() {}
+#endif
+
 void ViewLoopState::pump_files(client::ClientSession& session) {
     // CLI --send-file: queue once the session is up.
     if (!cli_files_sent_ && cfg_ && !cfg_->send_files.empty()
@@ -213,10 +241,12 @@ void ViewLoopState::pump_files(client::ClientSession& session) {
                       !e.path.empty() ? e.path.c_str() : e.error.c_str());
         }
     }
+#if VIVORA_VIEW_QT_PANELS
     // Only the GUI gets a panel; a headless CLI session just logs.
     if (!platform_ || (!platform_->overlay_anchor() && !QApplication::instance())) return;
     if (!file_panel_ || !file_panel_->isVisible()) open_file_panel(/*activate=*/false);
     for (const auto& e : events) file_panel_->on_event(e);
+#endif
 }
 
 static bool ftrace() {
@@ -293,6 +323,47 @@ void ViewLoopState::maybe_test_lost_keyup() {
         test_keyup_stage_ = 2;
         log::info("VIEW", "VIVORA_TEST_LOST_KEYUP: F24 up NOT sent (simulated loss)");
     }
+}
+
+void ViewLoopState::send_user_input(const protocol::InputEvent& ev) {
+    if (view_only_.load(std::memory_order_relaxed)) return;
+    if (ev.type == protocol::InputEventType::Text) {
+        // VIV-161: characters go as characters to a host that can type
+        // them; an older host (or a Linux one) gets the US-layout key
+        // presses that type them, which is the best it can do.
+        if (session_.host_features() & protocol::HOST_FEATURE_TEXT_INPUT) {
+            for (const auto& piece : protocol::split_text(ev.text)) {
+                protocol::InputEvent t;
+                t.type = protocol::InputEventType::Text;
+                t.text = piece;
+                session_.send_input(t);
+            }
+        } else {
+            for (const auto& k : client::text_to_key_events(ev.text)) {
+                track_input(k);   // VIV-97: a lost key-up here must not stick either
+                session_.send_input(k);
+            }
+        }
+        return;
+    }
+    track_input(ev);   // VIV-97
+    session_.send_input(ev);
+}
+
+// Test hook (VIV-161): VIVORA_TEST_TEXT="..." types that text on the host
+// once the stream is up, through the same path a phone keyboard uses.
+void ViewLoopState::maybe_send_test_text() {
+    static const char* text = std::getenv("VIVORA_TEST_TEXT");
+    if (!text || !*text || test_text_sent_ || frames_decoded_ == 0) return;
+    if (session_.state() != client::SessionState::Connected) return;
+    test_text_sent_ = true;
+    log::info("VIEW", "VIVORA_TEST_TEXT: sending %zu bytes as %s", std::strlen(text),
+              (session_.host_features() & protocol::HOST_FEATURE_TEXT_INPUT) ? "text"
+                                                                            : "key presses");
+    protocol::InputEvent ev;
+    ev.type = protocol::InputEventType::Text;
+    ev.text = text;
+    send_user_input(ev);
 }
 
 void ViewLoopState::maybe_force_monitor(client::ClientSession& session) {
@@ -561,6 +632,7 @@ bool ViewLoopState::iter_threaded() {
     maybe_force_monitor(session);
     maybe_send_input_state();
     maybe_test_lost_keyup();
+    maybe_send_test_text();
 
     // Status overlay before the first frame (VIV-62).
     if (frames_decoded_ == 0) {
@@ -834,8 +906,10 @@ bool ViewLoopState::iter_threaded() {
                       "SW HEVC"
 #elif defined(VIVORA_WINDOWS)
                       "MF HW"
-#elif defined(VIVORA_MACOS)
+#elif defined(VIVORA_MACOS) || defined(VIVORA_IOS)
                       "VTB HW"
+#elif defined(VIVORA_ANDROID)
+                      "MediaCodec"
 #else
                       "?"
 #endif
@@ -1076,11 +1150,7 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
 
     // Wire input: window events → session → host.  Dropped silently while
     // view-only is engaged from the in-stream menu (VIV-74).
-    platform.set_input_callback([this](const protocol::InputEvent& ev) {
-        if (view_only_.load(std::memory_order_relaxed)) return;
-        track_input(ev);   // VIV-97
-        session_.send_input(ev);
-    });
+    platform.set_input_callback([this](const protocol::InputEvent& ev) { send_user_input(ev); });
 
     // Wire the in-stream menu (VIV-74): volume/mute reach the audio receiver
     // through the session (cached until audio starts); view-only and
@@ -1230,6 +1300,7 @@ bool ViewLoopState::iter() {
     maybe_force_monitor(session);
     maybe_send_input_state();
     maybe_test_lost_keyup();
+    maybe_send_test_text();
 
     // Status overlay (VIV-62): before the first frame, tell the user what's
     // happening instead of a blank window.  Cleared once frames flow.
@@ -1542,8 +1613,10 @@ bool ViewLoopState::iter() {
                       "SW HEVC"
 #elif defined(VIVORA_WINDOWS)
                       "MF HW"
-#elif defined(VIVORA_MACOS)
+#elif defined(VIVORA_MACOS) || defined(VIVORA_IOS)
                       "VTB HW"
+#elif defined(VIVORA_ANDROID)
+                      "MediaCodec"
 #else
                       "?"
 #endif

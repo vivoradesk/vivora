@@ -25,6 +25,12 @@ add_test(NAME input_state_test COMMAND input_state_test)
 add_executable(lan_rank_test lan_rank_test.cpp)
 target_include_directories(lan_rank_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME lan_rank_test COMMAND lan_rank_test)
+# Touch viewer input (VIV-37/38): pure C++, runs on every desktop platform.
+add_executable(touch_input_test touch_input_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/input/touch_input.cpp)
+target_link_libraries(touch_input_test PRIVATE vivora_common)
+target_include_directories(touch_input_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME touch_input_test COMMAND touch_input_test)
 
 add_executable(log_test log_test.cpp)
 target_link_libraries(log_test PRIVATE vivora_common)

@@ -313,6 +313,10 @@ public:
         }
         case protocol::InputEventType::State:
             break;   // reconciled in HostSession (VIV-97), never injected
+        case protocol::InputEventType::Text:
+            // uinput has keys, not characters.  Not advertised
+            // (supports_text() is false), so viewers send key presses instead.
+            break;
         }
     }
 

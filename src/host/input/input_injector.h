@@ -26,6 +26,11 @@ public:
     // Inject a single input event into the host OS.
     virtual void inject(const protocol::InputEvent& event) = 0;
 
+    // Whether inject() can type InputEventType::Text as characters (VIV-161).
+    // Advertised to viewers in HELLO_ACK; a viewer only sends Text to a host
+    // that says yes, and turns it into key presses otherwise.
+    virtual bool supports_text() const { return false; }
+
     // Factory: create the platform-appropriate injector.
     static std::unique_ptr<InputInjector> create();
 

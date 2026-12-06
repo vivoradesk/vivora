@@ -3,7 +3,7 @@
 
 #pragma once
 
-#if defined(VIVORA_MACOS) || defined(VIVORA_LINUX)
+#if defined(VIVORA_MACOS) || defined(VIVORA_LINUX) || defined(VIVORA_IOS) || defined(VIVORA_ANDROID)
 
 #include "common/net/socket.h"
 
