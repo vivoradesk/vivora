@@ -424,6 +424,10 @@ if(UNIX AND NOT APPLE)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET
         libavcodec libavutil libswscale)
+    # The VAAPI encoder imports the compositor's DMA-BUFs and converts them
+    # with VA video processing itself (VIV-197).  libavutil already loads
+    # libva at runtime, so this adds no new runtime dependency.
+    pkg_check_modules(LIBVA REQUIRED IMPORTED_TARGET libva)
     # Headers only -- libpipewire is resolved at runtime (VIV-126), so that a
     # machine that only ever views a remote screen does not need it installed
     # in order to start the binary at all.
@@ -448,6 +452,7 @@ if(UNIX AND NOT APPLE)
         ${CMAKE_SOURCE_DIR}/src/host/capture/x11_cursor.cpp
         ${CMAKE_SOURCE_DIR}/src/host/capture/wayland_outputs.cpp
         ${CMAKE_SOURCE_DIR}/src/host/encode/vaapi_encoder.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/encode/egl_nv12_converter.cpp
         # Native NVENC for NVIDIA hosts (VIV-8): CUDA-session encoder behind
         # the ILinuxEncoder interface, selected over VAAPI by the factory.
         # The driver libs (libcuda / libnvidia-encode) are dlopen'd at
@@ -464,6 +469,7 @@ if(UNIX AND NOT APPLE)
         Qt6::OpenGL
         Qt6::OpenGLWidgets
         PkgConfig::LIBAV
+        PkgConfig::LIBVA
         PkgConfig::DBUS
         ${CMAKE_DL_LIBS}
     )
