@@ -481,6 +481,23 @@ int run_legacy_cli(int argc, char** argv) {
             }).detach();
             vivora::log::warn("HOST", "VIVORA_TEST_CLIPBOARD set: fake clipboard traffic");
         }
+        // Test hook: a CLI host has no chat window.  VIVORA_TEST_CHAT=echo
+        // answers each viewer line with "echo: <line>" and logs it, so the
+        // phone apps' chat can be checked end to end.
+        if (std::getenv("VIVORA_TEST_CHAT")) {
+            auto chat = std::make_shared<vivora::ChatBridge>();
+            lcfg.chat = chat;
+            std::thread([chat] {
+                for (;;) {
+                    for (auto& in : chat->take_inbound()) {
+                        vivora::log::info("HOST", "test chat from %s: %s", in.from.c_str(), in.text.c_str());
+                        chat->push_outbound("echo: " + in.text);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            }).detach();
+            vivora::log::warn("HOST", "VIVORA_TEST_CHAT set: echoing viewer chat");
+        }
         return vivora::run_host_loop(platform, lcfg);
     }
 

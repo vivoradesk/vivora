@@ -142,14 +142,21 @@ void ViewLoopState::pump_chat(client::ClientSession& session) {
 }
 
 #else
-// No chat window on the phone apps yet: log what the host sent so it is
-// not silently lost, and keep the inbox from growing.
+// The phone apps draw their own chat (VIV-153 on mobile): the host's lines go
+// to ViewLoopConfig::chat for the UI, and what the phone typed comes back
+// through it.  Without a bridge, log so nothing is silently lost.
 void ViewLoopState::open_chat(bool) {}
 
 void ViewLoopState::pump_chat(client::ClientSession& session) {
-    for (const auto& m : session.take_chat())
-        log::info("VIEW", "Chat from %s (no chat window here): %zu bytes", m.from.c_str(),
-                  m.text.size());
+    const auto& chat = cfg_ ? cfg_->chat : nullptr;
+    for (auto& m : session.take_chat()) {
+        if (chat) chat->push_inbound({std::move(m.from), std::move(m.text)});
+        else log::info("VIEW", "Chat from %s (no chat window here): %zu bytes", m.from.c_str(),
+                       m.text.size());
+    }
+    if (chat)
+        for (const auto& text : chat->take_outbound())
+            if (!session.send_chat(text)) log::warn("VIEW", "chat: not connected, message dropped");
 }
 #endif
 
