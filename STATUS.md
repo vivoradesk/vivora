@@ -150,7 +150,7 @@ time. Worth fixing before quoting a Linux number.
 ### After 0.1
 
 - **Gamepad forwarding.** XInput on Windows, IOKit HID on macOS, evdev on Linux; ViGEm or equivalent virtual pad on the host side.
-- **Mobile viewers.** iOS reuses the macOS VideoToolbox decode path; Android needs a JNI + MediaCodec wrapper.
+- **Mobile viewers.** The iOS and Android apps are separate, proprietary products and are not in this repository. What they share with the desktop viewers is here: the session and view loop, the touch arithmetic, the Apple sample builder, and the iOS and Android audio outputs.
 - **Stream zoom and pan** when host and client aspect ratios differ. Mouse mapping has to stay correct through the transform.
 - **File transfer** — drag and drop into the stream window. The approval dialog already reserves a grant for it.
 - **Cheaper loss recovery.** Long-term reference frames or partial-GOP recovery instead of a full keyframe on every unrecoverable loss: at this point the visible freeze *is* the keyframe.
