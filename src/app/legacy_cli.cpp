@@ -18,10 +18,12 @@
 #include "host/encode/video_encoder.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #ifdef VIVORA_WINDOWS
 // winsock_socket.h must come first — it includes winsock2.h which must
@@ -452,6 +454,32 @@ int run_legacy_cli(int argc, char** argv) {
             }
             lcfg.approval_gate = gate;
             vivora::log::warn("HOST", "VIVORA_TEST_NOBODY_THERE=%s: nobody accepts connections", t);
+        }
+        // Test hook: a CLI host has no system clipboard.  VIVORA_TEST_CLIPBOARD
+        // puts "<value> #n" on the viewers' clipboards every 5 s and logs
+        // what they send, so the phone apps' clipboard (VIV-172) can be
+        // checked end to end without a desktop session.
+        if (const char* t = std::getenv("VIVORA_TEST_CLIPBOARD")) {
+            auto bridge = std::make_shared<vivora::ClipboardBridge>();
+            lcfg.clipboard = bridge;
+            std::thread([bridge, text = std::string(t)] {
+                for (int n = 1;; ++n) {
+                    for (int i = 0; i < 10; ++i) {
+                        vivora::protocol::ClipboardMessage in;
+                        if (bridge->take_inbound(in))
+                            vivora::log::info("HOST", "test clipboard from viewer: %.*s",
+                                              static_cast<int>(in.data.size()),
+                                              reinterpret_cast<const char*>(in.data.data()));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    }
+                    vivora::protocol::ClipboardMessage out;
+                    out.mime = vivora::protocol::ClipboardMessage::text_mime();
+                    const std::string s = text + " #" + std::to_string(n);
+                    out.data.assign(s.begin(), s.end());
+                    bridge->push_outbound(std::move(out));
+                }
+            }).detach();
+            vivora::log::warn("HOST", "VIVORA_TEST_CLIPBOARD set: fake clipboard traffic");
         }
         return vivora::run_host_loop(platform, lcfg);
     }
