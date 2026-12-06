@@ -435,6 +435,24 @@ int run_legacy_cli(int argc, char** argv) {
         if (mode_agent) agent.apply(lcfg);
 #endif
         if (receive_dir) lcfg.file_receive_dir = receive_dir;   // VIV-39
+        // Test hook: a CLI host has no approval gate and lets everyone in.
+        // VIVORA_TEST_NOBODY_THERE=wait holds each viewer in "waiting for
+        // someone to accept" with nobody to accept; =service refuses at once
+        // the way the Windows service does.  Exercises the viewers' password
+        // prompt (VIV-196) without a person at the host.
+        if (const char* t = std::getenv("VIVORA_TEST_NOBODY_THERE")) {
+            auto gate = std::make_shared<vivora::host::HostApprovalGate>();
+            if (std::strcmp(t, "service") == 0) {
+                std::weak_ptr<vivora::host::HostApprovalGate> weak = gate;
+                gate->set_callback([weak](uint64_t key, const std::string&, const std::string&,
+                                          const std::string&, const std::string&, bool) {
+                    if (auto g = weak.lock())
+                        g->set_state(key, vivora::host::ApprovalState::PasswordRequired);
+                });
+            }
+            lcfg.approval_gate = gate;
+            vivora::log::warn("HOST", "VIVORA_TEST_NOBODY_THERE=%s: nobody accepts connections", t);
+        }
         return vivora::run_host_loop(platform, lcfg);
     }
 
