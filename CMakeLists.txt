@@ -8,10 +8,11 @@ cmake_minimum_required(VERSION 3.20)
 # LSMinimumSystemVersion in packaging/macos/Info.plist.in in step.
 #
 # iOS (VIV-37, viewer only): 17 for the same reason -- the layer's
-# sampleBufferRenderer is iOS 17+.  Configure with -DCMAKE_SYSTEM_NAME=iOS
-# (see ios/README.md); everything but the viewer is left out there.
-# Android (VIV-38, viewer only) is configured by Gradle through the NDK
-# toolchain (android/app/build.gradle.kts); only the viewer library is built.
+# sampleBufferRenderer is iOS 17+.  Configure with -DCMAKE_SYSTEM_NAME=iOS;
+# everything but the shared viewer core is left out there.
+# Android (VIV-38, viewer only) is configured through the NDK toolchain; only
+# the shared viewer core is built.  The phone apps themselves are not in this
+# repository (see VIVORA_MOBILE_APP_DIR below).
 if(CMAKE_SYSTEM_NAME STREQUAL "Android")
     set(VIVORA_ANDROID ON)
 else()
@@ -146,14 +147,14 @@ if(NOT VIVORA_IOS AND NOT VIVORA_ANDROID)
     add_subdirectory(src/relay)
 endif()
 
-# Android viewer library (VIV-38); the app around it is built by Gradle.
-if(VIVORA_ANDROID)
-    add_subdirectory(android/app/src/main/cpp)
-endif()
-
-# iOS viewer app (VIV-37).
-if(VIVORA_IOS)
-    add_subdirectory(ios)
+# The iOS and Android apps are separate, proprietary products and live in
+# their own repository.  They build against this tree by pointing
+# VIVORA_MOBILE_APP_DIR at their CMake directory, which is then added here so
+# it sees the same options and definitions as the rest of the core.  Without
+# it a mobile configure builds the shared libraries only.
+set(VIVORA_MOBILE_APP_DIR "" CACHE PATH "CMake directory of a phone app built on this core")
+if((VIVORA_IOS OR VIVORA_ANDROID) AND VIVORA_MOBILE_APP_DIR)
+    add_subdirectory(${VIVORA_MOBILE_APP_DIR} mobile_app)
 endif()
 
 # Legacy targets (kept for test compilation that references sources directly)
