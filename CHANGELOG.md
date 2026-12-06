@@ -4,6 +4,71 @@ Notable changes per release. Dates are the release date, not the merge date.
 This project follows [semantic versioning](https://semver.org/) loosely: until
 1.0, minor versions may change the wire protocol.
 
+## Unreleased
+
+Tools for looking after other people's computers: unattended access with a
+password, a Windows service that runs before anyone signs in, file transfer,
+chat and view-only sessions. Also lower latency on every host.
+
+### New
+
+- **Unattended access.** A host can set an access password. A viewer that
+  knows it connects without anyone at the host accepting the connection, and
+  the host shows a banner while such a session is on. The password is part of
+  the encrypted handshake and never travels in the clear.
+- **Windows service and machine-wide installer.** The `.msi` can install
+  Vivora for all users with a host service that runs before sign-in and on the
+  lock screen. Administrators can preset the access password and lock the
+  settings. Chat and received files reach whoever is signed in.
+- **File transfer** in both directions: drop files on the stream window or
+  pick them from the menu. Transfers pace themselves to the link, so they stay
+  fast on Wi-Fi.
+- **Chat** between the viewer and the person at the host, in its own window,
+  with a sound for new messages.
+- **View-only sessions.** The viewer can ask for one (▾ next to Connect), and
+  the host shows that the viewer can only watch.
+- **Wake-on-LAN** for devices on your account, sent by another of your devices
+  on the same network.
+- **One Connect button.** The password prompt opens on its own when the host
+  asks for one.
+
+### Faster
+
+- Linux host: the captured screen stays in GPU memory from capture to encode.
+  At 1920x1200 the per-frame encode time drops from about 12 ms to about 7 ms.
+- Every host sends a frame as soon as the encoder has it, instead of waiting
+  for the next capture.
+- macOS host: low-latency VideoToolbox mode, and no more keyframe pair on
+  every frame of a still screen.
+- H.264 streams no longer sit about 190 ms inside the Windows decoder.
+- AMD hosts (HEVC) recover from packet loss with a long-term reference frame
+  instead of a full keyframe.
+- Windows viewer: less work per decoded frame, and no slow memory leak.
+
+### Fixes
+
+- Linux AppImage: hardware encoding works again with current Intel drivers.
+  The AppImage used to bring its own copy of libva, which newer drivers
+  refuse; it now uses the system's.
+- Linux host: sharing restarts on its own when the screencast stops (after
+  suspend, or when it is stopped from the GNOME indicator).
+- A host that failed to start can be started again without restarting the app.
+- A held key or mouse button can no longer stay stuck when its release is lost.
+- LAN connections reach the host's real address, and a reconnect no longer
+  counts as a second viewer.
+- The bandwidth probe is smaller and accounts for loss.
+- Renaming a device sticks and reaches the hosts it connects to.
+- Signing out removes this device from your account.
+- A portable copy no longer takes over start at login.
+- The main window fits small and scaled screens.
+- The self-hosted server's `install.sh` upgrades running servers and does
+  nothing when run again.
+
+### Compatibility
+
+- File transfer and chat need this version on both sides. File transfer with
+  a 0.1.1 peer does not work.
+
 ## 0.1.1 — 2026-11-13
 
 Signed builds on Windows, the first macOS download, and a set of host fixes
