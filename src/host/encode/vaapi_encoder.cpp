@@ -57,6 +57,8 @@ uint32_t va_fourcc_for_drm(uint32_t drm) {
 // handful.  Anything past this means the cache isn't being invalidated and
 // is better flushed than grown.
 constexpr size_t kMaxImports = 16;
+
+constexpr uint64_t kDrmModInvalid = 0x00ffffffffffffffULL;
 } // namespace
 
 VaapiEncoder::VaapiEncoder() = default;
@@ -68,6 +70,7 @@ VaapiEncoder::~VaapiEncoder() {
 void VaapiEncoder::shutdown() {
     if (last_hw_)          { av_frame_free(&last_hw_); }
     egl_.reset();
+    egl_tried_ = false;
     zero_copy_ = ZeroCopy::Unknown;
     drop_imports();
     if (va_dpy_) {
@@ -392,9 +395,11 @@ bool VaapiEncoder::ensure_converter() {
     const bool want_vpp = !force || std::strcmp(force, "egl") != 0;
     const bool want_egl = !force || std::strcmp(force, "vpp") != 0;
     zero_copy_ = ZeroCopy::None;
+    egl_tried_ = !want_egl;   // forced to VPP: no shader fallback either
     if (want_vpp && ensure_vpp()) {
         zero_copy_ = ZeroCopy::Vpp;
     } else if (want_egl) {
+        egl_tried_ = true;
         egl_ = std::make_unique<EglNv12Converter>();
         if (egl_->init(cfg_.drm_node, va_dpy_)) zero_copy_ = ZeroCopy::Egl;
         else egl_.reset();
@@ -436,6 +441,43 @@ uint32_t VaapiEncoder::import_dmabuf(const DmaBufFrame& f) {
     // the documented way to learn it.
     off_t obj_size = ::lseek(f.fd, 0, SEEK_END);
     if (obj_size <= 0) obj_size = off_t(f.offset) + off_t(f.stride) * f.height;
+
+    // An implicit layout (DRM_FORMAT_MOD_INVALID -- all mutter 42 offers)
+    // can't be described to DRM_PRIME_2, iHD rejects it.  The older
+    // DRM_PRIME import takes no modifier: the driver asks the kernel for
+    // the buffer's tiling, which is exactly what "implicit" means.
+    if (f.modifier == kDrmModInvalid) {
+        uintptr_t handle = static_cast<uintptr_t>(f.fd);
+        VASurfaceAttribExternalBuffers ext{};
+        ext.pixel_format = va_fourcc;
+        ext.width        = f.width;
+        ext.height       = f.height;
+        ext.data_size    = static_cast<uint32_t>(obj_size);
+        ext.num_planes   = 1;
+        ext.pitches[0]   = f.stride;
+        ext.offsets[0]   = f.offset;
+        ext.buffers      = &handle;
+        ext.num_buffers  = 1;
+        VASurfaceAttrib a[2]{};
+        a[0].type  = VASurfaceAttribMemoryType;
+        a[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+        a[0].value.type    = VAGenericValueTypeInteger;
+        a[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
+        a[1].type  = VASurfaceAttribExternalBufferDescriptor;
+        a[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+        a[1].value.type    = VAGenericValueTypePointer;
+        a[1].value.value.p = &ext;
+        VASurfaceID surf = VA_INVALID_SURFACE;
+        VAStatus st = vaCreateSurfaces(static_cast<VADisplay>(va_dpy_), VA_RT_FORMAT_RGB32,
+                                       f.width, f.height, &surf, 1, a, 2);
+        if (st != VA_STATUS_SUCCESS) {
+            log::warn(TAG, "DMA-BUF import failed (%ux%u fmt=0x%08x, implicit layout): %s",
+                      f.width, f.height, f.drm_format, vaErrorStr(st));
+            return VA_INVALID_SURFACE;
+        }
+        imports_.push_back({f.fd, f.offset, f.stride, f.drm_format, f.modifier, surf});
+        return surf;
+    }
 
     VADRMPRIMESurfaceDescriptor desc{};
     desc.fourcc      = va_fourcc;
@@ -493,8 +535,22 @@ bool VaapiEncoder::encode_dmabuf(const DmaBufFrame& f, uint64_t pts_us) {
         return false;
     }
     const VASurfaceID dst = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(out->data[3]));
-    const bool converted = zero_copy_ == ZeroCopy::Vpp ? vpp_convert(f, dst)
-                                                       : egl_->convert(f, dst);
+    bool converted = zero_copy_ == ZeroCopy::Vpp ? vpp_convert(f, dst)
+                                                 : egl_->convert(f, dst);
+    if (!converted && zero_copy_ == ZeroCopy::Vpp && !egl_tried_) {
+        // VPP came up but can't take these buffers (layout, format):
+        // the shader path imports through EGL, which may well can.
+        egl_tried_ = true;
+        egl_ = std::make_unique<EglNv12Converter>();
+        if (egl_->init(cfg_.drm_node, va_dpy_)) {
+            log::info(TAG, "Zero-copy capture: VPP refused the frame, switching to the GLES shader");
+            zero_copy_ = ZeroCopy::Egl;
+            drop_imports();
+            converted = egl_->convert(f, dst);
+        } else {
+            egl_.reset();
+        }
+    }
     if (!converted || !send_hw(out)) {
         av_frame_free(&out);
         return false;

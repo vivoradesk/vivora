@@ -128,6 +128,7 @@ private:
     enum class ZeroCopy { Unknown, Vpp, Egl, None };
     ZeroCopy zero_copy_ = ZeroCopy::Unknown;
     std::unique_ptr<EglNv12Converter> egl_;
+    bool egl_tried_ = false;   // the shader converter gets one chance per session
     uint32_t imports_generation_ = 0;
     // The NV12 surface last produced by VPP; the heartbeat re-sends it.
     // Null while frames come in through the SHM path.
