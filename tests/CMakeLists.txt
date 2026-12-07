@@ -25,6 +25,26 @@ add_test(NAME input_state_test COMMAND input_state_test)
 add_executable(lan_rank_test lan_rank_test.cpp)
 target_include_directories(lan_rank_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME lan_rank_test COMMAND lan_rank_test)
+# Touch viewer input (VIV-37/38): pure C++, runs on every desktop platform.
+add_executable(touch_input_test touch_input_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/input/touch_input.cpp)
+target_link_libraries(touch_input_test PRIVATE vivora_common)
+target_include_directories(touch_input_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME touch_input_test COMMAND touch_input_test)
+
+# The phone viewers' special-keys bar (VIV-168).
+add_executable(modifier_keys_test modifier_keys_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/input/modifier_keys.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/input/touch_input.cpp)
+target_link_libraries(modifier_keys_test PRIVATE vivora_common)
+target_include_directories(modifier_keys_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME modifier_keys_test COMMAND modifier_keys_test)
+
+# The QR / deep link a host shows to phones (VIV-169).
+add_executable(connect_link_test connect_link_test.cpp)
+target_link_libraries(connect_link_test PRIVATE vivora_common)
+target_include_directories(connect_link_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME connect_link_test COMMAND connect_link_test)
 
 add_executable(log_test log_test.cpp)
 target_link_libraries(log_test PRIVATE vivora_common)

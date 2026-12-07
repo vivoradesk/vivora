@@ -130,14 +130,22 @@ int read_machine_access_password() {
     return v ? 1 : 0;
 }
 
-std::string read_machine_peer_code() {
+namespace {
+
+std::string read_machine_string(const wchar_t* name) {
     wchar_t buf[128] = {};
     DWORD size = sizeof(buf);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, kMachineInfoKey, L"PeerCode",
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kMachineInfoKey, name,
                      RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, buf, &size) != ERROR_SUCCESS)
         return {};
     return narrow(buf, wcsnlen(buf, 128));
 }
+
+} // namespace
+
+std::string read_machine_peer_code() { return read_machine_string(L"PeerCode"); }
+
+std::string read_machine_public_key() { return read_machine_string(L"PublicKey"); }
 
 } // namespace vivora::win
 

@@ -256,6 +256,54 @@ void test_mac_unmapped() {
 
 } // namespace
 
+// HID usages (iOS hardware keyboards, VIV-37): every mapped usage lands on a
+// distinct set-1 code that the evdev table also knows, except the two ISO
+// usages that are genuinely the same physical key position.
+void test_hid_to_set1() {
+    printf("  HID -> set1...\n");
+    std::map<uint16_t, uint16_t> seen;   // set1 -> usage
+    for (uint16_t u = 0; u < 0x100; ++u) {
+        const uint16_t s = hid_to_set1(u);
+        if (!s) continue;
+        CHECK(set1_to_evdev(s) != 0);
+        auto it = seen.find(s);
+        if (it != seen.end()) {
+            CHECK((it->second == 0x31 && u == 0x32));   // backslash and Non-US #
+        } else {
+            seen[s] = u;
+        }
+    }
+    CHECK(hid_to_set1(0x04) == 0x1E);     // A
+    CHECK(hid_to_set1(0x1D) == 0x2C);     // Z
+    CHECK(hid_to_set1(0x27) == 0x0B);     // 0
+    CHECK(hid_to_set1(0x50) == 0xE04B);   // Left arrow, not keypad 4
+    CHECK(hid_to_set1(0x5C) == 0x4B);     // keypad 4
+    CHECK(hid_to_set1(0xE3) == 0xE05B);   // Command -> left Meta
+    CHECK(hid_to_set1(0x48) == 0);        // Pause stays unmapped
+}
+
+// On-screen keyboard characters (VIV-37).
+void test_ascii_to_hid() {
+    printf("  ASCII -> HID...\n");
+    bool sh = true;
+    CHECK(ascii_to_hid('a', &sh) == 0x04 && !sh);
+    CHECK(ascii_to_hid('Q', &sh) == 0x14 && sh);
+    CHECK(ascii_to_hid('0', &sh) == 0x27 && !sh);
+    CHECK(ascii_to_hid(')', &sh) == 0x27 && sh);
+    CHECK(ascii_to_hid('!', &sh) == 0x1E && sh);
+    CHECK(ascii_to_hid('?', &sh) == 0x38 && sh);
+    CHECK(ascii_to_hid('/', &sh) == 0x38 && !sh);
+    CHECK(ascii_to_hid('"', &sh) == 0x34 && sh);
+    CHECK(ascii_to_hid(' ', &sh) == 0x2C && !sh);
+    CHECK(ascii_to_hid('\n', &sh) == 0x28);
+    CHECK(ascii_to_hid('\x01', &sh) == 0);
+    // Every printable character has a key, and that key is mapped onward.
+    for (char c = 0x20; c < 0x7F; ++c) {
+        const uint16_t u = ascii_to_hid(c, &sh);
+        CHECK(u != 0 && hid_to_set1(u) != 0);
+    }
+}
+
 int main() {
     printf("scancode_test:\n");
     test_roundtrip_and_injectivity();
@@ -270,6 +318,8 @@ int main() {
     test_mac_extended_split();
     test_win_to_mac_bridge();
     test_mac_unmapped();
+    test_hid_to_set1();
+    test_ascii_to_hid();
     printf("scancode_test: %d checks, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
 }

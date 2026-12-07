@@ -6,6 +6,7 @@
 #include "app/gui/address_book.h"
 #include "app/gui/app_controller.h"
 #include "app/gui/app_icon.h"
+#include "app/gui/qr_image_provider.h"
 #include "app/gui/settings.h"
 #include "app/gui/crash_reporting.h"
 #include "app/gui/tray.h"
@@ -292,6 +293,7 @@ int run_gui(int argc, char** argv) {
     engine.rootContext()->setContextProperty(
         "VivoraDevicesVariant",
         qEnvironmentVariable("VIVORA_DEVICES_VARIANT"));
+    engine.addImageProvider(QStringLiteral("qr"), new QrImageProvider);   // engine owns it
     engine.loadFromModule("Vivora", "Main");
     if (engine.rootObjects().isEmpty()) {
         log::error("GUI", "Failed to load Vivora/Main.qml");

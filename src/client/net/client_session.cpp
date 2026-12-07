@@ -193,6 +193,15 @@ void ClientSession::begin_reconnect() {
     log::warn("ClientSession", "Host went silent — reconnecting (window stays open)");
 }
 
+void ClientSession::network_changed() {
+    if (max_reconnect_ms_ <= 0 || host_disconnected_) return;
+    if (state_ == SessionState::Connected) {
+        log::info("ClientSession", "Network changed — reconnecting at once");
+        begin_reconnect();
+    }
+    if (state_ == SessionState::Reconnecting) next_reestablish_at_ = Clock::now();
+}
+
 bool ClientSession::establish(bool is_reconnect) {
     // Stale-state guard: a re-dial on a fresh attempt must not report the
     // previous attempt's trust question (VIV-23).
@@ -1270,6 +1279,8 @@ void ClientSession::handle_control(const uint8_t* payload, size_t len) {
     if (inner_len < static_cast<int>(sizeof(HELLO_ACK))) return;
     if (std::memcmp(inner, HELLO_ACK, sizeof(HELLO_ACK)) != 0) return;
 
+    host_features_ = inner_len >= static_cast<int>(sizeof(HELLO_ACK)) + 2
+                         ? inner[sizeof(HELLO_ACK) + 1] : 0;   // VIV-161
     if (inner_len >= static_cast<int>(sizeof(HELLO_ACK)) + 1) {
         uint8_t codec_byte = inner[sizeof(HELLO_ACK)];
         host_codec_ = (codec_byte == static_cast<uint8_t>(VideoCodec::H264))

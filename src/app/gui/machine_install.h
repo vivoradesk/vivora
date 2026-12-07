@@ -21,6 +21,9 @@ bool service_installed();
 // the service has run once.
 QString machine_peer_code();
 
+// The service's public key (hex) published beside the code, or "".
+QString machine_public_key();
+
 // When this copy runs from the per-machine install and the same user still
 // has the old per-user MSI (0.1.x, %LOCALAPPDATA%\Programs\Vivora), remove
 // that one quietly so the Start menu does not list Vivora twice.  The

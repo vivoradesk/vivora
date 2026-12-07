@@ -6,7 +6,25 @@ cmake_minimum_required(VERSION 3.20)
 # macOS floor.  Must be set before project().  14 because the viewer renders
 # through AVSampleBufferVideoRenderer, which macOS 13 does not have; keep
 # LSMinimumSystemVersion in packaging/macos/Info.plist.in in step.
-set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
+#
+# iOS (VIV-37, viewer only): 17 for the same reason -- the layer's
+# sampleBufferRenderer is iOS 17+.  Configure with -DCMAKE_SYSTEM_NAME=iOS;
+# everything but the shared viewer core is left out there.
+# Android (VIV-38, viewer only) is configured through the NDK toolchain; only
+# the shared viewer core is built.  The phone apps themselves are not in this
+# repository (see VIVORA_MOBILE_APP_DIR below).
+if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set(VIVORA_ANDROID ON)
+else()
+    set(VIVORA_ANDROID OFF)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(VIVORA_IOS ON)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "17.0" CACHE STRING "Minimum iOS version")
+else()
+    set(VIVORA_IOS OFF)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
+endif()
 
 project(Vivora VERSION 0.1.1 LANGUAGES C CXX)
 
@@ -21,6 +39,10 @@ set(VIVORA_VERSION_SUFFIX "" CACHE STRING
     "Optional suffix appended to release artefact filenames (e.g. -beta1)")
 if(WIN32)
     set(VIVORA_PLATFORM_TAG "windows-x64")
+elseif(VIVORA_IOS)
+    set(VIVORA_PLATFORM_TAG "ios")
+elseif(VIVORA_ANDROID)
+    set(VIVORA_PLATFORM_TAG "android")
 elseif(APPLE)
     set(VIVORA_PLATFORM_TAG "macos-universal")
 elseif(UNIX)
@@ -84,10 +106,21 @@ set(VIVORA_CRASH_DSN "" CACHE STRING "Default crash-report endpoint (Sentry DSN)
 # Platform detection
 if(WIN32)
     add_compile_definitions(VIVORA_WINDOWS)
+elseif(VIVORA_ANDROID)
+    add_compile_definitions(VIVORA_ANDROID)
 elseif(UNIX AND NOT APPLE)
     add_compile_definitions(VIVORA_LINUX)
+elseif(VIVORA_IOS)
+    add_compile_definitions(VIVORA_IOS)
 elseif(APPLE)
     add_compile_definitions(VIVORA_MACOS)
+endif()
+
+# iOS builds the viewer app and nothing else: no Qt GUI, no servers, and
+# the tests are run on the desktop platforms.
+if(VIVORA_IOS OR VIVORA_ANDROID)
+    set(VIVORA_BUILD_APP OFF CACHE BOOL "" FORCE)
+    set(VIVORA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 endif()
 
 # App version string exposed to C++ (e.g. the update check, VIV-69).
@@ -110,7 +143,19 @@ if(VIVORA_BUILD_APP)
 endif()
 
 # Standalone rendezvous + relay servers (no Qt, no media — just signalling).
-add_subdirectory(src/relay)
+if(NOT VIVORA_IOS AND NOT VIVORA_ANDROID)
+    add_subdirectory(src/relay)
+endif()
+
+# The iOS and Android apps are separate, proprietary products and live in
+# their own repository.  They build against this tree by pointing
+# VIVORA_MOBILE_APP_DIR at their CMake directory, which is then added here so
+# it sees the same options and definitions as the rest of the core.  Without
+# it a mobile configure builds the shared libraries only.
+set(VIVORA_MOBILE_APP_DIR "" CACHE PATH "CMake directory of a phone app built on this core")
+if((VIVORA_IOS OR VIVORA_ANDROID) AND VIVORA_MOBILE_APP_DIR)
+    add_subdirectory(${VIVORA_MOBILE_APP_DIR} mobile_app)
+endif()
 
 # Legacy targets (kept for test compilation that references sources directly)
 # add_subdirectory(src/host)   # sources used directly by src/app and tests

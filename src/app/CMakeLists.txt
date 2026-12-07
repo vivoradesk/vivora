@@ -155,6 +155,7 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         gui/polls_client.cpp
         gui/tray.cpp
         gui/app_icon.cpp
+        gui/qr_image_provider.cpp
         # Opt-in crash reporting (VIV-155).  Built either way; without
         # sentry the reporter is a stub that reports itself unavailable.
         gui/crash_reporting.cpp
@@ -182,6 +183,7 @@ endif()
 
 target_link_libraries(vivora PRIVATE
     vivora_common
+    qrcodegen
     Qt6::Core Qt6::Widgets
 )
 
@@ -252,6 +254,7 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/PasswordPromptDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RelayProDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RemoveDeviceDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/QrCodeDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/HostChatDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/ChatView.qml
         ${CMAKE_SOURCE_DIR}/qml/ViewerChat.qml
@@ -360,6 +363,9 @@ target_sources(vivora PRIVATE
     # links against MF on Windows / libavcodec on Linux (both already on the
     # vivora target below), a plain return on macOS.
     ${CMAKE_SOURCE_DIR}/src/client/decode/codec_caps.cpp
+    # Text -> key presses for hosts without text input (VIV-161); also the
+    # touch arithmetic the mobile viewers use.
+    ${CMAKE_SOURCE_DIR}/src/client/input/touch_input.cpp
 )
 # Host session + sender are cross-platform (pure C++).
 target_sources(vivora PRIVATE
@@ -398,6 +404,8 @@ if(APPLE)
     # macOS client: Cocoa window + AVSampleBufferDisplayLayer
     target_sources(vivora PRIVATE
         ${CMAKE_SOURCE_DIR}/src/client/render/mac_video_view.mm
+        # Annex-B -> CMSampleBuffer, shared with the iOS viewer (VIV-37).
+        ${CMAKE_SOURCE_DIR}/src/client/decode/apple_sample_builder.cpp
     )
     # macOS host: ScreenCaptureKit + VideoToolbox + CGEvent input injection
     target_sources(vivora PRIVATE

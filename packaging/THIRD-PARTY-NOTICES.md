@@ -26,6 +26,10 @@ EdDSA). Dual-licensed BSD 2-Clause or CC0-1.0, at your option.
 Copyright Loup Vaillant and contributors. See
 `third_party/monocypher/LICENCE.md`.
 
+**QR Code generator library** (Project Nayuki) — draws the QR code a phone
+scans to connect. MIT. Copyright (c) Project Nayuki. See
+`third_party/qrcodegen/LICENSE`.
+
 **Intel oneVPL / libvpl** — Quick Sync video encoding on Windows. MIT.
 Copyright (c) 2020 Intel Corporation. See `third_party/onevpl/LICENSE`.
 

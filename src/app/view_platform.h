@@ -88,6 +88,9 @@ struct MenuActions {
     std::function<void()>          open_chat;
     // VIV-39: "Send files…" — the view loop opens a file picker.
     std::function<void()>          send_files;
+    // VIV-171: the phone's network changed; reconnect without waiting for
+    // the host to go silent.
+    std::function<void()>          network_changed;
     // Initial control state for the menu combos: the persisted Settings
     // values the session was started with.
     uint16_t initial_fps_cap          = 0;

@@ -5,6 +5,7 @@ add_library(vivora_common STATIC
     utils/log.cpp
     utils/metrics.cpp
     utils/peer_code.cpp
+    utils/connect_link.cpp
     utils/thread_priority.cpp
     utils/crash_tags.cpp
     utils/policy.cpp
@@ -49,7 +50,11 @@ else()
     target_sources(vivora_common PRIVATE net/posix_socket.cpp)
 endif()
 
-if(UNIX AND NOT APPLE)
+if(VIVORA_ANDROID)
+    # Viewer only: AAudio playback, logcat for the log.
+    target_sources(vivora_common PRIVATE audio/android_audio_output.cpp)
+    target_link_libraries(vivora_common PUBLIC aaudio log)
+elseif(UNIX AND NOT APPLE)
     # Linux audio: PulseAudio output + loopback capture (PipeWire's
     # pulse-shim resolves both transparently on PW-based distros).
     # libpulse-simple: pa_simple playback sink; libpulse: async threaded
@@ -64,7 +69,15 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(vivora_common PUBLIC ${PULSE_LIBRARIES})
 endif()
 
-if(APPLE)
+if(VIVORA_IOS)
+    # Viewer only: playback through RemoteIO, no loopback capture.
+    target_sources(vivora_common PRIVATE audio/ios_audio_output.mm)
+    target_link_libraries(vivora_common PUBLIC
+        "-framework Foundation"
+        "-framework AVFoundation"
+        "-framework AudioToolbox"
+    )
+elseif(APPLE)
     target_sources(vivora_common PRIVATE
         audio/mac_audio_capture.mm
         audio/mac_audio_output.mm

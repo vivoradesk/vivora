@@ -10,6 +10,9 @@
 #include <ctime>
 #include <mutex>
 #include <string>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace vivora::log {
 
@@ -191,6 +194,21 @@ static void log_impl(Level level, const char* tag, const char* fmt, va_list args
                   tm.tm_hour, tm.tm_min, tm.tm_sec,
                   static_cast<long long>(ms));
 
+#if defined(__ANDROID__)
+    // stderr goes nowhere in an Android app; logcat is where people look.
+    {
+        const int prio = level == Level::Error ? ANDROID_LOG_ERROR
+                       : level == Level::Warn  ? ANDROID_LOG_WARN
+                       : level == Level::Info  ? ANDROID_LOG_INFO
+                                               : ANDROID_LOG_DEBUG;
+        char t[48];
+        std::snprintf(t, sizeof(t), "Vivora/%s", tag);
+        va_list copy;
+        va_copy(copy, args);
+        __android_log_vprint(prio, t, fmt, copy);
+        va_end(copy);
+    }
+#endif
     std::lock_guard<std::mutex> lk(g_mu);
     std::FILE* sink = g_sink;
     if (!sink) return;  // no console + no log file yet — silent

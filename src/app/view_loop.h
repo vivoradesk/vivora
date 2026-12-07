@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "app/chat_bridge.h"
 #include "app/clipboard_bridge.h"
 #include "app/view_platform.h"
 #include "app/video_pipeline.h"
@@ -10,7 +11,12 @@
 #include "client/net/ltr_receiver.h"
 #include "common/utils/spsc_ring.h"
 #include "common/utils/types.h"
+// The phone apps (VIV-37/38) build this loop without Qt; the chat and
+// file-transfer windows are desktop-only there.
+#if !defined(VIVORA_IOS) && !defined(VIVORA_ANDROID)
+#define VIVORA_VIEW_QT_PANELS 1
 #include <QPointer>
+#endif
 #include <atomic>
 #include <mutex>
 #include <cstdint>
@@ -19,7 +25,9 @@
 #include <thread>
 #include <vector>
 
+#if VIVORA_VIEW_QT_PANELS
 class QFileDialog;
+#endif
 
 namespace vivora {
 
@@ -59,6 +67,9 @@ struct ViewLoopConfig {
     // any reassembled host clipboard into the inbound slot for the
     // GUI-thread ClipboardSync.  CLI leaves this null → feature off.
     std::shared_ptr<ClipboardBridge> clipboard;
+    // Phone apps only (the desktop has its chat window): the host's chat
+    // lines arrive as "inbound", what the phone typed leaves as "outbound".
+    std::shared_ptr<ChatBridge> chat;
     // User-configured viewing caps (Settings → Viewing; 0 = none).
     // fps cap bounds the client's PerfReport ratchet; the bitrate cap is
     // forwarded to the host inside PerfReport as a hard controller clamp.
@@ -228,19 +239,23 @@ private:
 
     // VIV-153 text chat.  The panel is created on first use, on this (the
     // Qt) thread; pump_chat() hands it what the host sent, once per iter.
+#if VIVORA_VIEW_QT_PANELS
     std::unique_ptr<ChatPanel> chat_panel_;
+#endif
     void open_chat(bool activate);
     void pump_chat(client::ClientSession& session);
 
     // VIV-39 file transfer.  The panel is created on first use, on this (the
     // Qt) thread; pump_files() feeds it the session's events once per iter.
-    std::unique_ptr<FileTransferPanel> file_panel_;
     bool cli_files_sent_ = false;
+#if VIVORA_VIEW_QT_PANELS
+    std::unique_ptr<FileTransferPanel> file_panel_;
     // The "Send files" picker.  Non-modal: a modal one would run its own event
     // loop inside this loop's tick, and the stream would freeze (then time
     // out) for as long as it stays open.  Owned here, deleted in teardown().
     // QPointer: it is parented to the stream window and may die with it.
     QPointer<QFileDialog> file_dialog_;
+#endif
     void open_file_panel(bool activate);
     void send_files(const std::vector<std::string>& paths);
     void pick_and_send_files();
@@ -272,6 +287,11 @@ private:
     void maybe_test_lost_keyup();
     int test_keyup_stage_ = 0;
     TimePoint test_keyup_at_{};
+    // Platform input -> session (VIV-161 turns Text into key presses for hosts
+    // that cannot type characters).
+    void send_user_input(const protocol::InputEvent& ev);
+    void maybe_send_test_text();
+    bool test_text_sent_ = false;
     void maybe_force_monitor(client::ClientSession& session);
 
     // Status-overlay driving (VIV-62): "Connecting…" / "Waiting for host to

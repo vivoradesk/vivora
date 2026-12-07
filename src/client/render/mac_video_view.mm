@@ -11,6 +11,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include "client/render/mac_video_view.h"
+#include "client/decode/apple_sample_builder.h"
 
 #include "common/protocol/scancode.h"
 #include "common/utils/log.h"
@@ -531,9 +532,9 @@ struct MacVideoViewImpl {
     DBStreamView* view = nil;
     DBWindowDelegate* delegate = nil;
 
-    CMVideoFormatDescriptionRef format_desc = nullptr;
-    std::vector<uint8_t> vps, sps, pps;
-    bool have_params = false;
+    // Annex-B -> CMSampleBuffer, shared with the iOS viewer (VIV-37).
+    // Decode thread only, except the atomics it exposes (is_hdr, size).
+    client::AppleSampleBuilder builder;
     uint64_t frames_submitted = 0;
     // Last reported AVSampleBufferVideoRenderer state, so the log only speaks
     // up on a change (decode thread only).
@@ -548,18 +549,10 @@ struct MacVideoViewImpl {
     // hot path lock-free.
     std::atomic<uint32_t> host_w{0};
     std::atomic<uint32_t> host_h{0};
-    VideoCodec codec = VideoCodec::HEVC;
     // In-stream menu (VIV-74): aspect mode + hotkey toggle callback.
     bool keep_aspect = true;
     std::function<void()> menu_hotkey_cb;
     std::function<void()> menu_dismiss_cb;
-    // True if the active format description carries a PQ or HLG transfer
-    // function — surfaced through update_stats so the F9 HUD reports HDR.
-    // Detected from kCMFormatDescriptionExtension_TransferFunction once
-    // the CMVideoFormatDescription is created from VPS/SPS/PPS.
-    // Written by the decode thread when the format description is built, read
-    // by the main thread in update_stats() for the F9 HUD (VIV-95).
-    std::atomic<bool> is_hdr{false};
 
     // Cursor cache: shape_id -> CGImage (+ owned backing BGRA buffer).
     std::unordered_map<uint32_t, CursorShapeEntry> cursor_shapes;
@@ -726,63 +719,6 @@ static bool mac_key_to_win(uint16_t mac_kc, uint16_t* out_scan, uint16_t* out_vk
     return true;
 }
 
-// Parse HEVC NAL unit type: bits [1..6] of first byte.
-static int hevc_nal_type(const uint8_t* nal, size_t len) {
-    if (len < 1) return -1;
-    return (nal[0] >> 1) & 0x3F;
-}
-
-// Parse H.264 NAL unit type: low 5 bits of first byte.
-static int h264_nal_type(const uint8_t* nal, size_t len) {
-    if (len < 1) return -1;
-    return nal[0] & 0x1F;
-}
-
-// HEVC NAL types of interest.
-static constexpr int HEVC_NAL_VPS = 32;
-static constexpr int HEVC_NAL_SPS = 33;
-static constexpr int HEVC_NAL_PPS = 34;
-
-// H.264 NAL types of interest.
-static constexpr int H264_NAL_SPS = 7;
-static constexpr int H264_NAL_PPS = 8;
-
-// Split Annex-B bitstream into NAL units. Each NAL unit data excludes the
-// start code (00 00 00 01 or 00 00 01).
-struct NalUnit {
-    const uint8_t* data;
-    size_t size;
-};
-
-static std::vector<NalUnit> split_annexb(const uint8_t* data, size_t total) {
-    std::vector<NalUnit> out;
-    size_t i = 0;
-
-    // Find first start code
-    auto find_sc = [&](size_t from) -> size_t {
-        for (size_t j = from; j + 2 < total; ++j) {
-            if (data[j] == 0 && data[j + 1] == 0) {
-                if (data[j + 2] == 1) return j;                  // 3-byte start code
-                if (j + 3 < total && data[j + 2] == 0 && data[j + 3] == 1) return j; // 4-byte
-            }
-        }
-        return total;
-    };
-
-    i = find_sc(0);
-    while (i < total) {
-        // Skip start code
-        size_t sc_len = (i + 3 < total && data[i + 2] == 0) ? 4 : 3;
-        size_t nal_start = i + sc_len;
-        size_t next = find_sc(nal_start);
-        if (nal_start < next) {
-            out.push_back({ data + nal_start, next - nal_start });
-        }
-        i = next;
-    }
-    return out;
-}
-
 // ---------------------------------------------------------------------------
 
 MacVideoView::MacVideoView() {
@@ -803,7 +739,6 @@ MacVideoView::~MacVideoView() {
         // Detach the delegate so its windowWillClose: can't fire on a
         // half-released window callback chain.
         if (impl->window) [impl->window setDelegate:nil];
-        if (impl->format_desc) CFRelease(impl->format_desc);
         for (auto& kv : impl->cursor_shapes) {
             if (kv.second.image) CGImageRelease(kv.second.image);
         }
@@ -865,12 +800,13 @@ void MacVideoView::set_input_callback(InputCallback cb) {
 
 void MacVideoView::set_codec(VideoCodec codec) {
     auto* impl = static_cast<MacVideoViewImpl*>(impl_);
-    if (impl->codec == codec) return;
-    impl->codec = codec;
+    if (impl->builder.codec() == codec) return;
     // Mid-session codec switch (VIV-147): the parameter sets and format
     // description belong to the old codec — drop them so the next keyframe
     // rebuilds for the new one.  The decode thread is stopped while this runs.
-    if (impl->have_params || impl->format_desc) flush_decoder();
+    const bool had_format = impl->builder.have_format();
+    impl->builder.set_codec(codec);
+    if (had_format) flush_decoder();
 }
 
 void MacVideoView::set_keep_aspect(bool keep) {
@@ -913,14 +849,7 @@ void MacVideoView::flush_decoder() {
             [renderer flush];
         }
     }
-    if (impl->format_desc) {
-        CFRelease(impl->format_desc);
-        impl->format_desc = nullptr;
-    }
-    impl->vps.clear();
-    impl->sps.clear();
-    impl->pps.clear();
-    impl->have_params = false;
+    impl->builder.reset();
 }
 
 void MacVideoView::set_stream_size(uint32_t width, uint32_t height) {
@@ -937,7 +866,7 @@ void MacVideoView::update_stats(const StatsView& stats) {
         [impl->view setViewOnly:(stats.view_only != 0 ? YES : NO)];
         // view_loop doesn't know HDR-ness — use the flag detected from the
         // active CMVideoFormatDescription's transfer function.
-        const bool hdr = impl->is_hdr.load();
+        const bool hdr = impl->builder.is_hdr();
         NSString* txt = [NSString stringWithFormat:
             @"FPS:    %5.1f decoded / %5.1f arrived / target %u\n"
              "RTT:    %5.1f ms   Bitrate: %u (%u) kbps\n"
@@ -1104,247 +1033,40 @@ bool MacVideoView::submit_frame(const uint8_t* data, size_t len, uint64_t pts_us
 
     @autoreleasepool {
 
-    auto nals = split_annexb(data, len);
-    if (nals.empty()) return false;
-
-    const bool is_hevc = (impl->codec == VideoCodec::HEVC);
-
-    // Extract parameter sets from keyframes; build format description once we have
-    // HEVC: VPS+SPS+PPS, H.264: SPS+PPS.  If a keyframe carries DIFFERENT sets
-    // than the ones the current format description was built from (host monitor
-    // switch changes resolution mid-session, VIV-50), drop the description and
-    // rebuild — enqueueing new-geometry samples under the old description froze
-    // the layer until the host switched back.
-    if (keyframe) {
-        std::vector<uint8_t> nvps, nsps, npps;
-        for (const auto& n : nals) {
-            if (is_hevc) {
-                switch (hevc_nal_type(n.data, n.size)) {
-                    case HEVC_NAL_VPS: nvps.assign(n.data, n.data + n.size); break;
-                    case HEVC_NAL_SPS: nsps.assign(n.data, n.data + n.size); break;
-                    case HEVC_NAL_PPS: npps.assign(n.data, n.data + n.size); break;
-                    default: break;
-                }
-            } else {
-                switch (h264_nal_type(n.data, n.size)) {
-                    case H264_NAL_SPS: nsps.assign(n.data, n.data + n.size); break;
-                    case H264_NAL_PPS: npps.assign(n.data, n.data + n.size); break;
-                    default: break;
-                }
-            }
+    client::AppleSampleBuilder::Events ev;
+    CMSampleBufferRef sample = impl->builder.build(data, len, pts_us, keyframe, &ev);
+    if (ev.params_replaced) {
+        // Renderer-level flush only: drop old-geometry frames still queued in
+        // the layer.  flushAndRemoveImage would also clear what is painted,
+        // but it is a CALayer mutation and this runs on the decode thread.
+        [impl->view.videoLayer.sampleBufferRenderer flush];
+    }
+    if (ev.format_built) {
+        // Respect the stream-size override from set_stream_size() if set.
+        if (impl->host_w.load() == 0 || impl->host_h.load() == 0) {
+            impl->host_w.store(impl->builder.width());
+            impl->host_h.store(impl->builder.height());
         }
-        bool params_changed = false;
-        auto adopt = [&params_changed](std::vector<uint8_t>& cur,
-                                       std::vector<uint8_t>& fresh) {
-            if (!fresh.empty() && fresh != cur) {
-                cur = std::move(fresh);
-                params_changed = true;
-            }
-        };
-        adopt(impl->vps, nvps);
-        adopt(impl->sps, nsps);
-        adopt(impl->pps, npps);
-        if (params_changed && impl->have_params) {
-            log::info(TAG, "Parameter sets changed mid-session — rebuilding format description");
-            AVSampleBufferVideoRenderer* r = impl->view.videoLayer.sampleBufferRenderer;
-            // Renderer-level flush only.  flushAndRemoveImage would also clear
-            // what is already painted, which is what a stale last frame of the
-            // old display needs — but it is a CALayer mutation and this runs on
-            // the decode thread, so it does not belong here.
-            [r flush];  // drop old-geometry frames still queued in the layer
-            if (impl->format_desc) {
-                CFRelease(impl->format_desc);
-                impl->format_desc = nullptr;
-            }
-            impl->have_params = false;
-        }
-
-        const bool have_all = is_hevc
-            ? (!impl->vps.empty() && !impl->sps.empty() && !impl->pps.empty())
-            : (!impl->sps.empty() && !impl->pps.empty());
-
-        if (have_all && !impl->have_params) {
-            if (impl->format_desc) {
-                CFRelease(impl->format_desc);
-                impl->format_desc = nullptr;
-            }
-            OSStatus st;
-            if (is_hevc) {
-                const uint8_t* params[3] = { impl->vps.data(), impl->sps.data(), impl->pps.data() };
-                const size_t   sizes[3]  = { impl->vps.size(), impl->sps.size(), impl->pps.size() };
-                st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                    kCFAllocatorDefault, 3, params, sizes,
-                    4, nullptr, &impl->format_desc);
-            } else {
-                const uint8_t* params[2] = { impl->sps.data(), impl->pps.data() };
-                const size_t   sizes[2]  = { impl->sps.size(), impl->pps.size() };
-                st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    kCFAllocatorDefault, 2, params, sizes,
-                    4, &impl->format_desc);
-            }
-            if (st != noErr) {
-                log::error(TAG, "CMVideoFormatDescriptionCreateFromParameterSets failed: %d (codec=%s)",
-                           (int)st, is_hevc ? "HEVC" : "H264");
-                return false;
-            }
-            impl->have_params = true;
-            CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(impl->format_desc);
-            // Respect stream-size override from set_stream_size() if already set.
-            if (impl->host_w.load() == 0 || impl->host_h.load() == 0) {
-                impl->host_w.store(static_cast<uint32_t>(dims.width));
-                impl->host_h.store(static_cast<uint32_t>(dims.height));
-            }
-            // Detect HDR from the format description's transfer function.
-            // PQ (SMPTE 2084) or HLG (Rec.2100) → treat as HDR for the HUD.
-            CFStringRef tfn = (CFStringRef)CMFormatDescriptionGetExtension(
-                impl->format_desc, kCMFormatDescriptionExtension_TransferFunction);
-            impl->is_hdr.store(false);
-            if (tfn) {
-                if (CFEqual(tfn, kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ) ||
-                    CFEqual(tfn, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG)) {
-                    impl->is_hdr.store(true);
-                }
-            }
-            log::info(TAG, "%s format description ready: %dx%d%s",
-                      is_hevc ? "HEVC" : "H264", dims.width, dims.height,
-                      impl->is_hdr.load() ? " HDR" : "");
-
-            // Let the system present PQ/HLG as HDR instead of squeezing it
-            // into SDR range.  We put on the wire exactly what the host
-            // captured and leave the mapping to the display pipeline — but
-            // AVSampleBufferDisplayLayer only does that mapping once it has
-            // been told the content is allowed to exceed SDR.  Without this a
-            // 10-bit PQ stream renders through the SDR path and comes out
-            // visibly wrong, which is what a host switching onto an HDR
-            // display mid-session looked like on this client (VIV-147).
-            //
-            // Set on every format rebuild, so a switch back to an SDR display
-            // turns it off again.  The parameter sets are parsed on the decode
-            // thread, which is where the rest of this function already drives
-            // the layer; the transaction keeps it an atomic, unanimated change.
-            {
-                AVSampleBufferDisplayLayer* layer = impl->view.videoLayer;
-                const BOOL want = impl->is_hdr.load() ? YES : NO;
-                if ([layer respondsToSelector:
-                        @selector(setWantsExtendedDynamicRangeContent:)]) {
-                    // Layer PROPERTIES are main-thread work.  This function
-                    // runs on the decode thread, so hand the write over rather
-                    // than doing it here — arriving a frame late costs nothing,
-                    // and mutating a CALayer off the main thread is how the
-                    // video stopped appearing at all.  The block retains the
-                    // layer, so it cannot outlive its own target.
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        layer.wantsExtendedDynamicRangeContent = want;
-                    });
-                    log::info(TAG, "Extended dynamic range %s (%s content)",
-                              want ? "on" : "off", want ? "PQ/HLG" : "SDR");
-                } else if (want) {
-                    log::warn(TAG, "HDR stream but this macOS cannot enable EDR on the "
-                                   "video layer — colours will be flat");
-                }
-                log::info(TAG, "layer geometry: bounds %.0fx%.0f, video %dx%d",
-                          layer.bounds.size.width, layer.bounds.size.height,
-                          dims.width, dims.height);
-            }
-            // Colour diagnostics (VIV-84): what CoreMedia extracted from the
-            // SPS VUI.  The host encodes SDR as FULL-range (AMF
-            // OUTPUT_FULL_RANGE_COLOR) — if the range flag doesn't survive to
-            // here, the layer decodes as video-range → crushed/overbright
-            // "HDR-looking" picture.
-            {
-                CFBooleanRef fr = (CFBooleanRef)CMFormatDescriptionGetExtension(
-                    impl->format_desc, kCMFormatDescriptionExtension_FullRangeVideo);
-                CFStringRef pri = (CFStringRef)CMFormatDescriptionGetExtension(
-                    impl->format_desc, kCMFormatDescriptionExtension_ColorPrimaries);
-                CFStringRef mat = (CFStringRef)CMFormatDescriptionGetExtension(
-                    impl->format_desc, kCMFormatDescriptionExtension_YCbCrMatrix);
-                char pri_s[64] = "unset", mat_s[64] = "unset";
-                if (pri) CFStringGetCString(pri, pri_s, sizeof(pri_s), kCFStringEncodingUTF8);
-                if (mat) CFStringGetCString(mat, mat_s, sizeof(mat_s), kCFStringEncodingUTF8);
-                log::info(TAG, "colour: full_range=%s primaries=%s matrix=%s tfn=%s",
-                          fr ? (CFBooleanGetValue(fr) ? "yes" : "no") : "unset",
-                          pri_s, mat_s, impl->is_hdr.load() ? "PQ/HLG" : "sdr/unset");
-            }
+        // Let the system present PQ/HLG as HDR instead of squeezing it into
+        // SDR range: AVSampleBufferDisplayLayer only maps it once told the
+        // content may exceed SDR (VIV-147).  Set on every rebuild so a switch
+        // back to an SDR display turns it off again.  Layer properties are
+        // main-thread work; arriving a frame late costs nothing, and mutating
+        // a CALayer off the main thread is how the video stopped appearing.
+        AVSampleBufferDisplayLayer* layer = impl->view.videoLayer;
+        const BOOL want = impl->builder.is_hdr() ? YES : NO;
+        if ([layer respondsToSelector:@selector(setWantsExtendedDynamicRangeContent:)]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                layer.wantsExtendedDynamicRangeContent = want;
+            });
+            log::info(TAG, "Extended dynamic range %s (%s content)",
+                      want ? "on" : "off", want ? "PQ/HLG" : "SDR");
+        } else if (want) {
+            log::warn(TAG, "HDR stream but this macOS cannot enable EDR on the "
+                           "video layer — colours will be flat");
         }
     }
-
-    if (!impl->have_params) return false;
-
-    // Build the AVCC-format payload: concatenate non-parameter NAL units with
-    // 4-byte big-endian length prefix instead of start codes.
-    std::vector<uint8_t> avcc;
-    avcc.reserve(len);
-    for (const auto& n : nals) {
-        if (is_hevc) {
-            int t = hevc_nal_type(n.data, n.size);
-            if (t == HEVC_NAL_VPS || t == HEVC_NAL_SPS || t == HEVC_NAL_PPS) continue;
-        } else {
-            int t = h264_nal_type(n.data, n.size);
-            if (t == H264_NAL_SPS || t == H264_NAL_PPS) continue;
-        }
-        uint32_t sz = static_cast<uint32_t>(n.size);
-        avcc.push_back(static_cast<uint8_t>((sz >> 24) & 0xFF));
-        avcc.push_back(static_cast<uint8_t>((sz >> 16) & 0xFF));
-        avcc.push_back(static_cast<uint8_t>((sz >> 8) & 0xFF));
-        avcc.push_back(static_cast<uint8_t>(sz & 0xFF));
-        avcc.insert(avcc.end(), n.data, n.data + n.size);
-    }
-    if (avcc.empty()) return false;
-
-    // Wrap in CMBlockBuffer. Allocate with malloc and hand ownership to CM
-    // (kCFAllocatorMalloc → CM frees with free() when the block is released).
-    void* block_mem = std::malloc(avcc.size());
-    if (!block_mem) return false;
-    std::memcpy(block_mem, avcc.data(), avcc.size());
-
-    CMBlockBufferRef block = nullptr;
-    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
-        kCFAllocatorDefault,
-        block_mem,
-        avcc.size(),
-        kCFAllocatorMalloc,      // CM owns block_mem, frees via free()
-        nullptr,
-        0, avcc.size(),
-        0,
-        &block);
-    if (st != noErr || !block) {
-        log::error(TAG, "CMBlockBufferCreateWithMemoryBlock failed: %d", (int)st);
-        std::free(block_mem);
-        return false;
-    }
-
-    // Timing info — PTS in microseconds.
-    CMSampleTimingInfo timing = {};
-    timing.duration              = kCMTimeInvalid;
-    timing.presentationTimeStamp = CMTimeMake(static_cast<int64_t>(pts_us), 1'000'000);
-    timing.decodeTimeStamp       = kCMTimeInvalid;
-
-    size_t sizes_arr[1] = { avcc.size() };
-    CMSampleBufferRef sample = nullptr;
-    st = CMSampleBufferCreateReady(
-        kCFAllocatorDefault,
-        block,
-        impl->format_desc,
-        1,    // num samples
-        1, &timing,
-        1, sizes_arr,
-        &sample);
-    CFRelease(block);
-    if (st != noErr || !sample) {
-        log::error(TAG, "CMSampleBufferCreateReady failed: %d", (int)st);
-        return false;
-    }
-
-    // Mark non-keyframes as depending on prior; hint to display immediately.
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
-    if (attachments && CFArrayGetCount(attachments) > 0) {
-        CFMutableDictionaryRef dict =
-            (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
-        if (!keyframe) {
-            CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
-        }
-    }
+    if (!sample) return false;
 
     AVSampleBufferVideoRenderer* renderer = impl->view.videoLayer.sampleBufferRenderer;
     if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {

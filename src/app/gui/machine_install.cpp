@@ -62,6 +62,10 @@ QString machine_peer_code() {
     return QString::fromStdString(win::read_machine_peer_code());
 }
 
+QString machine_public_key() {
+    return QString::fromStdString(win::read_machine_public_key());
+}
+
 void retire_per_user_install() {
     if (!running_from_program_files()) return;
     wchar_t code[39];
@@ -191,6 +195,7 @@ int machine_access_password_state() {
 
 bool service_installed() { return false; }
 QString machine_peer_code() { return {}; }
+QString machine_public_key() { return {}; }
 void retire_per_user_install() {}
 ElevatedResult set_machine_access_password(const std::string&) { return ElevatedResult::Failed; }
 ElevatedResult clear_machine_access_password() { return ElevatedResult::Failed; }
