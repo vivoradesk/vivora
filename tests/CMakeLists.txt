@@ -32,6 +32,14 @@ target_link_libraries(touch_input_test PRIVATE vivora_common)
 target_include_directories(touch_input_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME touch_input_test COMMAND touch_input_test)
 
+# The phone viewers' special-keys bar (VIV-168).
+add_executable(modifier_keys_test modifier_keys_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/input/modifier_keys.cpp
+    ${CMAKE_SOURCE_DIR}/src/client/input/touch_input.cpp)
+target_link_libraries(modifier_keys_test PRIVATE vivora_common)
+target_include_directories(modifier_keys_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME modifier_keys_test COMMAND modifier_keys_test)
+
 add_executable(log_test log_test.cpp)
 target_link_libraries(log_test PRIVATE vivora_common)
 target_include_directories(log_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
