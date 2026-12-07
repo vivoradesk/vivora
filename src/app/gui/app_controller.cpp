@@ -31,6 +31,7 @@
 #include "common/crypto/license_pubkey.h"
 #include "common/crypto/license_token.h"
 #include "common/crypto/peer_pin.h"
+#include "common/utils/connect_link.h"
 #include "common/utils/env.h"
 #include "common/utils/log.h"
 #include "common/utils/peer_code.h"
@@ -151,6 +152,7 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     machineService_ = machine_install::service_installed();
     if (machineService_) {
         machinePeerCode_ = machine_install::machine_peer_code();
+        machinePubkeyHex_ = machine_install::machine_public_key();
         log::info("AppController", "Vivora service present (code %s); app sharing disabled",
                   machinePeerCode_.isEmpty() ? "not yet published"
                                              : machinePeerCode_.toUtf8().constData());
@@ -178,6 +180,7 @@ AppController::AppController(QObject* parent) : QObject(parent) {
                 const QString c = machine_install::machine_peer_code();
                 if (c.isEmpty()) return;
                 machinePeerCode_ = c;
+                machinePubkeyHex_ = machine_install::machine_public_key();
                 emit machinePeerCodeChanged();
                 t->stop();
                 t->deleteLater();
@@ -2057,6 +2060,11 @@ void AppController::quit() {
         if (btn != QMessageBox::Yes) return;
     }
     QApplication::quit();
+}
+
+QString AppController::connectLink(const QString& code, const QString& keyHex) const {
+    if (code.isEmpty()) return {};
+    return QString::fromStdString(connect_link::make(code.toStdString(), keyHex.toStdString()));
 }
 
 } // namespace vivora::gui

@@ -155,6 +155,7 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         gui/polls_client.cpp
         gui/tray.cpp
         gui/app_icon.cpp
+        gui/qr_image_provider.cpp
         # Opt-in crash reporting (VIV-155).  Built either way; without
         # sentry the reporter is a stub that reports itself unavailable.
         gui/crash_reporting.cpp
@@ -182,6 +183,7 @@ endif()
 
 target_link_libraries(vivora PRIVATE
     vivora_common
+    qrcodegen
     Qt6::Core Qt6::Widgets
 )
 
@@ -252,6 +254,7 @@ set(VIVORA_QML_FILES
         ${CMAKE_SOURCE_DIR}/qml/PasswordPromptDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RelayProDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/RemoveDeviceDialog.qml
+        ${CMAKE_SOURCE_DIR}/qml/QrCodeDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/HostChatDialog.qml
         ${CMAKE_SOURCE_DIR}/qml/ChatView.qml
         ${CMAKE_SOURCE_DIR}/qml/ViewerChat.qml

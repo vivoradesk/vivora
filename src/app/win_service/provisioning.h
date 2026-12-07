@@ -46,6 +46,9 @@ bool consume_provisioned_password(const crypto::KeyPair& id, const std::string& 
 // The PeerCode published above, or "" when no service has run yet.  Any user.
 std::string read_machine_peer_code();
 
+// The PublicKey published with it (hex), or "".  Any user.
+std::string read_machine_public_key();
+
 // Writes AccessPassword = on.  Needs SYSTEM or elevation.
 bool publish_access_password_state(bool on);
 

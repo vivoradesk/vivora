@@ -344,6 +344,8 @@ ApplicationWindow {
         id: hostFiles
         transfers: hostTransfers
     }
+    // VIV-169 this computer's code as a QR code for the phone app.
+    QrCodeDialog { id: qrDialog }
 
     Loader {
         id: approvalLoader
@@ -1021,6 +1023,32 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                             }
                             Rectangle {
+                                visible: App.myPeerCode.length > 0
+                                Layout.preferredWidth: 30; Layout.preferredHeight: 30
+                                radius: 6
+                                color: qrCodeArea.containsMouse ? "#2a2a32" : "transparent"
+                                Glyph {
+                                    anchors.centerIn: parent
+                                    name: "qr"
+                                    size: 15
+                                    color: theme.pillFg
+                                }
+                                MouseArea {
+                                    id: qrCodeArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    ToolTip.visible: containsMouse
+                                    ToolTip.delay: 600
+                                    ToolTip.text: "Show as a QR code for a phone"
+                                    onClicked: {
+                                        qrDialog.code = App.myPeerCode
+                                        qrDialog.keyHex = App.myPubkeyHex
+                                        qrDialog.open()
+                                    }
+                                }
+                            }
+                            Rectangle {
                                 Layout.preferredWidth: 30; Layout.preferredHeight: 30
                                 radius: 6
                                 color: copyCodeArea.containsMouse ? "#2a2a32" : "transparent"
@@ -1187,6 +1215,32 @@ ApplicationWindow {
                                     font.bold: true
                                     wrapMode: Text.WrapAnywhere
                                     Layout.fillWidth: true
+                                }
+                                Rectangle {
+                                    visible: App.machinePeerCode.length > 0
+                                    Layout.preferredWidth: 30; Layout.preferredHeight: 30
+                                    radius: 6
+                                    color: qrMachineArea.containsMouse ? "#2a2a32" : "transparent"
+                                    Glyph {
+                                        anchors.centerIn: parent
+                                        name: "qr"
+                                        size: 15
+                                        color: theme.pillFg
+                                    }
+                                    MouseArea {
+                                        id: qrMachineArea
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        ToolTip.visible: containsMouse
+                                        ToolTip.delay: 600
+                                        ToolTip.text: "Show as a QR code for a phone"
+                                        onClicked: {
+                                            qrDialog.code = App.machinePeerCode
+                                            qrDialog.keyHex = App.machinePubkeyHex
+                                            qrDialog.open()
+                                        }
+                                    }
                                 }
                                 Rectangle {
                                     visible: App.machinePeerCode.length > 0

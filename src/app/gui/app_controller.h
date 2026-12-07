@@ -77,6 +77,7 @@ class AppController : public QObject {
     // viewers use to reach it ("" until the service has run once).
     Q_PROPERTY(bool    machineService  READ machineService  CONSTANT)
     Q_PROPERTY(QString machinePeerCode READ machinePeerCode NOTIFY machinePeerCodeChanged)
+    Q_PROPERTY(QString machinePubkeyHex READ machinePubkeyHex NOTIFY machinePeerCodeChanged)
     // VIV-195: this window is talking to the service, so chat and files with
     // the service's viewers work from here (clientCount is theirs then).
     Q_PROPERTY(bool    serviceLinked   READ serviceLinked   NOTIFY serviceLinkedChanged)
@@ -154,6 +155,7 @@ public:
     QString myPeerCode() const  { return myPeerCode_; }
     bool    machineService() const  { return machineService_; }
     QString machinePeerCode() const { return machinePeerCode_; }
+    QString machinePubkeyHex() const { return machinePubkeyHex_; }
     bool    serviceLinked() const;
     QString myPubkeyHex() const { return myPubkeyHex_; }
     QString myFingerprint() const { return myFingerprint_; }
@@ -257,6 +259,10 @@ public slots:
     // VIV-153 Wake-on-LAN for an offline account device, relayed by another
     // of the account's devices that is online on its network.  The outcome
     // arrives as a toast.
+    // The vivora://connect link a phone scans to reach `code` (VIV-169).
+    // With the key the phone pins it on first contact and skips the "is this
+    // the right computer?" prompt; without it the code alone is shown.
+    Q_INVOKABLE QString connectLink(const QString& code, const QString& keyHex) const;
     Q_INVOKABLE void wakeDevice(const QString& deviceId, const QString& deviceName);
     // VIV-39 file transfer with connected viewers.  pickAndSendFiles() opens
     // a file picker and offers the files to every approved viewer;
@@ -427,6 +433,7 @@ private:
     std::unique_ptr<Settings>    settings_;
     bool    machineService_ = false;   // VIV-152
     QString machinePeerCode_;
+    QString machinePubkeyHex_;
     std::unique_ptr<AddressBook> peers_;
     std::unique_ptr<HostWorker>  hostWorker_;
     // VIV-57: OS network-change events (reachability / transport / mac

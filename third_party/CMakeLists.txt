@@ -61,6 +61,14 @@ add_library(monocypher STATIC
 )
 target_include_directories(monocypher PUBLIC monocypher)
 
+# --- QR Code generator (Project Nayuki, MIT) ----------------------------------
+# Draws the vivora://connect QR a phone scans to add this computer (VIV-169).
+# One source file; only the GUI links it.
+add_library(qrcodegen STATIC EXCLUDE_FROM_ALL
+    qrcodegen/qrcodegen.cpp
+)
+target_include_directories(qrcodegen PUBLIC qrcodegen)
+
 # --- sentry-native (opt-in crash reporting, VIV-155) --------------------------
 # MIT; its breakpad backend is BSD 3-Clause.  Fetched rather than vendored: the
 # release archive is ~3,400 files, and pinning it by SHA-256 gives the same
