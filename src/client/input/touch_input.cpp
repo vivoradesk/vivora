@@ -73,6 +73,46 @@ PictureRect picture_rect(double vw, double vh, uint32_t host_w, uint32_t host_h,
     return r;
 }
 
+void clamp_pan(double vw, double vh, double zoom, double* pan_x, double* pan_y) {
+    if (zoom < 1.0) zoom = 1.0;
+    *pan_x = std::min(0.0, std::max(vw - vw * zoom, *pan_x));
+    *pan_y = std::min(0.0, std::max(vh - vh * zoom, *pan_y));
+}
+
+void center_pan_on(float x, float y, double vw, double vh, uint32_t host_w, uint32_t host_h,
+                   double zoom, double* pan_x, double* pan_y) {
+    const PictureRect r = picture_rect(vw, vh, host_w, host_h, zoom, 0.0, 0.0);
+    *pan_x = vw * 0.5 - (r.x + x * r.w);
+    *pan_y = vh * 0.5 - (r.y + y * r.h);
+    clamp_pan(vw, vh, zoom, pan_x, pan_y);
+}
+
+void follow_pan(float x, float y, double vw, double vh, uint32_t host_w, uint32_t host_h,
+                double zoom, double margin, double* pan_x, double* pan_y) {
+    if (zoom <= 1.0 || vw <= 0 || vh <= 0) return;
+    margin = std::min(margin, std::min(vw, vh) * 0.25);
+    const PictureRect r = picture_rect(vw, vh, host_w, host_h, zoom, *pan_x, *pan_y);
+    const double px = r.x + x * r.w;
+    const double py = r.y + y * r.h;
+    if (px < margin) *pan_x += margin - px;
+    else if (px > vw - margin) *pan_x -= px - (vw - margin);
+    if (py < margin) *pan_y += margin - py;
+    else if (py > vh - margin) *pan_y -= py - (vh - margin);
+    clamp_pan(vw, vh, zoom, pan_x, pan_y);
+}
+
+void trackpad_move(double dx, double dy, double picture_w, double picture_h,
+                   float* x, float* y) {
+    if (picture_w <= 0 || picture_h <= 0) return;
+    // Up to 4 points per event (a slow, careful drag) is 1:1; from there the
+    // gain rises linearly and reaches the cap at 16 points per event.
+    const double step = std::hypot(dx, dy);
+    const double gain = std::min(TRACKPAD_MAX_GAIN,
+                                 std::max(1.0, 1.0 + (step - 4.0) * (TRACKPAD_MAX_GAIN - 1.0) / 12.0));
+    *x = clamp01(*x + dx * gain / picture_w);
+    *y = clamp01(*y + dy * gain / picture_h);
+}
+
 int16_t ScrollAccumulator::add(double finger_dy_points) {
     carry_ += finger_dy_points * (120.0 / POINTS_PER_NOTCH);
     const double whole = std::trunc(carry_);

@@ -40,6 +40,30 @@ struct PictureRect {
 PictureRect picture_rect(double vw, double vh, uint32_t host_w, uint32_t host_h,
                          double zoom = 1.0, double pan_x = 0.0, double pan_y = 0.0);
 
+// The pan range for a zoomed view: the picture's scaled view rect always
+// covers the view, so pan stays within [v - v * zoom, 0] on each axis.
+void clamp_pan(double vw, double vh, double zoom, double* pan_x, double* pan_y);
+
+// The pan that puts the host point (x, y), 0..1, at the centre of the view,
+// as far as the edges allow (VIV-199: zooming in on the pointer).
+void center_pan_on(float x, float y, double vw, double vh, uint32_t host_w, uint32_t host_h,
+                   double zoom, double* pan_x, double* pan_y);
+
+// Keeps the host point (x, y) at least `margin` view points inside the view
+// by panning no further than needed (VIV-199: a zoomed picture follows the
+// pointer as trackpad mode moves it).  Does nothing at 1x.
+void follow_pan(float x, float y, double vw, double vh, uint32_t host_w, uint32_t host_h,
+                double zoom, double margin, double* pan_x, double* pan_y);
+
+// Trackpad mode (VIV-168): finger travel (dx, dy) in view points moves the
+// pointer (x, y), 0..1, relatively.  Slow travel moves it point for point
+// over the picture as shown (`picture_w` x `picture_h`, zoom included), so
+// zooming in makes it finer; quick flicks are accelerated up to
+// TRACKPAD_MAX_GAIN times so one swipe still crosses the screen.
+constexpr double TRACKPAD_MAX_GAIN = 3.0;
+void trackpad_move(double dx, double dy, double picture_w, double picture_h,
+                   float* x, float* y);
+
 // Two-finger scrolling: finger travel in points in, wheel units out.
 // Windows counts 120 per notch; one notch per ~`POINTS_PER_NOTCH` of travel
 // feels like a trackpad.  Fractions carry over between calls, so slow

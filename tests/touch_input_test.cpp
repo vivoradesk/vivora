@@ -62,6 +62,60 @@ void test_zoom() {
     CHECK(near(x, 0.5) && near(y, 0.5));
 }
 
+// VIV-199: pan limits, centring on a point, following the pointer.
+void test_pan_helpers() {
+    double px = 50, py = -5000;
+    client::clamp_pan(1600, 900, 2.0, &px, &py);
+    CHECK(px == 0 && py == -900);
+
+    // Centre of a 2x picture: pan by half the view.
+    client::center_pan_on(0.5f, 0.5f, 1600, 900, 1600, 900, 2.0, &px, &py);
+    CHECK(std::fabs(px + 800) < 1e-6 && std::fabs(py + 450) < 1e-6);
+    // A corner can't be centred; the pan stops at the edge.
+    client::center_pan_on(0.0f, 1.0f, 1600, 900, 1600, 900, 2.0, &px, &py);
+    CHECK(px == 0 && std::fabs(py + 900) < 1e-6);
+    // Letterboxed (16:9 host in 4:3 view): the point lands at the centre.
+    client::center_pan_on(0.5f, 0.5f, 800, 600, 1920, 1080, 3.0, &px, &py);
+    float x, y;
+    client::touch_to_normalized_zoomed(400, 300, 800, 600, 1920, 1080, 3.0, px, py, &x, &y);
+    CHECK(near(x, 0.5) && near(y, 0.5));
+
+    // Following: a pointer inside the margins moves nothing...
+    px = -800; py = -450;
+    client::follow_pan(0.5f, 0.5f, 1600, 900, 1600, 900, 2.0, 40, &px, &py);
+    CHECK(px == -800 && py == -450);
+    // ...one past the right edge pulls the picture left just enough.
+    client::follow_pan(0.9f, 0.5f, 1600, 900, 1600, 900, 2.0, 40, &px, &py);
+    const auto r = client::picture_rect(1600, 900, 1600, 900, 2.0, px, py);
+    CHECK(std::fabs(r.x + 0.9f * r.w - (1600 - 40)) < 1e-6 && py == -450);
+    // At 1x nothing moves.
+    px = py = 0;
+    client::follow_pan(1.0f, 1.0f, 1600, 900, 1600, 900, 1.0, 40, &px, &py);
+    CHECK(px == 0 && py == 0);
+}
+
+// VIV-168: trackpad mode moves the pointer relatively, with acceleration.
+void test_trackpad() {
+    float x = 0.5f, y = 0.5f;
+    // Slow: 2 points over a 1000-point picture is 0.002.
+    client::trackpad_move(2, 0, 1000, 500, &x, &y);
+    CHECK(near(x, 0.502) && near(y, 0.5));
+    // Fast: 16 points per event gets the full gain.
+    x = 0.5f;
+    client::trackpad_move(0, 16, 1000, 1000, &x, &y);
+    CHECK(near(y, 0.5 + 16 * client::TRACKPAD_MAX_GAIN / 1000));
+    // In between it rises: 10 points -> gain 2.
+    y = 0.5f;
+    client::trackpad_move(-10, 0, 1000, 1000, &x, &y);
+    CHECK(near(x, 0.48));
+    // Clamped to the screen.
+    client::trackpad_move(-1e6, 1e6, 1000, 1000, &x, &y);
+    CHECK(x == 0.0f && y == 1.0f);
+    // Unknown picture size: nothing moves.
+    client::trackpad_move(5, 5, 0, 0, &x, &y);
+    CHECK(x == 0.0f && y == 1.0f);
+}
+
 void test_scroll() {
     client::ScrollAccumulator s;
     CHECK(s.add(30.0) == 120);                // one notch, up (natural)
@@ -139,6 +193,8 @@ int main() {
     test_text_event_wire();
     test_letterbox();
     test_zoom();
+    test_pan_helpers();
+    test_trackpad();
     test_scroll();
     test_text();
     return check_report("touch_input_test");
