@@ -5,6 +5,7 @@ add_library(vivora_common STATIC
     utils/log.cpp
     utils/metrics.cpp
     utils/peer_code.cpp
+    utils/connect_link.cpp
     utils/thread_priority.cpp
     utils/crash_tags.cpp
     utils/policy.cpp

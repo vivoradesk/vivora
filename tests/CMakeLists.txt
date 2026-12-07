@@ -40,6 +40,12 @@ target_link_libraries(modifier_keys_test PRIVATE vivora_common)
 target_include_directories(modifier_keys_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME modifier_keys_test COMMAND modifier_keys_test)
 
+# The QR / deep link a host shows to phones (VIV-169).
+add_executable(connect_link_test connect_link_test.cpp)
+target_link_libraries(connect_link_test PRIVATE vivora_common)
+target_include_directories(connect_link_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME connect_link_test COMMAND connect_link_test)
+
 add_executable(log_test log_test.cpp)
 target_link_libraries(log_test PRIVATE vivora_common)
 target_include_directories(log_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
