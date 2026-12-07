@@ -97,22 +97,28 @@ void test_pan_helpers() {
 // VIV-168: trackpad mode moves the pointer relatively, with acceleration.
 void test_trackpad() {
     float x = 0.5f, y = 0.5f;
-    // Slow: 2 points over a 1000-point picture is 0.002.
-    client::trackpad_move(2, 0, 1000, 500, &x, &y);
+    // Slow (100 points/s): 1:1, 2 points over a 1000-point picture is 0.002.
+    client::trackpad_move(2, 0, 0.02, 1.0, 1000, 500, &x, &y);
     CHECK(near(x, 0.502) && near(y, 0.5));
-    // Fast: 16 points per event gets the full gain.
+    // The same speed in big steps (a slow sampling rate) is still 1:1.
     x = 0.5f;
-    client::trackpad_move(0, 16, 1000, 1000, &x, &y);
+    client::trackpad_move(20, 0, 0.2, 1.0, 1000, 500, &x, &y);
+    CHECK(near(x, 0.52));
+    // Fast (1600 points/s) gets the full gain.
+    x = 0.5f;
+    client::trackpad_move(0, 16, 0.01, 1.0, 1000, 1000, &x, &y);
     CHECK(near(y, 0.5 + 16 * client::TRACKPAD_MAX_GAIN / 1000));
-    // In between it rises: 10 points -> gain 2.
-    y = 0.5f;
-    client::trackpad_move(-10, 0, 1000, 1000, &x, &y);
-    CHECK(near(x, 0.48));
+    // In between it rises: 600 points/s -> gain 2.
+    CHECK(std::fabs(client::trackpad_gain(6, 0, 0.01, 1.0) - 2.0) < 1e-9);
+    // Pixels at density 3: 1800 px/s is 600 points/s, the same gain.
+    CHECK(std::fabs(client::trackpad_gain(18, 0, 0.01, 3.0) - 2.0) < 1e-9);
+    // No time step: 1:1.
+    CHECK(client::trackpad_gain(50, 0, 0, 1.0) == 1.0);
     // Clamped to the screen.
-    client::trackpad_move(-1e6, 1e6, 1000, 1000, &x, &y);
+    client::trackpad_move(-1e6, 1e6, 0.01, 1.0, 1000, 1000, &x, &y);
     CHECK(x == 0.0f && y == 1.0f);
     // Unknown picture size: nothing moves.
-    client::trackpad_move(5, 5, 0, 0, &x, &y);
+    client::trackpad_move(5, 5, 0.01, 1.0, 0, 0, &x, &y);
     CHECK(x == 0.0f && y == 1.0f);
 }
 

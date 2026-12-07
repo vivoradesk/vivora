@@ -55,14 +55,20 @@ void center_pan_on(float x, float y, double vw, double vh, uint32_t host_w, uint
 void follow_pan(float x, float y, double vw, double vh, uint32_t host_w, uint32_t host_h,
                 double zoom, double margin, double* pan_x, double* pan_y);
 
-// Trackpad mode (VIV-168): finger travel (dx, dy) in view points moves the
-// pointer (x, y), 0..1, relatively.  Slow travel moves it point for point
-// over the picture as shown (`picture_w` x `picture_h`, zoom included), so
-// zooming in makes it finer; quick flicks are accelerated up to
-// TRACKPAD_MAX_GAIN times so one swipe still crosses the screen.
+// Trackpad mode (VIV-168): finger travel (dx, dy) in view units over `dt`
+// seconds moves the pointer (x, y), 0..1, relatively.  Slow travel moves it
+// unit for unit over the picture as shown (`picture_w` x `picture_h`, zoom
+// included), so zooming in makes it finer; quick swipes are accelerated up to
+// TRACKPAD_MAX_GAIN times so one swipe still crosses the screen.  The gain
+// follows the finger's speed, not the step size, so it feels the same at any
+// touch sampling rate; `units_per_point` converts the view units to points
+// for that (Android pixels: the display density; iOS points: 1).
 constexpr double TRACKPAD_MAX_GAIN = 3.0;
-void trackpad_move(double dx, double dy, double picture_w, double picture_h,
-                   float* x, float* y);
+constexpr double TRACKPAD_SLOW_PTS = 200.0;    // points/s still moved 1:1
+constexpr double TRACKPAD_FAST_PTS = 1000.0;   // points/s with the full gain
+double trackpad_gain(double dx, double dy, double dt, double units_per_point);
+void trackpad_move(double dx, double dy, double dt, double units_per_point,
+                   double picture_w, double picture_h, float* x, float* y);
 
 // Two-finger scrolling: finger travel in points in, wheel units out.
 // Windows counts 120 per notch; one notch per ~`POINTS_PER_NOTCH` of travel

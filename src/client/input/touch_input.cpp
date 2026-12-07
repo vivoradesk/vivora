@@ -101,14 +101,18 @@ void follow_pan(float x, float y, double vw, double vh, uint32_t host_w, uint32_
     clamp_pan(vw, vh, zoom, pan_x, pan_y);
 }
 
-void trackpad_move(double dx, double dy, double picture_w, double picture_h,
-                   float* x, float* y) {
+double trackpad_gain(double dx, double dy, double dt, double units_per_point) {
+    // No usable time (the first event of a drag, a repeated timestamp): 1:1.
+    if (dt <= 0 || units_per_point <= 0) return 1.0;
+    const double speed = std::hypot(dx, dy) / units_per_point / dt;   // points/s
+    const double t = (speed - TRACKPAD_SLOW_PTS) / (TRACKPAD_FAST_PTS - TRACKPAD_SLOW_PTS);
+    return 1.0 + (TRACKPAD_MAX_GAIN - 1.0) * std::min(1.0, std::max(0.0, t));
+}
+
+void trackpad_move(double dx, double dy, double dt, double units_per_point,
+                   double picture_w, double picture_h, float* x, float* y) {
     if (picture_w <= 0 || picture_h <= 0) return;
-    // Up to 4 points per event (a slow, careful drag) is 1:1; from there the
-    // gain rises linearly and reaches the cap at 16 points per event.
-    const double step = std::hypot(dx, dy);
-    const double gain = std::min(TRACKPAD_MAX_GAIN,
-                                 std::max(1.0, 1.0 + (step - 4.0) * (TRACKPAD_MAX_GAIN - 1.0) / 12.0));
+    const double gain = trackpad_gain(dx, dy, dt, units_per_point);
     *x = clamp01(*x + dx * gain / picture_w);
     *y = clamp01(*y + dy * gain / picture_h);
 }
