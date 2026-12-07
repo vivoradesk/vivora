@@ -159,6 +159,14 @@ public:
     // Drive the session: send hellos, receive packets, respond to pings.
     void poll();
 
+    // The device's network changed under a live session (Wi-Fi <-> mobile
+    // data, VIV-171): the old path to the host is probably gone, so start
+    // the reconnect now and go straight to a full re-establish (rendezvous
+    // lookup, relay) instead of waiting out DISCONNECT_TIMEOUT_MS of silence
+    // and then probing the stale address.  Needs auto-reconnect enabled
+    // (set_reconnect_timeout_ms); a no-op otherwise.  Session thread.
+    void network_changed();
+
     // Decode-feedback hooks called by the view loop after each frame is
     // submitted to the platform decoder.  Drives the client's sustainable
     // framerate estimate that's reported back to the host once per second

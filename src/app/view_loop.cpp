@@ -1192,6 +1192,7 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
     actions.request_monitors = [this]() { session_.request_monitor_list(); };
     actions.open_chat        = [this]() { open_chat(/*activate=*/true); };   // VIV-153
     actions.send_files       = [this]() { pick_and_send_files(); };   // VIV-39
+    actions.network_changed  = [this]() { session_.network_changed(); };   // VIV-171
     platform.set_file_drop_callback([this](const std::vector<std::string>& files) {
         open_file_panel(/*activate=*/false);
         send_files(files);

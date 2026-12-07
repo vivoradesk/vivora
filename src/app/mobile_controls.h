@@ -33,6 +33,9 @@ public:
     enum class Quality { Auto = 0, DataSaver = 1 };
     static constexpr uint16_t kDataSaverFps  = 30;
     static constexpr uint32_t kDataSaverKbps = 2000;
+    // In the background (VIV-171): enough to keep the session alive.
+    static constexpr uint16_t kBackgroundFps  = 2;
+    static constexpr uint32_t kBackgroundKbps = 300;
 
     MobileControls()
         : clipboard_(std::make_shared<ClipboardBridge>()), chat_(std::make_shared<ChatBridge>()) {}
@@ -61,6 +64,30 @@ public:
             if (a.set_fps_cap) a.set_fps_cap(saver ? kDataSaverFps : 0);
             if (a.set_bitrate_cap_kbps) a.set_bitrate_cap_kbps(saver ? kDataSaverKbps : 0);
         });
+    }
+    // The app went to the background (true) or came back (VIV-171).  While
+    // away nobody sees the picture or hears the sound: the stream drops to
+    // a trickle that keeps the session warm, and the sound goes quiet.
+    // Coming back restores the chosen quality and mute.
+    void set_background(bool away) {
+        bool muted;
+        Quality q;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            muted = muted_;
+            q = quality_;
+        }
+        const bool saver = q == Quality::DataSaver;
+        post([away, muted, saver](const MenuActions& a) {
+            if (a.set_fps_cap) a.set_fps_cap(away ? kBackgroundFps : saver ? kDataSaverFps : 0);
+            if (a.set_bitrate_cap_kbps)
+                a.set_bitrate_cap_kbps(away ? kBackgroundKbps : saver ? kDataSaverKbps : 0);
+            if (a.set_muted) a.set_muted(away || muted);
+        });
+    }
+    // The phone's network changed (VIV-171).
+    void network_changed() {
+        post([](const MenuActions& a) { if (a.network_changed) a.network_changed(); });
     }
     void request_monitors() {
         post([](const MenuActions& a) { if (a.request_monitors) a.request_monitors(); });
