@@ -9,16 +9,17 @@
 namespace vivora::net {
 
 void FrameAssembler::finalize_frame(uint16_t /*seq*/, PendingFrame& pf) {
-    // All fragments except the last carry exactly DATA_PER_FRAGMENT bytes;
-    // the last fragment's real length was recorded on arrival.  The buffer
-    // was overallocated to frag_count * DATA_PER_FRAGMENT — just resize
-    // down to the true total.  shrink_to_fit() is intentionally skipped:
-    // it would reallocate and copy, defeating the whole zero-copy point.
-    if (pf.frag_count > 0) {
-        size_t total = static_cast<size_t>(pf.frag_count - 1)
-                       * FrameFragmenter::DATA_PER_FRAGMENT
+    // All fragments except the last carry exactly `slot` bytes; the last
+    // fragment's real length was recorded on arrival.  The buffer was
+    // overallocated to frag_count * slot — just resize down to the true
+    // total.  shrink_to_fit() is intentionally skipped: it would reallocate
+    // and copy, defeating the whole zero-copy point.
+    if (pf.frag_count > 1) {
+        size_t total = static_cast<size_t>(pf.frag_count - 1) * pf.slot
                        + pf.last_frag_len;
         pf.assembled.resize(total);
+    } else if (pf.frag_count == 1) {
+        pf.assembled.resize(pf.last_frag_len);
     }
     pf.arrived.clear();
     pf.arrived.shrink_to_fit();
@@ -84,15 +85,11 @@ bool FrameAssembler::feed(const protocol::Packet& packet) {
 
     auto& pf = pending_[seq];
     if (pf.frag_count == 0) {
-        // New frame — reserve the maximum possible buffer up front so
-        // subsequent fragments can be written directly into their final
-        // resting place.  Over-allocation is one `DATA_PER_FRAGMENT - tail`
-        // bytes at most (~1.3KB), trimmed at finalize.
+        // New frame.  The buffer is reserved once the slot size is known
+        // (below), so fragments can be written straight into their final
+        // place.
         pf.frag_count = frag_count;
         pf.timestamp = packet.header.timestamp;
-        pf.assembled.assign(
-            static_cast<size_t>(frag_count) * FrameFragmenter::DATA_PER_FRAGMENT,
-            0);
         pf.arrived.assign(frag_count, false);
         pf.nack_sent_at.assign(frag_count, TimePoint{});
         pf.first_arrival = Clock::now();
@@ -124,24 +121,57 @@ bool FrameAssembler::feed(const protocol::Packet& packet) {
     // at the fragment's slot in the pre-allocated buffer — no intermediate
     // per-fragment vector.
     if (!pf.arrived[frag_index]) {
-        pf.arrived[frag_index] = true;
-        pf.received++;
-
         const uint8_t* src = packet.payload.data() + FrameFragmenter::FRAG_HEADER_SIZE;
         size_t frag_len = packet.payload.size() - FrameFragmenter::FRAG_HEADER_SIZE;
-        size_t offset = static_cast<size_t>(frag_index)
-                        * FrameFragmenter::DATA_PER_FRAGMENT;
-        // Defensive clamp: a malformed sender couldn't overrun the buffer
-        // past what we reserved for this slot.
-        if (frag_len > FrameFragmenter::DATA_PER_FRAGMENT)
-            frag_len = FrameFragmenter::DATA_PER_FRAGMENT;
-        std::memcpy(pf.assembled.data() + offset, src, frag_len);
+        const bool last = frag_index == pf.frag_count - 1;
 
-        // Only the last fragment's length matters for finalize() — earlier
-        // fragments are always DATA_PER_FRAGMENT bytes.
-        if (frag_index == pf.frag_count - 1) {
-            pf.last_frag_len = frag_len;
+        if (!last || pf.frag_count == 1) {
+            // A full fragment: its length IS the slot size (VIV-118).  The
+            // first one fixes it for the frame; one that disagrees is
+            // malformed (or FEC garbage) and is dropped, as is a size no
+            // host ever sends.
+            if (frag_len == 0 || frag_len > FrameFragmenter::DATA_PER_FRAGMENT)
+                return false;
+            if (pf.slot == 0) {
+                pf.slot = frag_len;
+                pf.assembled.assign(static_cast<size_t>(pf.frag_count) * pf.slot, 0);
+                if (!pf.early_tail.empty()) {
+                    const size_t n = std::min(pf.early_tail.size(), pf.slot);
+                    std::memcpy(pf.assembled.data()
+                                    + static_cast<size_t>(pf.frag_count - 1) * pf.slot,
+                                pf.early_tail.data(), n);
+                    pf.last_frag_len = n;
+                    pf.early_tail.clear();
+                    pf.early_tail.shrink_to_fit();
+                }
+            } else if (frag_len != pf.slot && !last) {
+                return false;
+            }
         }
+
+        if (last && pf.frag_count > 1) {
+            if (pf.slot == 0) {
+                // The tail came first: hold it until a full fragment tells
+                // us where it goes.
+                if (frag_len > FrameFragmenter::DATA_PER_FRAGMENT)
+                    frag_len = FrameFragmenter::DATA_PER_FRAGMENT;
+                pf.early_tail.assign(src, src + frag_len);
+            } else {
+                // Defensive clamp: a malformed sender can't overrun the slot.
+                if (frag_len > pf.slot) frag_len = pf.slot;
+                std::memcpy(pf.assembled.data()
+                                + static_cast<size_t>(frag_index) * pf.slot,
+                            src, frag_len);
+                pf.last_frag_len = frag_len;
+            }
+        } else {
+            std::memcpy(pf.assembled.data() + static_cast<size_t>(frag_index) * pf.slot,
+                        src, frag_len);
+            if (last) pf.last_frag_len = frag_len;   // frag_count == 1
+        }
+
+        pf.arrived[frag_index] = true;
+        pf.received++;
     }
 
     // Check if complete

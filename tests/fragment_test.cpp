@@ -264,6 +264,121 @@ static void test_boundary_plus_one() {
     printf("    PASS\n");
 }
 
+// VIV-118: small packets.  The fragmenter honours the smaller budget, and
+// every wire packet (header + payload + 24B AEAD, + 16B relay header) fits
+// IPv6's minimum MTU.
+static void test_small_packets_fit_ipv6_minimum() {
+    printf("  small packets: wire size fits a 1280-byte IPv6 path...\n");
+    FrameFragmenter frag;
+    frag.set_max_payload(FrameFragmenter::SMALL_MAX_PAYLOAD);
+    CHECK(frag.max_payload() == FrameFragmenter::SMALL_MAX_PAYLOAD);
+
+    auto data = make_test_data(50000);
+    auto packets = frag.fragment(data.data(), data.size(), 3, 300, true);
+    const size_t per = FrameFragmenter::SMALL_MAX_PAYLOAD - FrameFragmenter::FRAG_HEADER_SIZE;
+    CHECK(packets.size() == (data.size() + per - 1) / per);
+    for (auto& pkt : packets) {
+        const size_t wire = pkt.serialize().size() + 24 /*AEAD*/ + 16 /*relay*/;
+        CHECK(wire + 40 /*IPv6*/ + 8 /*UDP*/ <= 1280);
+    }
+
+    // Clamped to the supported range.
+    frag.set_max_payload(10);
+    CHECK(frag.max_payload() == FrameFragmenter::SMALL_MAX_PAYLOAD);
+    frag.set_max_payload(9000);
+    CHECK(frag.max_payload() == FrameFragmenter::MAX_PAYLOAD);
+    printf("    PASS\n");
+}
+
+// The assembler learns the slot size from the fragments, so small-packet
+// frames reassemble in any order, including the tail first.
+static void test_small_packets_reassemble() {
+    printf("  small packets: reassembly in any order...\n");
+    FrameFragmenter frag;
+    frag.set_max_payload(FrameFragmenter::SMALL_MAX_PAYLOAD);
+    std::mt19937 rng(118);
+    for (int round = 0; round < 20; ++round) {
+        FrameAssembler asm_;
+        auto data = make_test_data(3000 + round * 4111);
+        auto packets = frag.fragment(data.data(), data.size(), 5, 500, false);
+        CHECK(packets.size() >= 2);
+        if (round == 0) {
+            std::reverse(packets.begin(), packets.end());   // tail first
+        } else {
+            std::shuffle(packets.begin(), packets.end(), rng);
+        }
+        for (auto& pkt : packets) asm_.feed(pkt);
+        AssembledFrame frame;
+        CHECK(asm_.pop_frame(frame));
+        CHECK(frame.data == data);
+    }
+    printf("    PASS\n");
+}
+
+// The size can change between frames (a viewer joins or leaves); each frame
+// is assembled with its own slot size.
+static void test_size_change_between_frames() {
+    printf("  small packets: size changes between frames...\n");
+    FrameFragmenter frag;
+    FrameAssembler asm_;
+    auto a = make_test_data(9000);
+    auto b = make_test_data(9001);
+    auto c = make_test_data(9002);
+    auto pa = frag.fragment(a.data(), a.size(), 10, 100, true);
+    frag.set_max_payload(FrameFragmenter::SMALL_MAX_PAYLOAD);
+    auto pb = frag.fragment(b.data(), b.size(), 11, 116, false);
+    frag.set_max_payload(FrameFragmenter::MAX_PAYLOAD);
+    auto pc = frag.fragment(c.data(), c.size(), 12, 132, false);
+    CHECK(pb.size() > pa.size());
+
+    // Interleave the three frames' packets (the oldest frame's first, since
+    // the delivery cursor starts at the first frame seen).
+    size_t n = std::max({pa.size(), pb.size(), pc.size()});
+    for (size_t i = 0; i < n; ++i) {
+        if (i < pa.size()) asm_.feed(pa[i]);
+        if (i < pc.size()) asm_.feed(pc[pc.size() - 1 - i]);
+        if (i < pb.size()) asm_.feed(pb[pb.size() - 1 - i]);
+    }
+    AssembledFrame f;
+    CHECK(asm_.pop_frame(f) && f.seq_no == 10 && f.data == a);
+    CHECK(asm_.pop_frame(f) && f.seq_no == 11 && f.data == b);
+    CHECK(asm_.pop_frame(f) && f.seq_no == 12 && f.data == c);
+    printf("    PASS\n");
+}
+
+// A full fragment whose size disagrees with the frame's slot is dropped
+// (malformed, or FEC garbage), and an oversized one never sets the slot.
+static void test_inconsistent_fragment_dropped() {
+    printf("  small packets: inconsistent fragment sizes rejected...\n");
+    FrameFragmenter frag;
+    auto data = make_test_data(5000);
+    auto packets = frag.fragment(data.data(), data.size(), 20, 200, false);
+    CHECK(packets.size() == 4);
+
+    {
+        FrameAssembler asm_;
+        asm_.feed(packets[0]);
+        auto bad = packets[1];
+        bad.payload.resize(bad.payload.size() - 7);   // short, but not the tail
+        bad.header.payload_len = static_cast<uint16_t>(bad.payload.size());
+        CHECK(!asm_.feed(bad));
+        for (size_t i = 1; i < packets.size(); ++i) asm_.feed(packets[i]);
+        AssembledFrame f;
+        CHECK(asm_.pop_frame(f) && f.data == data);   // the good copy still lands
+    }
+    {
+        FrameAssembler asm_;
+        auto big = packets[0];
+        big.payload.resize(FrameFragmenter::MAX_PAYLOAD + 10);
+        big.header.payload_len = static_cast<uint16_t>(big.payload.size());
+        CHECK(!asm_.feed(big));
+        for (auto& pkt : packets) asm_.feed(pkt);
+        AssembledFrame f;
+        CHECK(asm_.pop_frame(f) && f.data == data);
+    }
+    printf("    PASS\n");
+}
+
 int main() {
     printf("=== Fragment/Assembler Tests ===\n");
     test_small_frame();
@@ -275,5 +390,9 @@ int main() {
     test_multiple_frames();
     test_boundary_exact();
     test_boundary_plus_one();
+    test_small_packets_fit_ipv6_minimum();
+    test_small_packets_reassemble();
+    test_size_change_between_frames();
+    test_inconsistent_fragment_dropped();
     return check_report("=== ALL TESTS PASSED ===");
 }

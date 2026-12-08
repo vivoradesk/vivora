@@ -40,6 +40,13 @@ public:
 
     void reset_retx_budget() { retx_budget_ = MAX_RETX_PER_POLL; }
 
+    // Plaintext budget per video packet (VIV-118): FrameFragmenter's
+    // MAX_PAYLOAD, or SMALL_MAX_PAYLOAD for a path that drops full-size
+    // packets.  Takes effect from the next prepare_frame(); FEC shards follow
+    // the data packets' size on their own.
+    void set_max_payload(size_t n) { fragmenter_.set_max_payload(n); }
+    size_t max_payload() const { return fragmenter_.max_payload(); }
+
     // Toggle relay mode: every send_prepared() / NACK retx wraps the
     // wire packet in DBRL DATA and ships it to relay_addr instead of
     // the per-client `dest`.  Set once after HostSession's BIND succeeds.

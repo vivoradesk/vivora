@@ -72,15 +72,23 @@ private:
         bool heartbeat = false;
         bool complete = false;
         // Zero double-copy: fragments are written directly into `assembled`
-        // at slot offsets of DATA_PER_FRAGMENT.  `arrived` replaces the
+        // at offsets of `slot` bytes.  `arrived` replaces the
         // previous per-fragment empty() check.  `last_frag_len` records
         // the tail fragment's real size (only the last fragment may be
-        // shorter than DATA_PER_FRAGMENT), so finalize() can resize the
-        // buffer to the true frame length without another pass through
-        // per-fragment vectors.
+        // shorter than a slot), so finalize() can resize the buffer to the
+        // true frame length without another pass through per-fragment
+        // vectors.
         std::vector<uint8_t> assembled;
         std::vector<bool>    arrived;
         size_t               last_frag_len = 0;
+        // Bytes per fragment slot, learnt from the first non-last fragment
+        // (VIV-118: the host may fragment smaller than DATA_PER_FRAGMENT for
+        // a path with a small MTU; every fragment but the last has exactly
+        // this size).  0 until then; `assembled` is sized once it is known.
+        size_t               slot = 0;
+        // The last fragment, when it arrives before any other: its offset
+        // depends on the slot size, so it waits here.
+        std::vector<uint8_t> early_tail;
         TimePoint first_arrival;
         // Last NACK request time per fragment index (0 = never requested).
         std::vector<TimePoint> nack_sent_at;

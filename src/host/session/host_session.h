@@ -133,6 +133,11 @@ struct ClientInfo {
     // the grant: whatever the host user ticks, input and clipboard stay off.
     bool view_only_requested = false;
 
+    // VIV-118: the viewer assembles fragments of any size, and whether it
+    // asked for small ones (its path drops full-size packets).
+    bool flex_fragments = false;
+    bool small_packets  = false;
+
     // VIV-196: when the viewer was last told it is waiting for approval.
     std::chrono::steady_clock::time_point last_pending_note{};
 
@@ -537,6 +542,10 @@ private:
     std::unique_ptr<net::IUdpSocket> socket_;
     std::unique_ptr<net::IUdpSocket> audio_socket_;
     std::unique_ptr<VideoSender> sender_;
+    // VIV-118: pick the video packet size for the connected viewers before
+    // each frame; logs a viewer that blocks small packets once.
+    void apply_video_packet_size();
+    bool small_packets_blocked_logged_ = false;
     // Decoupled paced sender (VIV-82): all sealed wire sends route through it
     // so a frame goes out spread, not as a WiFi-dropping micro-burst.  Owns a
     // send thread that uses socket_ — reset before socket_ in stop().
