@@ -99,6 +99,14 @@ enum SessionGrantBits : uint8_t {
 // reading after the caps and treats the viewer as asking for full control.
 enum HelloFlagBits : uint8_t {
     HELLO_FLAG_VIEW_ONLY = 0x01,  // viewer asks to watch only: no input, no clipboard
+    // VIV-118: the viewer assembles video fragments of any size (it learns
+    // the size from the fragments), so the host may fragment smaller than
+    // the classic 1326-byte budget.  An older viewer places fragments at
+    // fixed offsets and must never get smaller ones.
+    HELLO_FLAG_FLEX_FRAGMENTS = 0x02,
+    // VIV-118: the viewer's path drops full-size packets (VPN, IPv6 tunnel,
+    // some cellular networks): please fragment video at SMALL_MAX_PAYLOAD.
+    HELLO_FLAG_SMALL_PACKETS  = 0x04,
 };
 
 // Reason carried in a Disconnect packet's single-byte payload.  Lets the

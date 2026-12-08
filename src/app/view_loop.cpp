@@ -82,6 +82,13 @@ bool ViewLoopState::handle_reconnect_ui() {
     // new widget.  Cancel affordances already exist — closing the window
     // (pump_events → clean teardown) or the in-stream menu's Disconnect both end
     // the loop, so the banner just points the user at the window control.
+    // VIV-118: not a dropout but the switch to small packets; say so, since
+    // it is the one hint that this network needs them.
+    if (session_.small_packets_switching()) {
+        update_status("This network drops large packets (a VPN?). Switching to smaller ones…");
+        return true;
+    }
+
     char buf[192];
     const char* who = peer_label_.empty() ? "the host" : peer_label_.c_str();
     std::snprintf(buf, sizeof(buf),

@@ -117,6 +117,13 @@ void ClientSession::set_relay_license(const uint8_t token[95]) {
 bool ClientSession::start(const char* host_ip, uint16_t port) {
     // Test hooks (VIV-88) — see the member declarations.  Read once per
     // session so a run's behaviour can't change under it mid-stream.
+    if (const char* e = std::getenv("VIVORA_SMALL_PACKETS"); e && e[0] == '1')
+        small_packets_ = true;   // VIV-118 manual override
+    if (const char* e = std::getenv("VIVORA_SIM_MTU")) {
+        sim_mtu_ = std::atoi(e);
+        if (sim_mtu_ > 0)
+            log::warn("ClientSession", "TEST: dropping received datagrams over %d bytes", sim_mtu_);
+    }
     if (const char* e = std::getenv("VIVORA_SIM_LOSS")) {
         sim_loss_pct_ = std::atoi(e);
         if (sim_loss_pct_ < 0)  sim_loss_pct_ = 0;
@@ -190,7 +197,8 @@ void ClientSession::begin_reconnect() {
     // initial backoff; until then poll() sends cheap HELLO probes to host_addr_.
     next_reestablish_at_  = Clock::now() + std::chrono::milliseconds(reconnect_backoff_ms_);
     last_hello_time_      = {};
-    log::warn("ClientSession", "Host went silent — reconnecting (window stays open)");
+    if (!small_packets_switch_)
+        log::warn("ClientSession", "Host went silent — reconnecting (window stays open)");
 }
 
 void ClientSession::network_changed() {
@@ -609,6 +617,7 @@ void ClientSession::poll() {
         RawPacket pkt;
         while (recv_ring_->try_pop(pkt)) {
             if (pkt.len <= 0) continue;
+            if (sim_mtu_ > 0 && pkt.len > sim_mtu_) continue;   // VIV-118 test hook
             last_recv_time_ = Clock::now();
             if (state_ == SessionState::Reconnecting) reconnect_saw_packet_ = true;
             bytes_received_ += static_cast<uint64_t>(pkt.len);
@@ -620,6 +629,7 @@ void ClientSession::poll() {
         for (;;) {
             int n = socket_->recv_from(buf, sizeof(buf), sender);
             if (n <= 0) break;
+            if (sim_mtu_ > 0 && n > sim_mtu_) continue;   // VIV-118 test hook
             last_recv_time_ = Clock::now();
             if (state_ == SessionState::Reconnecting) reconnect_saw_packet_ = true;
             bytes_received_ += static_cast<uint64_t>(n);
@@ -832,6 +842,25 @@ void ClientSession::poll() {
                 log::warn("ClientSession", "Host timed out");
                 state_ = SessionState::Disconnected;
             }
+            return;
+        }
+
+        // VIV-118: approved, the host is alive (we just heard from it), yet no
+        // full-size video fragment in SMALL_PACKETS_AFTER_MS: something on the
+        // path (VPN, IPv6 tunnel, cellular) drops big packets.  Ask again with
+        // small ones, once, through the reconnect path, which keeps the window
+        // and the approval.
+        if (!small_packets_ && !saw_full_fragment_ && grant_at_ != TimePoint{}
+            && (host_features_ & protocol::HOST_FEATURE_SMALL_PACKETS)
+            && std::chrono::duration_cast<std::chrono::milliseconds>(now - grant_at_).count()
+                   > SMALL_PACKETS_AFTER_MS) {
+            log::warn("ClientSession",
+                      "No full-size video packet in %llds: this network seems to drop "
+                      "big packets (VPN?). Asking the host for small ones",
+                      static_cast<long long>(SMALL_PACKETS_AFTER_MS / 1000));
+            small_packets_ = true;
+            small_packets_switch_ = true;
+            begin_reconnect();
             return;
         }
 
@@ -1153,6 +1182,8 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
             }
             break;
         case protocol::PacketType::SessionGrant:
+            // VIV-118: approved, so video should flow from now on.
+            if (grant_at_ == TimePoint{}) grant_at_ = Clock::now();
             // VIV-153: what the host granted this session.  Repeated on every
             // IdrRequest, so log only a change.
             if (payload_len >= 1 && payload[0] != grant_bits_) {
@@ -1205,6 +1236,12 @@ void ClientSession::handle_packet(const uint8_t* data, size_t len) {
                 ++sim_loss_dropped_;
                 break;
             }
+            // VIV-118: a full-size fragment got through, so the path carries
+            // our biggest packets.  The tail fragment and small frames prove
+            // nothing: they are short.
+            if ((h.flags & protocol::FLAG_FRAGMENT) && !(h.flags & protocol::FLAG_LAST_FRAG)
+                && !(h.flags & protocol::FLAG_FEC))
+                saw_full_fragment_ = true;
             // Feed plaintext wire bytes through FEC decoder → assembler.
             // FEC decoder consumes FLAG_FEC parity packets internally and
             // emits recovered data wires for the assembler.
@@ -1313,9 +1350,14 @@ void ClientSession::handle_control(const uint8_t* payload, size_t len) {
         lan_race_.clear();
     }
 
+    // VIV-118: watch this handshake's video afresh.
+    grant_at_ = TimePoint{};
+    saw_full_fragment_ = false;
+
     if (state_ == SessionState::Connecting || state_ == SessionState::Reconnecting) {
         const bool was_reconnect = (state_ == SessionState::Reconnecting);
         state_ = SessionState::Connected;
+        small_packets_switch_ = false;
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - connect_start_).count();
         log::info("ClientSession",
@@ -1505,7 +1547,10 @@ void ClientSession::send_hello() {
     // VIV-153 flags field: flags_len(1) | flags.  Always sent (zero = ask for
     // full control) so the layout stays fixed; an older host ignores it.
     inner[inner_len++] = 1;                                   // flags_len
-    inner[inner_len++] = view_only_request_ ? protocol::HELLO_FLAG_VIEW_ONLY : 0;
+    inner[inner_len++] = static_cast<uint8_t>(
+        (view_only_request_ ? protocol::HELLO_FLAG_VIEW_ONLY : 0)
+        | protocol::HELLO_FLAG_FLEX_FRAGMENTS                      // VIV-118
+        | (small_packets_ ? protocol::HELLO_FLAG_SMALL_PACKETS : 0));
 
     uint8_t msg1[256];
     size_t msg1_len = handshake_.write_message(inner, inner_len,

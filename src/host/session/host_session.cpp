@@ -475,6 +475,33 @@ void HostSession::poll() {
     }
 }
 
+void HostSession::apply_video_packet_size() {
+    // One fragmenter serves every viewer, so the size is shared: small when
+    // any viewer asked for it, but only if every viewer can assemble small
+    // fragments.  An older viewer would place them at the classic offsets and
+    // corrupt every frame, so it keeps everyone at full size.
+    bool any_small = false, all_flex = true;
+    for (const auto& kv : clients_) {
+        any_small = any_small || kv.second.small_packets;
+        all_flex  = all_flex && kv.second.flex_fragments;
+    }
+    const size_t want = (any_small && all_flex) ? net::FrameFragmenter::SMALL_MAX_PAYLOAD
+                                                : net::FrameFragmenter::MAX_PAYLOAD;
+    if (any_small && !all_flex && !small_packets_blocked_logged_) {
+        log::warn("HostSession",
+                  "A viewer asked for small packets, but an older viewer is connected "
+                  "and needs full-size ones; keeping full size");
+        small_packets_blocked_logged_ = true;
+    }
+    if (!any_small) small_packets_blocked_logged_ = false;
+    if (want != sender_->max_payload()) {
+        sender_->set_max_payload(want);
+        log::info("HostSession", "Video packets: %s (%zu-byte payload)",
+                  want == net::FrameFragmenter::MAX_PAYLOAD ? "full size" : "small",
+                  want);
+    }
+}
+
 int HostSession::send_frame(const uint8_t* data, size_t data_len,
                             uint16_t frame_seq, uint32_t timestamp, bool keyframe,
                             bool fec_enabled) {
@@ -484,6 +511,7 @@ int HostSession::send_frame(const uint8_t* data, size_t data_len,
     // Fragment + FEC once, then multicast the prepared wire packets.  Each
     // client seals the same plaintext wires through its own send_cs, so the
     // FEC plan is shared but the on-wire bytes differ per destination.
+    apply_video_packet_size();
     sender_->prepare_frame(data, data_len, frame_seq, timestamp, keyframe, fec_enabled);
 
     // Send-pacing (VIV-82 option B): drain the frame a packet per ~100µs across
@@ -1235,8 +1263,9 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     ack_inner[sizeof(HELLO_ACK)] = static_cast<uint8_t>(negotiated);
     // Host-features byte (VIV-161).  Older clients read only up to the codec
     // byte and ignore the rest.
-    ack_inner[sizeof(HELLO_ACK) + 1] =
-        (input_injector_ && input_injector_->supports_text()) ? protocol::HOST_FEATURE_TEXT_INPUT : 0;
+    ack_inner[sizeof(HELLO_ACK) + 1] = static_cast<uint8_t>(
+        ((input_injector_ && input_injector_->supports_text()) ? protocol::HOST_FEATURE_TEXT_INPUT : 0)
+        | protocol::HOST_FEATURE_SMALL_PACKETS);
     const size_t ack_inner_len = sizeof(HELLO_ACK) + 2;
 
     uint8_t msg2_wire[128];
@@ -1276,6 +1305,10 @@ void HostSession::handle_hello(const uint8_t* payload, size_t len,
     client.probe_scheduled = false;   // re-arm deferred probe on each HELLO
     client.decode_caps    = client_caps;   // VIV-112
     client.device_name    = client_name;   // VIV-153 chat label
+    client.flex_fragments = (hello_flags & protocol::HELLO_FLAG_FLEX_FRAGMENTS) != 0;   // VIV-118
+    client.small_packets  = (hello_flags & protocol::HELLO_FLAG_SMALL_PACKETS) != 0;
+    if (client.small_packets)
+        log::info("HostSession", "Viewer asks for small video packets (its network drops full-size ones)");
     // VIV-153: a view-only request only ever narrows.  A re-handshake from the
     // same, already-approved viewer keeps the narrowed grant even if the new
     // HELLO drops the flag; anyone else at this address starts from its own.

@@ -16,7 +16,7 @@ std::vector<protocol::Packet> FrameFragmenter::fragment(
     const uint8_t hb_flag = heartbeat ? protocol::FLAG_HEARTBEAT : 0;
 
     // Small frame: no fragmentation needed
-    if (data_len <= MAX_PAYLOAD) {
+    if (data_len <= max_payload_) {
         protocol::Packet pkt;
         pkt.header.type = protocol::PacketType::Video;
         pkt.header.seq_no = frame_seq_no;
@@ -29,14 +29,16 @@ std::vector<protocol::Packet> FrameFragmenter::fragment(
         return packets;
     }
 
-    // Compute fragment count
+    // Compute fragment count.  Every fragment but the last carries exactly
+    // `per_frag` bytes: that is how the viewer learns the slot size.
+    const size_t per_frag = max_payload_ - FRAG_HEADER_SIZE;
     uint16_t frag_count = static_cast<uint16_t>(
-        (data_len + DATA_PER_FRAGMENT - 1) / DATA_PER_FRAGMENT);
+        (data_len + per_frag - 1) / per_frag);
     packets.reserve(frag_count);
 
     size_t offset = 0;
     for (uint16_t i = 0; i < frag_count; ++i) {
-        size_t chunk = std::min(DATA_PER_FRAGMENT, data_len - offset);
+        size_t chunk = std::min(per_frag, data_len - offset);
 
         protocol::Packet pkt;
         pkt.header.type = protocol::PacketType::Video;

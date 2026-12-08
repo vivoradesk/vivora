@@ -147,6 +147,16 @@ public:
     // that predates it) everything counts as allowed.
     void set_view_only_request(bool on) { view_only_request_ = on; }
     bool view_only_requested() const { return view_only_request_; }
+
+    // VIV-118 small packets.  True once this session asks the host for small
+    // video packets: from the start with VIVORA_SMALL_PACKETS=1, or after the
+    // automatic switch when no full-size video packet arrived in
+    // SMALL_PACKETS_AFTER_MS of an approved session.  small_packets_switching()
+    // is true while that switch re-runs the handshake, for the banner.
+    bool small_packets() const { return small_packets_; }
+    bool small_packets_switching() const {
+        return small_packets_switch_ && state_ == SessionState::Reconnecting;
+    }
     bool host_allows_input() const {
         return (grant_bits_ & protocol::GRANT_BIT_INPUT) != 0;
     }
@@ -416,6 +426,15 @@ private:
     std::vector<ChatLine>    chat_inbox_;
     bool    view_only_request_ = false;
     uint8_t    host_features_ = 0;
+    // VIV-118 small-packet fallback.  grant_at_ is when this handshake's first
+    // SessionGrant came (the host sends video from then on); saw_full_fragment_
+    // whether a full-size video fragment (not the frame's shorter tail, not
+    // FEC parity) has arrived since.
+    bool      small_packets_        = false;
+    bool      small_packets_switch_ = false;
+    bool      saw_full_fragment_    = false;
+    TimePoint grant_at_{};
+    static constexpr int64_t SMALL_PACKETS_AFTER_MS = 5000;
     // VIV-112: which codecs this client can decode, advertised to the host in
     // HELLO so it negotiates a codec we can actually play.  Defaults to "both"
     // (the pre-VIV-112 assumption) until the app layer sets the real probe
@@ -678,6 +697,10 @@ private:
     // privileged tc/netem); VIVORA_FEC_RESCUE=0 turns the VIV-88 rescue off so
     // the two behaviours can be A/B'd back to back on the same rig.
     int          sim_loss_pct_       = 0;
+    // VIVORA_SIM_MTU=<bytes> (VIV-118) drops every received datagram whose
+    // UDP payload is bigger, like a VPN or tunnel with a small MTU would, so
+    // the small-packet switch can be driven on a loopback rig.
+    int          sim_mtu_            = 0;
     // VIV-119: RefInfo for the most recent pictures, newest overwriting
     // oldest.  Looked up by wire timestamp when a picture is decoded.
     static constexpr size_t REF_INFO_RING = 16;

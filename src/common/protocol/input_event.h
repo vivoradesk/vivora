@@ -64,6 +64,9 @@ enum class MouseButton : uint8_t {
 
 // Bits of the host-features byte that follows the codec byte in HELLO_ACK.
 constexpr uint8_t HOST_FEATURE_TEXT_INPUT = 0x01;
+// The host honours HELLO_FLAG_SMALL_PACKETS (VIV-118).  Without it a viewer
+// that sees no video has no reason to ask again with small packets.
+constexpr uint8_t HOST_FEATURE_SMALL_PACKETS = 0x02;
 
 struct InputEvent {
     InputEventType type;
