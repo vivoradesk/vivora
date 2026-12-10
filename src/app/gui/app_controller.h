@@ -485,6 +485,10 @@ private:
     int  restartDelayMs_  = 2000;
     std::chrono::steady_clock::time_point lastAutoRestart_{};
     void scheduleSharingRestart();
+    // Runs the restart scheduleSharingRestart() armed -- or, on Linux while
+    // the screen is locked, re-checks every 2 s without using an attempt.
+    void runPendingRestart();
+    bool waitingForUnlock_ = false;
     // Pending approval prompts: key -> (pubkeyHex, peerCode).  Lets
     // approveConnection() record/pin the viewer in the address book once
     // the user decides (VIV-61).  Cleared on approve/reject.

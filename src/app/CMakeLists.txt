@@ -458,6 +458,7 @@ if(UNIX AND NOT APPLE)
         ${CMAKE_SOURCE_DIR}/src/host/capture/pipewire_capture.cpp
         ${CMAKE_SOURCE_DIR}/src/host/capture/pipewire_dyn.cpp
         ${CMAKE_SOURCE_DIR}/src/host/capture/x11_cursor.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/capture/screen_lock.cpp
         ${CMAKE_SOURCE_DIR}/src/host/capture/wayland_outputs.cpp
         ${CMAKE_SOURCE_DIR}/src/host/encode/vaapi_encoder.cpp
         ${CMAKE_SOURCE_DIR}/src/host/encode/egl_nv12_converter.cpp

@@ -11,6 +11,9 @@
 #include "app/gui/service_link.h"
 #include "app/chat_sound.h"
 #include "app/gui/wake_on_lan.h"
+#ifdef VIVORA_LINUX
+#include "host/capture/screen_lock.h"
+#endif
 #include <QFileDialog>
 
 #include <QTime>
@@ -785,12 +788,33 @@ void AppController::scheduleSharingRestart() {
     log::info("AppController", "Restarting sharing in %d ms (attempt %d)",
               restartDelayMs_, autoRestarts_);
     restartPending_ = true;   // a Pause before the timer fires cancels it
-    QTimer::singleShot(restartDelayMs_, this, [this] {
-        if (!restartPending_ || sharing_) return;
-        restartPending_ = false;
-        autoRestarting_ = true;
-        startSharing();
-    });
+    QTimer::singleShot(restartDelayMs_, this, [this] { runPendingRestart(); });
+}
+
+void AppController::runPendingRestart() {
+    if (!restartPending_ || sharing_) {
+        waitingForUnlock_ = false;
+        return;
+    }
+#ifdef VIVORA_LINUX
+    // A lid closed on a GNOME laptop locks the screen, which is what killed
+    // the screencast.  Asking the portal again now gets "Session creation
+    // inhibited", spends the saved restore token and leaves a permission
+    // dialog behind the lock.  Once unlocked, the token works silently.
+    if (vivora::host::screen_locked()) {
+        if (!waitingForUnlock_)
+            log::info("AppController", "Screen is locked -- sharing restarts once it is unlocked");
+        waitingForUnlock_ = true;
+        QTimer::singleShot(2000, this, [this] { runPendingRestart(); });
+        return;
+    }
+    if (waitingForUnlock_)
+        log::info("AppController", "Screen unlocked -- restarting sharing");
+#endif
+    waitingForUnlock_ = false;
+    restartPending_ = false;
+    autoRestarting_ = true;
+    startSharing();
 }
 
 void AppController::startSharing() {
