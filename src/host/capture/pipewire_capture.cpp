@@ -360,6 +360,16 @@ bool dbus_pump_until_response(DBusConnection* conn,
         }
     }
     log::error(TAG, "Portal Response timeout for %s", request_path.c_str());
+    // Take the unanswered dialog down with us.  Otherwise each retry adds
+    // another permission dialog on top of the ones nobody answered.
+    if (DBusMessage* close = dbus_message_new_method_call(
+            "org.freedesktop.portal.Desktop", request_path.c_str(),
+            "org.freedesktop.portal.Request", "Close")) {
+        dbus_message_set_no_reply(close, TRUE);
+        dbus_connection_send(conn, close, nullptr);
+        dbus_connection_flush(conn);
+        dbus_message_unref(close);
+    }
     return false;
 }
 

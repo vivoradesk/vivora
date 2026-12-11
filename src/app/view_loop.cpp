@@ -492,10 +492,13 @@ void ViewLoopState::decode_thread_proc() {
         SubmitStatus st = pipeline_->submit(cf.data.data(), cf.data.size(),
                                             cf.timestamp, cf.keyframe, cf.seq);
         if (st == SubmitStatus::Rejected) {
-            if (cf.heartbeat) continue;  // harmless — next heartbeat replaces
+            // A heartbeat is a real P-frame that later frames predict from,
+            // so a rejected one breaks the chain like any other (see iter()).
+            // Only the reject count leaves it out.
             ++d_rej;
-            if (ftrace()) log::info("FTRACE", "REJECT seq=%u (decode error) -> reinit + IDR", cf.seq);
-            session_.note_decoder_rejected();
+            if (ftrace()) log::info("FTRACE", "REJECT seq=%u hb=%d (decode error) -> reinit + IDR",
+                                    cf.seq, cf.heartbeat ? 1 : 0);
+            if (!cf.heartbeat) session_.note_decoder_rejected();
             got_kf = false;
             pipeline_->reinit_decoder();
             ltr.reset();   // a rebuilt decoder holds no references: real IDR
@@ -1476,12 +1479,14 @@ bool ViewLoopState::iter() {
                 session.send_frame_ack(net_frame.timestamp);
             if (net_frame.keyframe) recovery_watch_ = -1;
             else if (recovery_watch_ >= 0) ++recovery_watch_;
-        } else if (net_frame.heartbeat) {
-            // Decoder didn't like a heartbeat: harmless, next one ~18ms
-            // later will replace it.  Skip the IDR cycle.
-            continue;
         } else {
-            session.note_decoder_rejected();
+            // A heartbeat is a real P-frame re-encoded from the last capture,
+            // and the frames after it predict from it.  A decoder that did
+            // not take it (a full input queue on a phone) leaves the chain
+            // broken just like any other frame, so it resyncs the same way.
+            // It stays out of the reject count: the adaptive frame rate
+            // should not fall because of a static screen.
+            if (!net_frame.heartbeat) session.note_decoder_rejected();
             // Decoder rejected → flush DPB + request IDR.  Project rule:
             // any sign of corruption means we drop to clean restart.
             got_keyframe_ = false;
