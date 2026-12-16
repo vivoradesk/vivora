@@ -32,6 +32,7 @@ inline constexpr const char* kUpdateCheck     = "UpdateCheck";        // 0 = nev
 inline constexpr const char* kLockSettings    = "LockSettings";       // 1 = Settings read-only
 inline constexpr const char* kCrashReports    = "CrashReports";       // 0/1 forces the switch
 inline constexpr const char* kCrashReportsDsn = "CrashReportsDsn";    // "" = off
+inline constexpr const char* kRememberPasswordDevices = "RememberPasswordDevices"; // 0 = service forgets
 
 // The ini path that applies on this platform (after VIVORA_POLICY_FILE).
 std::string file_path();

@@ -109,6 +109,20 @@ bool AgentContext::begin() {
                                bool /*view_only*/) {
         decide(key, pubkey_hex, ip_port);
     });
+    // A viewer that got in with the access password skips it next time, as
+    // with the GUI host's "Remember password devices" (on by default there
+    // too).  An administrator can turn it off with RememberPasswordDevices=0.
+    gate_->set_password_login_callback([this](uint64_t, const std::string&,
+                                              const std::string& pubkey_hex,
+                                              const std::string& ip_port,
+                                              const std::string& device_name) {
+        if (pubkey_hex.empty()) return;
+        if (!policy::get_bool(policy::kRememberPasswordDevices, true)) return;
+        if (remember_peer(pubkey_hex, psk_stamp_))
+            log::info(TAG, "Remembered %s (%.16s…) from %s; no password next time",
+                      device_name.empty() ? "viewer" : device_name.c_str(),
+                      pubkey_hex.c_str(), ip_port.c_str());
+    });
     return true;
 }
 
@@ -116,11 +130,15 @@ void AgentContext::decide(uint64_t key, const std::string& pubkey_hex,
                           const std::string& ip_port) {
     // Re-read every time: an admin editing the file takes effect on the next
     // connection, and a removed key is out at once.
-    const auto trusted = load_trusted_peers();
-    if (trusted.count(pubkey_hex)) {
+    const bool trusted = load_trusted_peers().count(pubkey_hex) != 0;
+    const bool remembered = !trusted
+        && policy::get_bool(policy::kRememberPasswordDevices, true)
+        && load_remembered_peers(psk_stamp_).count(pubkey_hex) != 0;
+    if (trusted || remembered) {
         gate_->set_grant(key, host::CapabilityGrant{true, true, true, false});
         gate_->set_state(key, host::ApprovalState::Approved);
-        log::info(TAG, "Trusted viewer %.16s… from %s let in", pubkey_hex.c_str(), ip_port.c_str());
+        log::info(TAG, "%s viewer %.16s… from %s let in",
+                  trusted ? "Trusted" : "Remembered", pubkey_hex.c_str(), ip_port.c_str());
     } else {
         // Nobody is guaranteed to be at the machine to approve, so an unknown
         // viewer is refused outright -- told to bring the access password
@@ -189,6 +207,8 @@ void AgentContext::apply(HostLoopConfig& cfg) {
             if (stamp != psk_stamp_) {
                 psk_stamp_ = stamp;
                 psk_reload_.store(true);
+                // Devices remembered under the old password must ask again.
+                forget_remembered_peers();
                 publish_access_password_state(stamp != 0);
                 log::info(TAG, "access_psk changed; reloading the access password");
             }

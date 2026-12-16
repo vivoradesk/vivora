@@ -902,7 +902,8 @@ Window {
                         help: App.machineService
                               ? "Anyone with this password can connect and control this "
                                 + "computer without anyone accepting, even on the sign-in "
-                                + "screen. Changing it needs administrator rights."
+                                + "screen. A device that used it once is remembered until "
+                                + "the password changes. Changing it needs administrator rights."
                               : "Anyone with this password can connect and control this "
                                 + "computer without you accepting. Leave it off unless "
                                 + "you need to reach this machine when nobody is at it."

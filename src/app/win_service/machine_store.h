@@ -5,6 +5,7 @@
 
 #ifdef VIVORA_WINDOWS
 
+#include <cstdint>
 #include <string>
 #include <unordered_set>
 
@@ -40,6 +41,17 @@ bool is_admin_owned(const std::string& path);
 // trusted_peers.txt; an empty set when the file is missing or fails the
 // ownership check.
 std::unordered_set<std::string> load_trusted_peers();
+
+// Viewers that got in with the access password, remembered so they skip it
+// next time (the GUI's "Remember password devices", for the service).  Kept in
+// remembered_peers.txt, apart from trusted_peers.txt, which stays the
+// administrator's own.  The file records which password it belongs to
+// (|password_stamp|, the access_psk file's write time): a list made under
+// another password reads as empty, so changing the password makes every
+// device ask again, even if the change happened while the service was down.
+std::unordered_set<std::string> load_remembered_peers(uint64_t password_stamp);
+bool remember_peer(const std::string& pubkey_hex, uint64_t password_stamp);
+void forget_remembered_peers();
 
 } // namespace vivora::win
 
