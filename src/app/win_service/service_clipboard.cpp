@@ -4,6 +4,7 @@
 #ifdef VIVORA_WINDOWS
 
 #include "app/win_service/service_clipboard.h"
+#include "app/win_service/user_session.h"
 #include "common/utils/log.h"
 
 #include <windows.h>
@@ -89,6 +90,9 @@ ServiceClipboard::~ServiceClipboard() {
 }
 
 void ServiceClipboard::start() {
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    session_ = session;
     thread_ = std::thread([this] { run(); });
 }
 
@@ -143,6 +147,7 @@ void ServiceClipboard::on_local_change() {
     if (!allowed_.load() || !viewers_ || viewers_->load() <= 0) return;
     HWND hwnd = static_cast<HWND>(hwnd_);
     if (GetClipboardOwner() == hwnd) return;   // our own write of a viewer's text
+    if (locked_now()) return;
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;   // text only, as the GUI
     // Password managers mark what they copy as not for clipboard monitors.
     static const UINT exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
@@ -175,12 +180,21 @@ void ServiceClipboard::on_tick() {
         }
         return;
     }
+    if (locked_now()) return;
     if (msg.mime.rfind("text/plain", 0) != 0 || msg.data.empty()) return;
     const std::string text(reinterpret_cast<const char*>(msg.data.data()), msg.data.size());
     if (!guard_.should_apply(text)) return;
     if (!write_text(lf_to_crlf(text))) return;
     guard_.applied(text);
     log::info(TAG, "Applied a viewer's clipboard (%zu bytes)", text.size());
+}
+
+bool ServiceClipboard::locked_now() {
+    const bool locked = session_locked(session_);
+    if (locked && !warned_locked_)
+        log::info(TAG, "Clipboard not shared with viewers: the session is locked");
+    warned_locked_ = locked;
+    return locked;
 }
 
 bool ServiceClipboard::read_text(std::string& out) {

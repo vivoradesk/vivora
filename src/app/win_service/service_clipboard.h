@@ -34,6 +34,10 @@ namespace vivora::win {
 //
 // Local copies are read only while viewers are attached and sharing is
 // allowed (see set_allowed); viewers' text is dropped while it is not.
+// The session's lock state is asked at the moment text would cross: the
+// lock screen's curtain sits on "Default", so the agent's desktop check
+// alone misses the first seconds of a lock.  Asking here, not in the
+// agent's 100 ms poll, keeps that query (up to ~2 ms) off the host loop.
 class ServiceClipboard {
 public:
     ServiceClipboard(std::shared_ptr<ClipboardBridge> bridge, const std::atomic<int>* viewers);
@@ -53,6 +57,7 @@ private:
     void run();
     void on_local_change();
     void on_tick();
+    bool locked_now();
     bool read_text(std::string& out);
     bool write_text(const std::string& utf8);
 
@@ -64,6 +69,8 @@ private:
     void*                            hwnd_ = nullptr;   // clipboard thread only
     ClipboardEchoGuard               guard_;            // clipboard thread only
     bool                             warned_drop_ = false;
+    bool                             warned_locked_ = false;   // clipboard thread only
+    unsigned long                    session_ = 0;             // set before the thread starts
     std::atomic<bool>                reset_warning_{false};
 };
 
