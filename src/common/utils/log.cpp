@@ -13,6 +13,9 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
+#if defined(VIVORA_IOS)
+#include <os/log.h>
+#endif
 
 namespace vivora::log {
 
@@ -207,6 +210,21 @@ static void log_impl(Level level, const char* tag, const char* fmt, va_list args
         va_copy(copy, args);
         __android_log_vprint(prio, t, fmt, copy);
         va_end(copy);
+    }
+#elif defined(VIVORA_IOS)
+    // An iOS app's stderr goes nowhere either; the unified log is what
+    // Console.app and a device syslog show.
+    {
+        const os_log_type_t type = level == Level::Error ? OS_LOG_TYPE_ERROR
+                                 : level == Level::Debug ? OS_LOG_TYPE_DEBUG
+                                                         : OS_LOG_TYPE_DEFAULT;
+        char msg[1024];
+        va_list copy;
+        va_copy(copy, args);
+        std::vsnprintf(msg, sizeof(msg), fmt, copy);
+        va_end(copy);
+        os_log_with_type(OS_LOG_DEFAULT, type, "[%{public}s][%{public}s] %{public}s",
+                         level_str(level), tag, msg);
     }
 #endif
     std::lock_guard<std::mutex> lk(g_mu);

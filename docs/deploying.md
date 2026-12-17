@@ -113,6 +113,13 @@ under Settings → Security → "Your key fingerprint" on the viewer. Copy the
 full key from the viewer's log or from the host's log (`agent.log`) after a
 refused attempt.
 
+A viewer that connects with the access password is remembered in
+`%ProgramData%\Vivora\remembered_peers.txt` and skips the password from then
+on. Changing the password clears that list, so every device has to enter the
+new one. To make one device ask again, delete its line; to turn remembering
+off, set the `RememberPasswordDevices` policy to `0`. The service never writes
+to `trusted_peers.txt`.
+
 ## Policy without the MSI
 
 The MSI properties above end up as ordinary policy values, which you can also
@@ -126,6 +133,7 @@ set yourself through Group Policy Preferences, a script, or a file:
 | `UpdateCheck` | REG_DWORD or REG_SZ | `UPDATECHECK` |
 | `CrashReports` | REG_DWORD or REG_SZ | `CRASHREPORTS` |
 | `CrashReportsDsn` | REG_SZ | see [crash-reports.md](crash-reports.md) |
+| `RememberPasswordDevices` | REG_DWORD or REG_SZ | `0` = the service never remembers password devices (default `1`) |
 
 The same keys can go in `%ProgramData%\Vivora\policy.ini` (on macOS
 `/Library/Application Support/Vivora/policy.ini`, on Linux
