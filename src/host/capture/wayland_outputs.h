@@ -21,6 +21,7 @@ struct WaylandOutput {
     int32_t     width = 0, height = 0; // logical size (post-scale)
     std::string name;                  // connector name, e.g. "DP-1" (may be empty)
     bool        primary = false;       // first/origin output — best-effort
+    int32_t     refresh_mhz = 0;       // current mode's refresh rate, 0 if unknown
 };
 
 // Connect to the Wayland display named by $WAYLAND_DISPLAY, round-trip the
