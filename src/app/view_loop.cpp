@@ -350,6 +350,7 @@ void ViewLoopState::send_user_input(const protocol::InputEvent& ev) {
                 protocol::InputEvent t;
                 t.type = protocol::InputEventType::Text;
                 t.text = piece;
+                t.text_lang = ev.text_lang;   // VIV-202: picks the Linux host's layout
                 session_.send_input(t);
             }
         } else {

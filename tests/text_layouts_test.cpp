@@ -80,6 +80,33 @@ void test_indicator() {
     CHECK(!looks_like_layout_labels({"", "en"}, 2));
 }
 
+void test_language() {
+    CHECK(xkb_layout_for_language("ru-RU") == "ru");
+    CHECK(xkb_layout_for_language("ru") == "ru");
+    CHECK(xkb_layout_for_language("uk-UA") == "ua");
+    CHECK(xkb_layout_for_language("uk") == "ua");
+    CHECK(xkb_layout_for_language("en-US") == "us");
+    CHECK(xkb_layout_for_language("en") == "us");
+    CHECK(xkb_layout_for_language("en-GB") == "gb");
+    CHECK(xkb_layout_for_language("en_GB") == "gb");          // Android's old form
+    CHECK(xkb_layout_for_language("de-DE") == "de");
+    CHECK(xkb_layout_for_language("sr-Latn-RS") == "rs");     // script skipped
+    CHECK(xkb_layout_for_language("pt-BR") == "br");
+    CHECK(xkb_layout_for_language("").empty());
+    CHECK(xkb_layout_for_language("x").empty());
+    CHECK(xkb_layout_for_language("emoji").empty());
+
+    const auto src = parse_input_sources("[('xkb', 'us'), ('xkb', 'ua'), ('xkb', 'ru')]");
+    CHECK(source_for_language(src, "ru-RU") == 2);   // not ua, which comes first
+    CHECK(source_for_language(src, "uk-UA") == 1);
+    CHECK(source_for_language(src, "en-US") == 0);
+    CHECK(source_for_language(src, "en-GB") == 0);   // us stands in for gb
+    CHECK(source_for_language(src, "de-DE") == -1);
+    CHECK(source_for_language(src, "") == -1);
+    const auto gb = parse_input_sources("[('xkb', 'gb'), ('xkb', 'ru')]");
+    CHECK(source_for_language(gb, "en-US") == 0);    // and gb for us
+}
+
 }  // namespace
 
 int main() {
@@ -88,5 +115,6 @@ int main() {
     test_accelerator();
     test_utf8();
     test_indicator();
+    test_language();
     return check_report("text_layouts_test");
 }

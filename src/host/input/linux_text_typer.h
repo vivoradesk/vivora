@@ -51,8 +51,10 @@ public:
     LinuxTextTyper(const LinuxTextTyper&) = delete;
     LinuxTextTyper& operator=(const LinuxTextTyper&) = delete;
 
-    // Queues text to type.  Returns at once.
-    void type(const std::string& utf8);
+    // Queues text to type.  Returns at once.  `lang` is the viewer's keyboard
+    // language (BCP 47, may be empty): its layout is used for letters that
+    // several of the host's layouts have.
+    void type(const std::string& utf8, const std::string& lang = {});
 
     // A key event from the viewer: pressed now when nothing is being typed,
     // otherwise queued behind the text so the order is kept.
@@ -62,6 +64,7 @@ private:
     struct Item {
         bool is_text = false;
         std::string text;
+        std::string lang;
         uint16_t key = 0;
         bool down = false;
     };
@@ -71,10 +74,11 @@ private:
     };
 
     void run();
-    void type_now(const std::string& utf8);
+    void type_now(const std::string& utf8, const std::string& lang);
     void refresh_layouts();
     int active_index();
-    std::vector<int> layouts_for(const std::vector<char32_t>& chars, size_t from, int cur) const;
+    std::vector<int> layouts_for(const std::vector<char32_t>& chars, size_t from, int cur,
+                                 int preferred) const;
     bool switch_to(int target, int* cur);
     void restore_layout();
     void stroke(const XkbTextMap::Stroke& s, const XkbTextMap& map);

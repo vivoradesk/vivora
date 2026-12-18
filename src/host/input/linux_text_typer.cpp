@@ -25,8 +25,12 @@ using std::chrono::milliseconds;
 
 // GNOME settings are re-read at most this often, and only while text comes.
 constexpr auto LAYOUTS_TTL = std::chrono::seconds(2);
-// A layout switched for text is switched back after this much quiet.
-constexpr auto RESTORE_AFTER = milliseconds(1500);
+// A layout switched for text is switched back after this much quiet.  A
+// phone sends a letter at a time; a short wait put the layout back between
+// words and flashed GNOME's switcher on every one.  Long enough to cover
+// someone thinking about the next sentence; the host's own user, if they
+// type meanwhile, switches back themselves (restore_layout leaves that be).
+constexpr auto RESTORE_AFTER = std::chrono::seconds(30);
 // Gap between the keys of the switch shortcut.  GNOME reads the modifier
 // state when the shortcut fires; back-to-back events are fine, this only
 // keeps the shortcut from looking like a burst.
@@ -78,13 +82,14 @@ LinuxTextTyper::~LinuxTextTyper() {
     if (thread_.joinable()) thread_.join();
 }
 
-void LinuxTextTyper::type(const std::string& utf8) {
+void LinuxTextTyper::type(const std::string& utf8, const std::string& lang) {
     if (utf8.empty()) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
         Item it;
         it.is_text = true;
         it.text = utf8;
+        it.lang = lang;
         queue_.push_back(std::move(it));
     }
     cv_.notify_one();
@@ -131,7 +136,7 @@ void LinuxTextTyper::run() {
         busy_ = true;
         lk.unlock();
         if (it.is_text) {
-            type_now(it.text);
+            type_now(it.text, it.lang);
             last_text_ = Clock::now();
         } else {
             emit_(it.key, it.down);
@@ -207,12 +212,23 @@ int LinuxTextTyper::active_index() {
     return idx;
 }
 
-void LinuxTextTyper::type_now(const std::string& utf8) {
+void LinuxTextTyper::type_now(const std::string& utf8, const std::string& lang) {
     refresh_layouts();
     int cur = active_index();
     const bool known = cur >= 0;
     if (!known) cur = 0;
     const int original = cur;
+    // The phone keyboard's layout, when the host has it: "привет" fits a
+    // Ukrainian layout as well as a Russian one, and a phone sends a letter
+    // at a time, so the characters alone can't tell which was meant.
+    int preferred = -1;
+    if (!lang.empty()) {
+        std::vector<InputSourceId> ids;
+        ids.reserve(sources_.size());
+        for (const auto& s : sources_) ids.push_back(s.id);
+        preferred = source_for_language(ids, lang);
+        if (preferred >= 0 && !sources_[preferred].map) preferred = -1;
+    }
 
     const auto chars = utf8_to_utf32(utf8);
     int skipped = 0;
@@ -226,9 +242,16 @@ void LinuxTextTyper::type_now(const std::string& utf8) {
 
         const XkbTextMap* map = sources_[cur].map.get();
         const XkbTextMap::Stroke* s = map ? map->find(ch) : nullptr;
+        // A letter the phone's own layout has goes there even when the
+        // current layout has it too.  Spaces, digits and punctuation type
+        // fine on any layout that has them, and are no reason to switch.
+        const bool letter = (ch >= U'a' && ch <= U'z') || (ch >= U'A' && ch <= U'Z') || ch > 0x7F;
+        if (s && known && letter && preferred >= 0 && preferred != cur
+            && sources_[preferred].map->find(ch))
+            s = nullptr;
         if (!s && known) {
             // Another layout has it: switch there, the way the user would.
-            for (int j : layouts_for(chars, i, cur)) {
+            for (int j : layouts_for(chars, i, cur, preferred)) {
                 const bool ok = switch_to(j, &cur);
                 if (cur < 0) return;   // lost track of the layout: typing on would be guesswork
                 // Remember what to put back, even after a miss that left the
@@ -247,6 +270,12 @@ void LinuxTextTyper::type_now(const std::string& utf8) {
             }
         }
         if (!s) {
+            // Passed over for the phone's layout, which could not be reached:
+            // the layout we are on still types it.
+            map = sources_[cur].map.get();
+            s = map ? map->find(ch) : nullptr;
+        }
+        if (!s) {
             ++skipped;
             continue;
         }
@@ -259,12 +288,14 @@ void LinuxTextTyper::type_now(const std::string& utf8) {
 }
 
 std::vector<int> LinuxTextTyper::layouts_for(const std::vector<char32_t>& chars, size_t from,
-                                             int cur) const {
+                                             int cur, int preferred) const {
     // Rank the layouts that have chars[from] by how much of the text after it
     // they can type without another switch: Russian words should not go to the
     // Ukrainian layout just because "привет" happens to fit, only to switch
     // again at the first "ы".  On a tie, the layout the user had wins, since
-    // that saves the switch back.
+    // that saves the switch back.  The phone keyboard's layout (`preferred`)
+    // goes first whenever it has the character: the run only guesses at
+    // what the person is typing, the keyboard knows.
     struct Cand { int idx; size_t run; };
     std::vector<Cand> cands;
     for (size_t j = 0; j < sources_.size(); ++j) {
@@ -280,7 +311,8 @@ std::vector<int> LinuxTextTyper::layouts_for(const std::vector<char32_t>& chars,
         cands.push_back({static_cast<int>(j), run});
     }
     const int home = restore_to_;
-    std::stable_sort(cands.begin(), cands.end(), [home](const Cand& a, const Cand& b) {
+    std::stable_sort(cands.begin(), cands.end(), [home, preferred](const Cand& a, const Cand& b) {
+        if ((a.idx == preferred) != (b.idx == preferred)) return a.idx == preferred;
         if (a.run != b.run) return a.run > b.run;
         return a.idx == home && b.idx != home;
     });

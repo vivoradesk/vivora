@@ -121,6 +121,59 @@ std::vector<char32_t> utf8_to_utf32(const std::string& s) {
     return out;
 }
 
+std::string xkb_layout_for_language(const std::string& tag) {
+    // Primary language and region subtags, lower-cased: "pt-BR" -> pt, br.
+    std::string lang, region;
+    size_t i = 0;
+    for (; i < tag.size() && tag[i] != '-' && tag[i] != '_'; ++i) {
+        char c = tag[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c < 'a' || c > 'z') return {};
+        lang += c;
+    }
+    if (lang.size() < 2 || lang.size() > 3) return {};
+    // The region, when it is the next subtag (skipping a script like "Latn").
+    while (i < tag.size()) {
+        ++i;
+        std::string sub;
+        for (; i < tag.size() && tag[i] != '-' && tag[i] != '_'; ++i) {
+            char c = tag[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            sub += c;
+        }
+        if (sub.size() == 2) { region = sub; break; }
+        if (sub.size() != 4) break;   // not a script: no region to find
+    }
+    if (lang == "en") return region == "gb" ? "gb" : "us";
+    if (lang == "pt") return region == "br" ? "br" : "pt";
+    struct Pair { const char* lang; const char* layout; };
+    static const Pair kDiffer[] = {
+        {"uk", "ua"}, {"be", "by"}, {"kk", "kz"}, {"cs", "cz"}, {"da", "dk"},
+        {"el", "gr"}, {"et", "ee"}, {"ja", "jp"}, {"ko", "kr"}, {"sv", "se"},
+        {"sl", "si"}, {"sr", "rs"}, {"he", "il"}, {"hy", "am"}, {"ka", "ge"},
+        {"vi", "vn"}, {"zh", "cn"}, {"sq", "al"}, {"nb", "no"}, {"nn", "no"},
+        {"fa", "ir"}, {"ar", "ara"}, {"bs", "ba"}, {"ky", "kg"}, {"tg", "tj"},
+        {"hi", "in"}, {"ur", "pk"}, {"ga", "ie"}, {"ms", "my"}, {"km", "kh"},
+        {"lo", "la"}, {"bn", "bd"}, {"ne", "np"}, {"si", "lk"},
+    };
+    for (const auto& p : kDiffer)
+        if (lang == p.lang) return p.layout;
+    return lang;   // ru, de, fr, it, es, pl, tr, lt, lv, hu, ro, fi, ...
+}
+
+int source_for_language(const std::vector<InputSourceId>& sources, const std::string& tag) {
+    const std::string want = xkb_layout_for_language(tag);
+    if (want.empty()) return -1;
+    for (size_t i = 0; i < sources.size(); ++i)
+        if (sources[i].type == "xkb" && sources[i].layout == want) return static_cast<int>(i);
+    if (want == "us" || want == "gb") {
+        const std::string other = want == "us" ? "gb" : "us";
+        for (size_t i = 0; i < sources.size(); ++i)
+            if (sources[i].type == "xkb" && sources[i].layout == other) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 int showing_index(const std::vector<bool>& showing) {
     int found = -1;
     for (size_t i = 0; i < showing.size(); ++i) {

@@ -46,6 +46,17 @@ bool parse_accelerator(const std::string& text, Accelerator* out);
 // UTF-8 to code points.  Malformed bytes are skipped, never guessed at.
 std::vector<char32_t> utf8_to_utf32(const std::string& utf8);
 
+// The xkb layout a keyboard language types with, from a BCP 47 tag:
+// "ru-RU" -> "ru", "uk" -> "ua", "en-GB" -> "gb", "en" -> "us".  Most xkb
+// layouts are named after a country, most tags start with a language; the
+// table covers where the two differ.  Empty for an empty or odd tag.
+std::string xkb_layout_for_language(const std::string& bcp47);
+
+// Index in `sources` of the layout for the keyboard language `bcp47`, or -1.
+// For English, a "us" source stands in for a missing "gb" and the other way
+// round: either types English.
+int source_for_language(const std::vector<InputSourceId>& sources, const std::string& bcp47);
+
 // Index of the one layout the GNOME panel indicator is showing, given whether
 // each of its labels is showing.  -1 unless exactly one is.
 int showing_index(const std::vector<bool>& showing);

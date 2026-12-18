@@ -347,7 +347,7 @@ public:
         case protocol::InputEventType::Text:
             // uinput has keys, not characters: the typer finds the keys on
             // the host's layouts.
-            if (typer_) typer_->type(event.text);
+            if (typer_) typer_->type(event.text, event.text_lang);
             break;
         }
     }
