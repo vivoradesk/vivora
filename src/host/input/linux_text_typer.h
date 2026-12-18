@@ -107,6 +107,14 @@ private:
     // A layout this class switched to, to switch back from when idle.
     int restore_to_ = -1;
     int switched_to_ = -1;
+    // The layout the text itself last proved: one a letter had to switch to
+    // because neither the viewer's keyboard layout nor this one had it
+    // ("і" while the hint says Russian).  It keeps the text there until a
+    // letter it lacks comes, so a hint never flips Ukrainian words back to
+    // Russian letter by letter.  Forgotten with the hint, after a pause
+    // (EVIDENCE_PAUSE) or when idle.
+    int evidence_ = -1;
+    std::string lang_;   // the viewer's keyboard language last seen
     std::chrono::steady_clock::time_point last_text_{};
     // Modifiers held across a run of strokes that need the same ones.
     bool held_shift_ = false, held_level3_ = false;

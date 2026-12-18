@@ -31,6 +31,11 @@ constexpr auto LAYOUTS_TTL = std::chrono::seconds(2);
 // someone thinking about the next sentence; the host's own user, if they
 // type meanwhile, switches back themselves (restore_layout leaves that be).
 constexpr auto RESTORE_AFTER = std::chrono::seconds(30);
+// What the letters proved about the language is forgotten after this much
+// quiet: switching keyboards on a phone takes a moment, and an Android
+// keyboard (Gboard) never says it did.  The next ambiguous letters then go
+// back to the keyboard's language, and the next "і" or "ы" corrects it.
+constexpr auto EVIDENCE_PAUSE = milliseconds(2000);
 // Gap between the keys of the switch shortcut.  GNOME reads the modifier
 // state when the shortcut fires; back-to-back events are fine, this only
 // keeps the shortcut from looking like a burst.
@@ -229,6 +234,22 @@ void LinuxTextTyper::type_now(const std::string& utf8, const std::string& lang) 
         preferred = source_for_language(ids, lang);
         if (preferred >= 0 && !sources_[preferred].map) preferred = -1;
     }
+    if (lang != lang_) {
+        lang_ = lang;
+        evidence_ = -1;   // a new keyboard: what the old one proved is moot
+        if (lang.empty())
+            log::info(TAG, "text input: the viewer sends no keyboard language");
+        else
+            log::info(TAG, "text input: viewer keyboard language '%s' -> %s", lang.c_str(),
+                      preferred >= 0 ? sources_[preferred].id.id.c_str() : "(no such layout here)");
+    }
+    if (evidence_ >= static_cast<int>(sources_.size()) || (evidence_ >= 0 && !sources_[evidence_].map))
+        evidence_ = -1;   // the layouts changed under us
+    if (evidence_ >= 0 && Clock::now() - last_text_ >= EVIDENCE_PAUSE)
+        evidence_ = -1;   // a pause: maybe another keyboard now
+    auto has = [this](int idx, char32_t ch) {
+        return idx >= 0 && sources_[idx].map && sources_[idx].map->find(ch);
+    };
 
     const auto chars = utf8_to_utf32(utf8);
     int skipped = 0;
@@ -246,12 +267,18 @@ void LinuxTextTyper::type_now(const std::string& utf8, const std::string& lang) 
         // current layout has it too.  Spaces, digits and punctuation type
         // fine on any layout that has them, and are no reason to switch.
         const bool letter = (ch >= U'a' && ch <= U'z') || (ch >= U'A' && ch <= U'Z') || ch > 0x7F;
-        if (s && known && letter && preferred >= 0 && preferred != cur
-            && sources_[preferred].map->find(ch))
-            s = nullptr;
+        // Where this letter should go: the layout the text has proved, else
+        // the keyboard's, when they have it.  -1: wherever it fits.
+        int want = -1;
+        if (letter && known) {
+            if (has(evidence_, ch)) want = evidence_;
+            else if (has(preferred, ch)) want = preferred;
+        }
+        if (s && want >= 0 && want != cur) s = nullptr;
         if (!s && known) {
+            const bool forced = want < 0;   // neither the proof nor the hint has it
             // Another layout has it: switch there, the way the user would.
-            for (int j : layouts_for(chars, i, cur, preferred)) {
+            for (int j : layouts_for(chars, i, cur, want >= 0 ? want : preferred)) {
                 const bool ok = switch_to(j, &cur);
                 if (cur < 0) return;   // lost track of the layout: typing on would be guesswork
                 // Remember what to put back, even after a miss that left the
@@ -265,6 +292,10 @@ void LinuxTextTyper::type_now(const std::string& utf8, const std::string& lang) 
                 if (ok) {
                     map = sources_[cur].map.get();
                     s = map->find(ch);
+                    if (letter) {
+                        if (cur == preferred) evidence_ = -1;      // the hint was right after all
+                        else if (forced) evidence_ = cur;          // the text says otherwise
+                    }
                     break;
                 }
             }
@@ -389,6 +420,7 @@ bool LinuxTextTyper::switch_to(int target, int* cur) {
 }
 
 void LinuxTextTyper::restore_layout() {
+    evidence_ = -1;   // after a long pause the next words may be another language
     const int target = restore_to_;
     const int ours = switched_to_;
     restore_to_ = switched_to_ = -1;
