@@ -64,18 +64,16 @@ WakePlatformReport parse(const QByteArray& output, int exitCode) {
         const QString& wol = f[3];
         WakeCheckItem i;
         i.title = dev;
-        const QString cmd = QStringLiteral("sudo ethtool -s %1 wol g").arg(dev);
-        const QString keep = QStringLiteral(" To keep it after a reboot with NetworkManager: "
-                                            "nmcli connection modify <wired connection> "
-                                            "802-3-ethernet.wake-on-lan magic");
+        const QString cmd = QStringLiteral("\nTurn it on:  sudo ethtool -s %1 wol g").arg(dev);
+        const QString keep = QStringLiteral("\nKeep it after a reboot (NetworkManager):  nmcli connection "
+                                            "modify <wired connection> 802-3-ethernet.wake-on-lan magic");
         if (wol == QLatin1String("-")) {
             i.state = WakeCheckItem::Warn;
-            i.detail = QStringLiteral("Can't tell whether it wakes on a magic packet: install ethtool to "
-                                      "check. To turn it on: %1.").arg(cmd) + keep;
+            i.detail = QStringLiteral("Can't tell whether it wakes on a magic packet: install ethtool "
+                                      "to check.") + cmd + keep;
         } else if (!wol.contains('g')) {
             i.state = WakeCheckItem::Bad;
-            i.detail = QStringLiteral("Doesn't wake on a magic packet (Wake-on: %1). Turn it on: %2.")
-                           .arg(wol, cmd) + keep;
+            i.detail = QStringLiteral("Doesn't wake on a magic packet (Wake-on: %1).").arg(wol) + cmd + keep;
         } else if (wakeup == QLatin1String("disabled")) {
             i.state = WakeCheckItem::Warn;
             i.detail = QStringLiteral("Wakes on a magic packet, but the system doesn't let the card wake "

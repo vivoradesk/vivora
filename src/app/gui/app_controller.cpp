@@ -1944,6 +1944,10 @@ void AppController::wireDeviceMesh() {
         if (cloud_.hasToken()) {
             cloud_.heartbeat(settings_->clientId(), myPeerCode_);
             reportWakeInfo(/*force=*/false);   // VIV-153: only if it changed
+            // The server pushes offline->online but never online->offline,
+            // so without this a device that went to sleep stayed "Online
+            // now" here, and could not be woken from the list (VIV-208).
+            refreshDevices();
         }
     });
 

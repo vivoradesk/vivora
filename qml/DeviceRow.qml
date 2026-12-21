@@ -295,7 +295,8 @@ Item {
 
                     // Offline tag
                     Label {
-                        visible: !root.online && !root.current
+                        // Next to "Wake & connect" the tag only crowds the row.
+                        visible: !root.online && !root.current && (!root.wakeable || root.waking)
                         text: root.waking ? "WAKING…" : "OFFLINE"
                         color: root.pal.inkFaint
                         font.family: root.pal.mono
