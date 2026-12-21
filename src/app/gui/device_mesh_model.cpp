@@ -37,6 +37,7 @@ QVariant DeviceMeshModel::data(const QModelIndex& index, int role) const {
         case WakeableRole: return d.wakeable;
         case WakeHintRole: return wakeHint(d);
         case WakingRole:   return waking_.contains(d.devId);
+        case RelayOnlyRole: return d.peerCode.isEmpty() && d.pubkey.isEmpty();
         default:           return {};
     }
 }
@@ -56,6 +57,7 @@ QHash<int, QByteArray> DeviceMeshModel::roleNames() const {
         {WakeableRole, "wakeable"},
         {WakeHintRole, "wakeHint"},
         {WakingRole,   "waking"},
+        {RelayOnlyRole, "relayOnly"},
     };
 }
 
@@ -76,6 +78,7 @@ QVariantMap DeviceMeshModel::get(int row) const {
     m["wakeable"] = d.wakeable;
     m["wakeHint"] = wakeHint(d);
     m["waking"]   = waking_.contains(d.devId);
+    m["relayOnly"] = d.peerCode.isEmpty() && d.pubkey.isEmpty();
     return m;
 }
 

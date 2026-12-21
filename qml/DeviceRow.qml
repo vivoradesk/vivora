@@ -30,6 +30,7 @@ Item {
     property bool   wakeable: false   // VIV-153
     property string wakeHint: ""      // VIV-208: whether/how it can be woken now
     property bool   waking: false     // VIV-204: a wake is in progress
+    property bool   relayOnly: false  // VIV-203: headless wake relay, nothing to connect to
 
     signal connectRequested(string devId, string devName)
     signal renameCommitted(string devId, string newName)
@@ -208,7 +209,7 @@ Item {
                     // Meta line
                     Label {
                         Layout.fillWidth: true
-                        text: root.osLabel(root.os) + "  ·  "
+                        text: (root.relayOnly ? "Wakes your computers on its network" : root.osLabel(root.os)) + "  ·  "
                               + (root.current ? "This device"
                                  : root.online ? "Online now"
                                  : "Last seen " + root.seen)
@@ -226,7 +227,7 @@ Item {
 
                     // Connect button (online, non-current)
                     Rectangle {
-                        visible: root.online && !root.current && !root.editing
+                        visible: root.online && !root.current && !root.editing && !root.relayOnly
                         Layout.preferredHeight: 28
                         Layout.preferredWidth: connRow.implicitWidth + 22
                         radius: 7

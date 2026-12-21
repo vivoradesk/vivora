@@ -304,6 +304,7 @@ ColumnLayout {
             wakeable: !!model.wakeable
             wakeHint: model.wakeHint || ""
             waking: !!model.waking
+            relayOnly: !!model.relayOnly
 
             onConnectRequested: (id, name) => block.connectRequested(model.peerCode, model.pubkey, name)
             onRenameCommitted:  (id, name) => block.mock.renameMain(id, name)

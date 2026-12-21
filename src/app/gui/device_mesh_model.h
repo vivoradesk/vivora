@@ -47,6 +47,7 @@ public:
         WakeableRole,   // VIV-153: has reported how to wake it
         WakeHintRole,   // VIV-208: whether and how it can be woken right now
         WakingRole,     // VIV-204: a wake is in progress
+        RelayOnlyRole,  // VIV-203: a headless wake relay, nothing to connect to
     };
 
     // What a wake of one device needs (VIV-206).  Empty macs: unknown device.
