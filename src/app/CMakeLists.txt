@@ -149,6 +149,7 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         gui/address_book.cpp
         gui/cloud_client.cpp
         gui/wake_on_lan.cpp
+        gui/wake_readiness.cpp
         gui/device_mesh_model.cpp
         gui/update_checker.cpp
         gui/announcements_client.cpp
@@ -174,6 +175,13 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         target_sources(vivora PRIVATE gui/autostart_win.cpp)
     elseif(UNIX AND NOT APPLE)
         target_sources(vivora PRIVATE gui/autostart_linux.cpp)
+    endif()
+    # Wake-on-LAN readiness check (VIV-207): PowerShell on Windows, ethtool /
+    # pmset elsewhere.
+    if(WIN32)
+        target_sources(vivora PRIVATE gui/wake_readiness_win.cpp)
+    else()
+        target_sources(vivora PRIVATE gui/wake_readiness_posix.cpp)
     endif()
     if(APPLE)
         # Raising an LSUIElement app that something else launched.

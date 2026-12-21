@@ -4,6 +4,8 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QSet>
+#include <QStringList>
 #include <QJsonArray>
 #include <QVariantMap>
 #include <QVector>
@@ -43,7 +45,28 @@ public:
         HostRole,
         PubkeyRole,
         WakeableRole,   // VIV-153: has reported how to wake it
+        WakeHintRole,   // VIV-208: whether and how it can be woken right now
+        WakingRole,     // VIV-204: a wake is in progress
     };
+
+    // What a wake of one device needs (VIV-206).  Empty macs: unknown device.
+    struct WakeTarget {
+        QString     name;
+        QStringList macs;
+        QStringList broadcasts;
+        bool        relayOnline = false;
+        bool        online = false;
+    };
+    WakeTarget wakeTarget(const QString& deviceId) const;
+
+    // This machine's LAN broadcasts: a device on one of them is woken
+    // directly, without the cloud.
+    void setLocalBroadcasts(const QStringList& broadcasts);
+    // Broadcasts of `deviceId` this machine is on (empty: not local).
+    QStringList sharedNetworks(const QString& deviceId) const;
+    void setWaking(const QString& deviceId, bool waking);
+    // This install's own row: could another device relay a wake to it now?
+    bool currentRelayOnline() const;
 
     explicit DeviceMeshModel(QObject* parent = nullptr);
 
@@ -95,6 +118,9 @@ private:
         QString peerCode;
         bool    online  = false;
         bool    wakeable = false;   // VIV-153
+        QStringList wakeMacs;        // VIV-206
+        QStringList wakeBroadcasts;
+        bool    relayOnline = false; // VIV-208
         bool    current = false;
         bool    warned  = false;   // key_changed
         QString seen;              // pre-humanised for display
@@ -103,8 +129,13 @@ private:
     static QString humanizeSeen(const QJsonValue& lastSeen);
     int indexOfId(const QString& deviceId) const;
 
+    QString wakeHint(const Device& d) const;
+    QStringList shared(const Device& d) const;
+
     QVector<Device> devices_;
     CloudClient*    cloud_ = nullptr;
+    QStringList     localBroadcasts_;
+    QSet<QString>   waking_;
 };
 
 } // namespace vivora::gui

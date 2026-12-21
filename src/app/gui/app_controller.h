@@ -15,6 +15,7 @@
 #include "app/gui/settings.h"
 #include "app/gui/crash_reporting.h"
 #include "app/gui/update_checker.h"
+#include "app/gui/wake_readiness.h"
 #include "host/session/host_approval_gate.h"
 
 #include <QHash>
@@ -117,6 +118,8 @@ class AppController : public QObject {
     // surface ("pro" when Pro-licensed, else "free"); meshRefreshing drives the
     // cached/UPDATING… state while a /devices/me fetch is in flight.
     Q_PROPERTY(vivora::gui::DeviceMeshModel* myDevices READ myDevices CONSTANT)
+    // VIV-207: Settings → Wake-on-LAN.
+    Q_PROPERTY(vivora::gui::WakeReadiness* wakeReadiness READ wakeReadiness CONSTANT)
     Q_PROPERTY(QString deviceMeshTier  READ deviceMeshTier  NOTIFY meshChanged)
     Q_PROPERTY(bool    meshRefreshing  READ meshRefreshing  NOTIFY meshRefreshingChanged)
     // VIV-69 update check: a build newer than VIVORA_VERSION is published.
@@ -176,6 +179,7 @@ public:
     bool    accountSessionExpired() const { return sessionExpired_; }
 
     DeviceMeshModel* myDevices() const { return myDevices_.get(); }
+    WakeReadiness* wakeReadiness() const { return wakeReadiness_.get(); }
     // "pro" when Pro-licensed (trial folded into pro until VIV-108), else "free".
     // Not signed in also gates to "free".
     QString deviceMeshTier() const {
@@ -263,7 +267,11 @@ public slots:
     // With the key the phone pins it on first contact and skips the "is this
     // the right computer?" prompt; without it the code alone is shown.
     Q_INVOKABLE QString connectLink(const QString& code, const QString& keyHex) const;
+    // VIV-204/205/206: wakeDevice only wakes; wakeAndConnect also connects
+    // once the device is online (wakeDeviceOnline tells QML to dial).  A
+    // device on this machine's own LAN is woken directly, without the cloud.
     Q_INVOKABLE void wakeDevice(const QString& deviceId, const QString& deviceName);
+    Q_INVOKABLE void wakeAndConnect(const QString& deviceId, const QString& deviceName);
     // VIV-39 file transfer with connected viewers.  pickAndSendFiles() opens
     // a file picker and offers the files to every approved viewer;
     // cancelHostFile() stops one transfer; showFileInFolder() opens the
@@ -348,6 +356,8 @@ signals:
     // entirely, and QSystemTrayIcon::supportsMessages() is false on plenty of
     // desktops that do have one, so balloons get silently dropped.
     void toastRequested(const QString& message);
+    // VIV-205: a device being woken came online; `connect` = dial it now.
+    void wakeDeviceOnline(const QString& deviceId, bool connect);
     void passwordSessionsChanged();
     // VIV-151 unattended-access password state changed.
     void accessPasswordChanged();
@@ -464,7 +474,23 @@ private:
     // VIV-153: last wake info sent to the cloud, so it is re-sent only on change.
     QString lastWakeInfo_;
     void reportWakeInfo(bool force);
-    QHash<QString, QString> wakeNames_;   // deviceId -> name, for the result toast
+    // VIV-204: wakes waiting for their device to come online.
+    struct PendingWake {
+        QString name;
+        bool    connect = false;
+        bool    sentLocally = false;   // the cloud's answer then only adds to it
+        qint64  deadlineMs = 0;        // QDateTime::currentMSecsSinceEpoch()
+    };
+    QHash<QString, PendingWake> waking_;
+    QTimer wakeWatch_;                 // polls + deadline checks while waking_ is non-empty
+    void startWake(const QString& deviceId, const QString& deviceName, bool connect);
+    void checkWaking();
+    void finishWake(const QString& deviceId);
+    // After sleep, announce presence at once instead of up to a minute later,
+    // so a phone waiting on this machine's wake sees it promptly.
+    QTimer resumeWatch_;
+    qint64 resumeLastTickMs_ = 0;
+    void onResumedFromSleep();
     // VIV-39 file transfer while sharing; drained by pollTimer_.
     std::shared_ptr<vivora::FileBridge>      hostFileBridge_;
     std::unique_ptr<ClipboardSync>           hostClipboardSync_;
@@ -552,6 +578,8 @@ private:
     // the heartbeat timer keeps this install marked online; the SSE stream (in
     // CloudClient) pushes devicesChanged, which triggers a debounced re-fetch.
     std::unique_ptr<DeviceMeshModel> myDevices_;
+    std::unique_ptr<WakeReadiness>   wakeReadiness_;
+    void updateWakeReadiness();
     QTimer  meshHeartbeatTimer_;   // 60s presence ping while signed in
     QTimer  meshRefreshDebounce_;  // coalesce SSE/register/delete → one fetch
     bool    meshRefreshing_ = false;

@@ -382,7 +382,7 @@ void CloudClient::wakeDevice(const QString& deviceId) {
             // The account has no live Pro: waking goes through our servers.
             // My Devices only shows to Pro accounts, so this is a licence
             // that lapsed while the list was on screen.
-            emit wakeResult(deviceId, false, 0, "waking devices needs Vivora Pro");
+            emit wakeResult(deviceId, false, 0, "waking it from another network needs Vivora Pro");
         } else if (status == 404 || status == 405) {
             emit wakeResult(deviceId, false, 0, "The server doesn't support waking devices yet");
         } else {

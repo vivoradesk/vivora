@@ -150,6 +150,7 @@ AppController::AppController(QObject* parent) : QObject(parent) {
     peers_      = std::make_unique<AddressBook>(this);
     hostWorker_ = std::make_unique<HostWorker>(this);
     myDevices_  = std::make_unique<DeviceMeshModel>(this);   // VIV-52
+    wakeReadiness_ = std::make_unique<WakeReadiness>(this);  // VIV-207
 
     // VIV-152 machine-wide install: the service hosts, this app only views.
     machineService_ = machine_install::service_installed();
@@ -1121,6 +1122,7 @@ void AppController::connectToPeer(const QString& peerCodeOrHex,
 void AppController::reportWakeInfo(bool force) {
     if (!settings_ || !cloud_.hasToken()) return;
     const WakeInfo info = collectWakeInfo();
+    myDevices_->setLocalBroadcasts(info.broadcasts);   // VIV-206/208
     const QString key = info.macs.join(',') + '|' + info.broadcasts.join(',');
     if (!force && key == lastWakeInfo_) return;
     lastWakeInfo_ = key;
@@ -1129,10 +1131,86 @@ void AppController::reportWakeInfo(bool force) {
 }
 
 void AppController::wakeDevice(const QString& deviceId, const QString& deviceName) {
+    startWake(deviceId, deviceName, /*connect=*/false);
+}
+
+void AppController::wakeAndConnect(const QString& deviceId, const QString& deviceName) {
+    startWake(deviceId, deviceName, /*connect=*/true);
+}
+
+// VIV-204/205/206.  The packet goes out the cheapest way that can work: from
+// this machine when the device is on one of its LANs, else through another
+// device of the account on the device's network (the cloud picks it).  Then
+// wait for the device to come online, or give up with the usual causes.
+void AppController::startWake(const QString& deviceId, const QString& deviceName, bool connect) {
     if (deviceId.isEmpty()) return;
-    log::info("AppController", "Wake requested for %s", deviceId.toUtf8().constData());
-    wakeNames_.insert(deviceId, deviceName);
-    cloud_.wakeDevice(deviceId);
+    const QString name = deviceName.isEmpty() ? QStringLiteral("the device") : deviceName;
+    log::info("AppController", "Wake%s requested for %s", connect ? " and connect" : "",
+              deviceId.toUtf8().constData());
+
+    const WakeInfo mine = collectWakeInfo();
+    myDevices_->setLocalBroadcasts(mine.broadcasts);
+    const DeviceMeshModel::WakeTarget t = myDevices_->wakeTarget(deviceId);
+    const QStringList shared = myDevices_->sharedNetworks(deviceId);
+
+    PendingWake w;
+    w.name = name;
+    w.connect = connect;
+    w.deadlineMs = QDateTime::currentMSecsSinceEpoch() + 150'000;   // a cold boot, not just a resume
+    if (!shared.isEmpty() && sendWakePackets(t.macs, shared) > 0) {
+        w.sentLocally = true;
+        emit toastRequested(QStringLiteral("Waking %1…").arg(name));
+    }
+    waking_.insert(deviceId, w);
+    myDevices_->setWaking(deviceId, true);
+    if (!wakeWatch_.isActive()) wakeWatch_.start();
+    // Two homes can share an address range, so the cloud is asked as well
+    // when it has a relay; without a local send it is the only way.
+    if (!w.sentLocally || t.relayOnline) cloud_.wakeDevice(deviceId);
+}
+
+void AppController::finishWake(const QString& deviceId) {
+    waking_.remove(deviceId);
+    myDevices_->setWaking(deviceId, false);
+    if (waking_.isEmpty()) wakeWatch_.stop();
+}
+
+// After every device list fetch and on each wakeWatch_ tick.
+void AppController::checkWaking() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const QStringList ids = waking_.keys();
+    for (const QString& id : ids) {
+        const PendingWake w = waking_.value(id);
+        const DeviceMeshModel::WakeTarget t = myDevices_->wakeTarget(id);
+        if (t.online) {
+            finishWake(id);
+            if (!w.connect) emit toastRequested(QStringLiteral("%1 is online.").arg(w.name));
+            emit wakeDeviceOnline(id, w.connect);
+        } else if (now >= w.deadlineMs) {
+            finishWake(id);
+            emit toastRequested(QStringLiteral(
+                "%1 didn't wake up. Wake-on-LAN may be off for its network card or in its BIOS; "
+                "in Vivora on %1, Settings → Wake-on-LAN checks this.").arg(w.name));
+        }
+    }
+}
+
+void AppController::updateWakeReadiness() {
+    if (!wakeReadiness_) return;
+    wakeReadiness_->setRelayState(cloud_.hasToken(), licensePro_, myDevices_->currentRelayOnline());
+}
+
+void AppController::onResumedFromSleep() {
+    if (!cloud_.hasToken() || !settings_) return;
+    log::info("AppController", "Resumed from sleep: announcing presence now");
+    // The network may take a few seconds to come back; a failed ping is
+    // harmless, so try a few times early on.
+    for (const int ms : {0, 5'000, 15'000, 30'000}) {
+        QTimer::singleShot(ms, this, [this] {
+            if (cloud_.hasToken() && settings_) cloud_.heartbeat(settings_->clientId(), myPeerCode_);
+        });
+    }
+    QTimer::singleShot(15'000, this, [this] { reportWakeInfo(/*force=*/false); refreshDevices(); });
 }
 
 void AppController::deliverHostChat(const QString& from, const QString& text) {
@@ -1699,6 +1777,8 @@ void AppController::wireDeviceMesh() {
     connect(&cloud_, &CloudClient::devicesFetched, this,
             [this](const QJsonArray& devices) {
         myDevices_->setDevices(devices);
+        if (!waking_.isEmpty()) checkWaking();   // VIV-204
+        updateWakeReadiness();
         // VIV-178: adopt this install's name from the account, so a rename
         // (here or from another device) survives a restart and reaches the
         // hosts this device connects to.
@@ -1815,16 +1895,35 @@ void AppController::wireDeviceMesh() {
     });
     connect(&cloud_, &CloudClient::wakeResult, this,
             [this](const QString& deviceId, bool ok, int relays, const QString& message) {
-        const QString name = wakeNames_.take(deviceId);
-        const QString who  = name.isEmpty() ? QStringLiteral("the device") : name;
+        if (!waking_.contains(deviceId)) return;   // cancelled or already online
+        const PendingWake w = waking_.value(deviceId);
+        if (w.sentLocally) return;                 // this machine's own packet already left
         if (ok) {
             emit toastRequested(relays == 1
-                ? QStringLiteral("Wake-up sent to %1 through another of your devices.").arg(who)
-                : QStringLiteral("Wake-up sent to %1 through %2 of your devices.").arg(who).arg(relays));
+                ? QStringLiteral("Waking %1 through another of your devices…").arg(w.name)
+                : QStringLiteral("Waking %1 through %2 of your devices…").arg(w.name).arg(relays));
         } else {
-            emit toastRequested(QStringLiteral("Couldn't wake %1: %2").arg(who, message));
+            finishWake(deviceId);
+            emit toastRequested(QStringLiteral("Couldn't wake %1: %2").arg(w.name, message));
         }
     });
+    // VIV-204: while waking, look for the device more often than SSE alone
+    // guarantees, and give up at the deadline.
+    wakeWatch_.setInterval(5'000);
+    connect(&wakeWatch_, &QTimer::timeout, this, [this] {
+        refreshDevices();
+        checkWaking();
+    });
+    // Sleep shows up as a wall-clock jump between ticks of a 10 s timer.
+    resumeWatch_.setInterval(10'000);
+    resumeLastTickMs_ = QDateTime::currentMSecsSinceEpoch();
+    connect(&resumeWatch_, &QTimer::timeout, this, [this] {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const qint64 gap = now - resumeLastTickMs_;
+        resumeLastTickMs_ = now;
+        if (gap > 45'000) onResumedFromSleep();
+    });
+    resumeWatch_.start();
     connect(&cloud_, &CloudClient::deviceDeleted, this,
             [scheduleRefresh](const QString&) { scheduleRefresh(); });
     // Heartbeat 404 → the server forgot us: re-register this install.
@@ -1852,6 +1951,8 @@ void AppController::wireDeviceMesh() {
     // so keep the QML binding live when either changes.
     connect(this, &AppController::accountChanged, this, &AppController::meshChanged);
     connect(this, &AppController::licenseChanged, this, &AppController::meshChanged);
+    connect(this, &AppController::licenseChanged, this, &AppController::updateWakeReadiness);
+    connect(this, &AppController::accountChanged, this, &AppController::updateWakeReadiness);
 }
 
 void AppController::startDeviceMesh() {
