@@ -193,10 +193,46 @@ void test_text_event_wire() {
     CHECK(protocol::split_text("").empty());
 }
 
+// VIV-202: the keyboard's language rides after the text; hosts that predate
+// it read the text and ignore the rest, and a bad tag never costs the text.
+void test_text_lang_wire() {
+    protocol::InputEvent t;
+    t.type = InputEventType::Text;
+    t.text = "\xD0\xBF";   // "п"
+    t.text_lang = "ru-RU";
+    auto wire = t.serialize();
+    CHECK(wire.size() == 3 + 2 + 1 + 5);
+    protocol::InputEvent r;
+    CHECK(protocol::InputEvent::deserialize(wire.data(), wire.size(), r));
+    CHECK(r.text == t.text && r.text_lang == "ru-RU");
+
+    // What an older host reads: the length field still spans only the text.
+    CHECK((wire[1] | (wire[2] << 8)) == 2);
+
+    // A truncated trailer keeps the text, drops the language.
+    CHECK(protocol::InputEvent::deserialize(wire.data(), wire.size() - 1, r));
+    CHECK(r.text == t.text && r.text_lang.empty());
+
+    // A tag with odd characters is neither sent nor accepted.
+    t.text_lang = "ru RU";
+    wire = t.serialize();
+    CHECK(wire.size() == 3 + 2);
+    const uint8_t bad[] = {0x07, 1, 0, 'a', 2, 'r', '"'};
+    CHECK(protocol::InputEvent::deserialize(bad, sizeof(bad), r));
+    CHECK(r.text == "a" && r.text_lang.empty());
+
+    // No tag: the format VIV-161 defined, byte for byte.
+    t.text_lang.clear();
+    CHECK(t.serialize().size() == 3 + 2);
+    t.text_lang = std::string(protocol::InputEvent::MAX_TEXT_LANG + 1, 'a');
+    CHECK(t.serialize().size() == 3 + 2);
+}
+
 } // namespace
 
 int main() {
     test_text_event_wire();
+    test_text_lang_wire();
     test_letterbox();
     test_zoom();
     test_pan_helpers();

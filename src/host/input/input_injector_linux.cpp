@@ -4,6 +4,7 @@
 #ifdef VIVORA_LINUX
 
 #include "host/input/input_injector.h"
+#include "host/input/linux_text_typer.h"
 
 #include "common/protocol/scancode.h"
 
@@ -19,6 +20,8 @@
 
 #include <cerrno>
 #include <cstring>
+#include <memory>
+#include <mutex>
 
 namespace vivora::host {
 
@@ -109,7 +112,10 @@ uint16_t vk_to_linux_key(uint16_t vk) {
 class UinputInjector : public InputInjector {
 public:
     UinputInjector() = default;
-    ~UinputInjector() override { close_dev(); }
+    ~UinputInjector() override {
+        typer_.reset();   // it may still release keys and restore the layout
+        close_dev();
+    }
 
     bool open_dev() {
         fd_ = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
@@ -211,6 +217,14 @@ public:
 
         log::info(TAG, "uinput device created (abs pointer + keyboard%s)",
                   fd_rel_ >= 0 ? ", rel pointer" : "");
+
+        // Characters from a phone keyboard (VIV-202), typed with the keys of
+        // whatever layout the host has active.
+        typer_ = std::make_unique<LinuxTextTyper>([this](uint16_t key, bool down) {
+            std::lock_guard<std::mutex> lk(fd_mu_);
+            emit(EV_KEY, key, down ? 1 : 0);
+            sync();
+        });
         return true;
     }
 
@@ -252,8 +266,17 @@ public:
         screen_h_ = height;
     }
 
+    bool supports_text() const override { return typer_ != nullptr; }
+
     void inject(const protocol::InputEvent& event) override {
         if (fd_ < 0) return;
+        // Keys may be written from the text typer's thread too; one SYN frame
+        // must not interleave with another.
+        std::unique_lock<std::mutex> lk(fd_mu_, std::defer_lock);
+        if (event.type != protocol::InputEventType::KeyDown &&
+            event.type != protocol::InputEventType::KeyUp &&
+            event.type != protocol::InputEventType::Text)
+            lk.lock();
         switch (event.type) {
         case protocol::InputEventType::MouseMove: {
             // Map normalised 0..1 → 0..ABS_RANGE_MAX.
@@ -307,15 +330,24 @@ public:
             uint16_t k = protocol::set1_to_evdev(event.scan_code);
             if (!k) k = vk_to_linux_key(event.vk_code);
             if (!k) return;
-            emit(EV_KEY, k, event.type == protocol::InputEventType::KeyDown ? 1 : 0);
-            sync();
+            const bool down = event.type == protocol::InputEventType::KeyDown;
+            if (typer_) {
+                // Straight to the device unless text is still being typed,
+                // in which case it waits its turn behind it.
+                typer_->key(k, down);
+            } else {
+                std::lock_guard<std::mutex> g(fd_mu_);
+                emit(EV_KEY, k, down ? 1 : 0);
+                sync();
+            }
             break;
         }
         case protocol::InputEventType::State:
             break;   // reconciled in HostSession (VIV-97), never injected
         case protocol::InputEventType::Text:
-            // uinput has keys, not characters.  Not advertised
-            // (supports_text() is false), so viewers send key presses instead.
+            // uinput has keys, not characters: the typer finds the keys on
+            // the host's layouts.
+            if (typer_) typer_->type(event.text, event.text_lang);
             break;
         }
     }
@@ -362,6 +394,8 @@ private:
         }
     }
 
+    std::mutex fd_mu_;
+    std::unique_ptr<LinuxTextTyper> typer_;
     int fd_ = -1;
     int fd_rel_ = -1;
     uint32_t screen_w_ = 1920;
