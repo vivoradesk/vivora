@@ -26,6 +26,24 @@ std::string to_utf8(const wchar_t* w) {
 }
 } // namespace
 
+bool session_locked(unsigned long session) {
+    LPWSTR buf = nullptr;
+    DWORD bytes = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session,
+                                     WTSSessionInfoEx, &buf, &bytes))
+        return false;
+    bool locked = false;
+    if (bytes >= sizeof(WTSINFOEXW)) {
+        const auto* info = reinterpret_cast<const WTSINFOEXW*>(buf);
+        // Level 1 is the only level Windows fills.  The flag reads the
+        // right way round from Windows 8 on (inverted on 7 / 2008 R2).
+        if (info->Level == 1)
+            locked = info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
+    }
+    WTSFreeMemory(buf);
+    return locked;
+}
+
 bool session_user(unsigned long session, SessionUser& out) {
     HANDLE token = nullptr;
     if (!WTSQueryUserToken(session, &token)) return false;   // nobody signed in

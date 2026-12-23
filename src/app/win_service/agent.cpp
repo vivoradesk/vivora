@@ -16,6 +16,8 @@
 
 #include <windows.h>
 
+#include <cstring>
+
 namespace vivora::win {
 
 namespace {
@@ -103,6 +105,12 @@ bool AgentContext::begin() {
     follow_user();
     link_->start(session);
 
+    // VIV-201: refused until the first tick has seen who is signed in and
+    // which desktop has input.
+    clipboard_      = std::make_shared<ClipboardBridge>();
+    clipboard_sync_ = std::make_unique<ServiceClipboard>(clipboard_, &viewers_);
+    clipboard_sync_->start();
+
     gate_ = std::make_shared<host::HostApprovalGate>();
     gate_->set_callback([this](uint64_t key, const std::string&, const std::string& pubkey_hex,
                                const std::string& ip_port, const std::string&,
@@ -173,10 +181,24 @@ void AgentContext::follow_user() {
         log::info(TAG, "Nobody signed in; files from viewers are refused");
 }
 
+void AgentContext::follow_clipboard_policy() {
+    const char* why = clipboard_refusal(!user_sid_.empty(), follower_.current());
+    // By content: the standard leaves equal literals' addresses unspecified.
+    const bool same = (why == nullptr) == (clipboard_refusal_ == nullptr)
+                   && (why == nullptr || std::strcmp(why, clipboard_refusal_) == 0);
+    if (clipboard_state_known_ && same) return;
+    clipboard_state_known_ = true;
+    clipboard_refusal_     = why;
+    if (clipboard_sync_) clipboard_sync_->set_allowed(why == nullptr);
+    if (why) log::info(TAG, "Clipboard not shared with viewers: %s", why);
+    else     log::info(TAG, "Clipboard shared with viewers");
+}
+
 void AgentContext::apply(HostLoopConfig& cfg) {
     cfg.host_identity_path = identity_path_;
     cfg.chat               = chat_;
     cfg.files              = files_;
+    cfg.clipboard          = clipboard_;
     cfg.client_count_out   = &viewers_;
     cfg.approval_gate      = gate_;
     cfg.stop_flag          = &stop_;
@@ -222,6 +244,7 @@ void AgentContext::apply(HostLoopConfig& cfg) {
         // A move drops DXGI's duplication on its own (ACCESS_LOST); the next
         // capture re-creates it on the desktop this thread is now on.
         follower_.sync();
+        follow_clipboard_policy();
     };
 }
 

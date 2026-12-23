@@ -95,6 +95,11 @@ add_executable(service_link_protocol_test service_link_protocol_test.cpp)
 target_include_directories(service_link_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME service_link_protocol_test COMMAND service_link_protocol_test)
 
+# Service agent's clipboard rules (VIV-201): refusal, newlines, echo guard.
+add_executable(service_clipboard_rules_test service_clipboard_rules_test.cpp)
+target_include_directories(service_clipboard_rules_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME service_clipboard_rules_test COMMAND service_clipboard_rules_test)
+
 # Monitor-selection wire messages (VIV-50) — header-only protocol structs.
 add_executable(monitor_info_test monitor_info_test.cpp)
 target_link_libraries(monitor_info_test PRIVATE vivora_common)

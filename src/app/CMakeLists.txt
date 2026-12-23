@@ -508,6 +508,7 @@ if(WIN32)
         win_service/machine_store.cpp
         win_service/provisioning.cpp
         win_service/service.cpp
+        win_service/service_clipboard.cpp
         win_service/user_session.cpp
     )
     # Host-side sources (Windows DXGI/AMF/NVENC/QSV + SendInput)
