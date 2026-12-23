@@ -128,9 +128,8 @@ QString DeviceMeshModel::humanizeSeen(const QJsonValue& lastSeen) {
 }
 
 void DeviceMeshModel::setDevices(const QJsonArray& devices) {
-    beginResetModel();
-    devices_.clear();
-    devices_.reserve(devices.size());
+    QVector<Device> fresh;
+    fresh.reserve(devices.size());
     for (const QJsonValue& v : devices) {
         const QJsonObject o = v.toObject();
         Device d;
@@ -148,8 +147,26 @@ void DeviceMeshModel::setDevices(const QJsonArray& devices) {
         d.warned   = o.value("key_changed").toBool();
         d.seen     = d.current ? QStringLiteral("now")
                                : humanizeSeen(o.value("last_seen"));
-        devices_.push_back(std::move(d));
+        fresh.push_back(std::move(d));
     }
+
+    // The list is fetched every heartbeat.  A reset rebuilds every row in
+    // QML -- hover, an open menu and a click in progress are lost -- so keep
+    // the rows when the same devices come back in the same order and only
+    // report the rows that changed.
+    bool sameRows = fresh.size() == devices_.size();
+    for (int i = 0; sameRows && i < fresh.size(); ++i)
+        sameRows = fresh[i].devId == devices_[i].devId;
+    if (sameRows) {
+        for (int i = 0; i < fresh.size(); ++i) {
+            if (fresh[i] == devices_[i]) continue;
+            devices_[i] = std::move(fresh[i]);
+            emit dataChanged(index(i), index(i));
+        }
+        return;
+    }
+    beginResetModel();
+    devices_ = std::move(fresh);
     endResetModel();
     emit countChanged();
 }

@@ -125,6 +125,13 @@ private:
         bool    current = false;
         bool    warned  = false;   // key_changed
         QString seen;              // pre-humanised for display
+        bool operator==(const Device& o) const {
+            return devId == o.devId && name == o.name && os == o.os && pubkey == o.pubkey
+                && peerCode == o.peerCode && online == o.online && wakeable == o.wakeable
+                && wakeMacs == o.wakeMacs && wakeBroadcasts == o.wakeBroadcasts
+                && relayOnline == o.relayOnline && current == o.current && warned == o.warned
+                && seen == o.seen;
+        }
     };
 
     static QString humanizeSeen(const QJsonValue& lastSeen);
