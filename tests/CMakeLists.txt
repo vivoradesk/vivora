@@ -33,6 +33,27 @@ target_include_directories(touch_input_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME touch_input_test COMMAND touch_input_test)
 
 # The phone viewers' special-keys bar (VIV-168).
+# Layout settings, indicator labels and UTF-8 behind the Linux host's text
+# typing (VIV-202).  Plain parsing, so it runs everywhere.
+add_executable(text_layouts_test text_layouts_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/host/input/text_layouts.cpp
+)
+target_include_directories(text_layouts_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME text_layouts_test COMMAND text_layouts_test)
+
+# Character -> key on real layouts, through libxkbcommon (VIV-202).
+if(UNIX AND NOT APPLE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(XKBCOMMON_TEST REQUIRED IMPORTED_TARGET xkbcommon)
+    add_executable(xkb_text_map_test xkb_text_map_test.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/input/xkb_text_map.cpp
+    )
+    target_include_directories(xkb_text_map_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(xkb_text_map_test PRIVATE PkgConfig::XKBCOMMON_TEST)
+    add_test(NAME xkb_text_map_test COMMAND xkb_text_map_test)
+    set_tests_properties(xkb_text_map_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 add_executable(modifier_keys_test modifier_keys_test.cpp
     ${CMAKE_SOURCE_DIR}/src/client/input/modifier_keys.cpp
     ${CMAKE_SOURCE_DIR}/src/client/input/touch_input.cpp)
@@ -94,6 +115,11 @@ add_test(NAME file_transfer_test COMMAND file_transfer_test)
 add_executable(service_link_protocol_test service_link_protocol_test.cpp)
 target_include_directories(service_link_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME service_link_protocol_test COMMAND service_link_protocol_test)
+
+# Service agent's clipboard rules (VIV-201): refusal, newlines, echo guard.
+add_executable(service_clipboard_rules_test service_clipboard_rules_test.cpp)
+target_include_directories(service_clipboard_rules_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME service_clipboard_rules_test COMMAND service_clipboard_rules_test)
 
 # Monitor-selection wire messages (VIV-50) — header-only protocol structs.
 add_executable(monitor_info_test monitor_info_test.cpp)

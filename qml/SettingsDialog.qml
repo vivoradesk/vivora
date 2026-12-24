@@ -57,6 +57,7 @@ Window {
         { icon: "▤", label: "Hosting",          index: 4 },
         { icon: "▷", label: "Viewing",          index: 9 },
         { icon: "✓", label: "Security",         index: 5 },
+        { icon: "☀︎", label: "Wake-on-LAN",      index: 10 },
         { header: "ADVANCED" },
         { icon: "∞", label: "Self-hosted relay", index: 6 },
         { icon: "ⓘ", label: "About",            index: 7 }
@@ -1338,6 +1339,105 @@ Window {
                             }
                             onActivated: App.settings.viewMaxKbps = kbpsValues[currentIndex]
                         }
+                    }
+                }
+
+                // ── 10: Wake-on-LAN (VIV-207) ────────────────────────
+                // Appended at the stack end so existing indices stay stable.
+                ColumnLayout {
+                    id: wakePanel
+                    spacing: 0
+                    readonly property var wr: App.wakeReadiness
+                    // Check when the panel is first shown, not at startup.
+                    readonly property bool shown: dlg.currentIndex === 10
+                    onShownChanged: if (shown && wr && !wr.checked && !wr.busy) wr.check()
+                    SectionTitle {
+                        title: "Wake-on-LAN"
+                        subtitle: "Whether this computer can be woken over the network, so you can reach it while it sleeps."
+                    }
+                    Repeater {
+                        model: wakePanel.wr ? wakePanel.wr.items : []
+                        delegate: RowLayout {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 12
+                            spacing: 12
+                            Label {
+                                Layout.alignment: Qt.AlignTop
+                                Layout.preferredWidth: 18
+                                text: ["✓", "!", "✕", "i"][modelData.state]
+                                color: [ "#2e7d32", theme.warn, "#c62828", theme.textMuted ][modelData.state]
+                                font.pixelSize: 14
+                                font.bold: true
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Label {
+                                    text: modelData.title
+                                    color: theme.text
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+                                TextEdit {
+                                    // Selectable: the Linux fix is a command to copy.
+                                    text: modelData.detail
+                                    color: theme.textMuted
+                                    font.pixelSize: 11
+                                    wrapMode: Text.WordWrap
+                                    readOnly: true
+                                    selectByMouse: true
+                                    Layout.fillWidth: true
+                                }
+                            }
+                        }
+                    }
+                    RowLayout {
+                        Layout.topMargin: 18
+                        spacing: 8
+                        Rectangle {
+                            visible: wakePanel.wr && wakePanel.wr.canFix
+                            Layout.preferredHeight: 34
+                            Layout.preferredWidth: fixLbl.implicitWidth + 32
+                            radius: 8; color: theme.accent
+                            opacity: wakePanel.wr && wakePanel.wr.busy ? 0.5 : 1
+                            Label { id: fixLbl; anchors.centerIn: parent
+                                    text: wakePanel.wr ? wakePanel.wr.fixLabel : ""
+                                    color: "#ffffff"; font.pixelSize: 13; font.bold: true }
+                            MouseArea { anchors.fill: parent
+                                enabled: wakePanel.wr && !wakePanel.wr.busy
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: wakePanel.wr.fix() }
+                        }
+                        Rectangle {
+                            Layout.preferredHeight: 34
+                            Layout.preferredWidth: recheckLbl.implicitWidth + 32
+                            radius: 8; color: theme.ctrlBg
+                            border.color: theme.border; border.width: 1
+                            opacity: wakePanel.wr && wakePanel.wr.busy ? 0.5 : 1
+                            Label { id: recheckLbl; anchors.centerIn: parent; text: "Check again"
+                                    color: theme.text; font.pixelSize: 13 }
+                            MouseArea { anchors.fill: parent
+                                enabled: wakePanel.wr && !wakePanel.wr.busy
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: wakePanel.wr.check() }
+                        }
+                        BusyIndicator {
+                            running: wakePanel.wr && wakePanel.wr.busy
+                            visible: running
+                            Layout.preferredHeight: 26
+                            Layout.preferredWidth: 26
+                        }
+                    }
+                    Label {
+                        visible: wakePanel.wr && wakePanel.wr.canFix
+                        Layout.topMargin: 6
+                        Layout.fillWidth: true
+                        text: "Asks for administrator rights. The network drops for a few seconds while the card restarts."
+                        color: theme.textMuted
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
                     }
                 }
             }

@@ -302,6 +302,9 @@ ColumnLayout {
             seen: model.seen
             peerCode: model.peerCode
             wakeable: !!model.wakeable
+            wakeHint: model.wakeHint || ""
+            waking: !!model.waking
+            relayOnly: !!model.relayOnly
 
             onConnectRequested: (id, name) => block.connectRequested(model.peerCode, model.pubkey, name)
             onRenameCommitted:  (id, name) => block.mock.renameMain(id, name)
@@ -318,6 +321,27 @@ ColumnLayout {
             onWakeRequested:    (id, name) => {
                 if (typeof App !== "undefined" && App.accountLoggedIn) App.wakeDevice(id, name)
                 else block.notify("Waking " + name + "…")
+            }
+            // VIV-205: wake, then dial once it is online (wakeDeviceOnline).
+            onWakeConnectRequested: (id, name) => {
+                if (typeof App !== "undefined" && App.accountLoggedIn) App.wakeAndConnect(id, name)
+            }
+        }
+    }
+
+    // VIV-205: a device woken with "Wake & connect" is up -- dial it.
+    Connections {
+        target: typeof App !== "undefined" ? App : null
+        ignoreUnknownSignals: true
+        function onWakeDeviceOnline(deviceId, connectNow) {
+            if (!connectNow) return
+            const m = block.mock.model
+            for (let i = 0; i < m.count; ++i) {
+                const d = m.get(i)
+                if (d.devId === deviceId) {
+                    block.connectRequested(d.peerCode, d.pubkey, d.devName)
+                    return
+                }
             }
         }
     }

@@ -35,6 +35,9 @@ QVariant DeviceMeshModel::data(const QModelIndex& index, int role) const {
         case HostRole:     return d.peerCode;
         case PubkeyRole:   return d.pubkey;
         case WakeableRole: return d.wakeable;
+        case WakeHintRole: return wakeHint(d);
+        case WakingRole:   return waking_.contains(d.devId);
+        case RelayOnlyRole: return d.peerCode.isEmpty() && d.pubkey.isEmpty();
         default:           return {};
     }
 }
@@ -52,6 +55,9 @@ QHash<int, QByteArray> DeviceMeshModel::roleNames() const {
         {HostRole,     "host"},
         {PubkeyRole,   "pubkey"},
         {WakeableRole, "wakeable"},
+        {WakeHintRole, "wakeHint"},
+        {WakingRole,   "waking"},
+        {RelayOnlyRole, "relayOnly"},
     };
 }
 
@@ -70,6 +76,9 @@ QVariantMap DeviceMeshModel::get(int row) const {
     m["host"]     = d.peerCode;
     m["pubkey"]   = d.pubkey;
     m["wakeable"] = d.wakeable;
+    m["wakeHint"] = wakeHint(d);
+    m["waking"]   = waking_.contains(d.devId);
+    m["relayOnly"] = d.peerCode.isEmpty() && d.pubkey.isEmpty();
     return m;
 }
 
@@ -119,9 +128,8 @@ QString DeviceMeshModel::humanizeSeen(const QJsonValue& lastSeen) {
 }
 
 void DeviceMeshModel::setDevices(const QJsonArray& devices) {
-    beginResetModel();
-    devices_.clear();
-    devices_.reserve(devices.size());
+    QVector<Device> fresh;
+    fresh.reserve(devices.size());
     for (const QJsonValue& v : devices) {
         const QJsonObject o = v.toObject();
         Device d;
@@ -132,12 +140,33 @@ void DeviceMeshModel::setDevices(const QJsonArray& devices) {
         d.peerCode = o.value("peer_code").toString();
         d.online   = o.value("online").toBool();
         d.wakeable = o.value("wakeable").toBool();   // VIV-153; absent = false
+        for (const QJsonValue& m : o.value("wake_macs").toArray()) d.wakeMacs << m.toString();
+        for (const QJsonValue& b : o.value("wake_broadcasts").toArray()) d.wakeBroadcasts << b.toString();
+        d.relayOnline = o.value("wake_relay_online").toBool();   // VIV-208
         d.current  = o.value("is_current").toBool();
         d.warned   = o.value("key_changed").toBool();
         d.seen     = d.current ? QStringLiteral("now")
                                : humanizeSeen(o.value("last_seen"));
-        devices_.push_back(std::move(d));
+        fresh.push_back(std::move(d));
     }
+
+    // The list is fetched every heartbeat.  A reset rebuilds every row in
+    // QML -- hover, an open menu and a click in progress are lost -- so keep
+    // the rows when the same devices come back in the same order and only
+    // report the rows that changed.
+    bool sameRows = fresh.size() == devices_.size();
+    for (int i = 0; sameRows && i < fresh.size(); ++i)
+        sameRows = fresh[i].devId == devices_[i].devId;
+    if (sameRows) {
+        for (int i = 0; i < fresh.size(); ++i) {
+            if (fresh[i] == devices_[i]) continue;
+            devices_[i] = std::move(fresh[i]);
+            emit dataChanged(index(i), index(i));
+        }
+        return;
+    }
+    beginResetModel();
+    devices_ = std::move(fresh);
     endResetModel();
     emit countChanged();
 }
@@ -166,6 +195,62 @@ void DeviceMeshModel::remove(const QString& deviceId) {
     if (!cloud_) return;
     cloud_->deleteDevice(deviceId);
     log::info("DeviceMesh", "remove %s", deviceId.toUtf8().constData());
+}
+
+
+// ── Wake-on-LAN (VIV-204/206/208) ───────────────────────────────────────────
+
+QStringList DeviceMeshModel::shared(const Device& d) const {
+    QStringList out;
+    if (d.wakeMacs.isEmpty()) return out;
+    for (const QString& b : d.wakeBroadcasts)
+        if (localBroadcasts_.contains(b)) out << b;
+    return out;
+}
+
+QString DeviceMeshModel::wakeHint(const Device& d) const {
+    if (d.online || d.current || !d.wakeable) return {};
+    if (!shared(d).isEmpty()) return QStringLiteral("Can be woken from this computer.");
+    if (d.relayOnline)        return QStringLiteral("Can be woken through another of your devices.");
+    return QStringLiteral("Nothing on its network can wake it right now.");
+}
+
+DeviceMeshModel::WakeTarget DeviceMeshModel::wakeTarget(const QString& deviceId) const {
+    WakeTarget t;
+    const int i = indexOfId(deviceId);
+    if (i < 0) return t;
+    const Device& d = devices_[i];
+    t.name = d.name;
+    t.macs = d.wakeMacs;
+    t.broadcasts = d.wakeBroadcasts;
+    t.relayOnline = d.relayOnline;
+    t.online = d.online;
+    return t;
+}
+
+QStringList DeviceMeshModel::sharedNetworks(const QString& deviceId) const {
+    const int i = indexOfId(deviceId);
+    return i < 0 ? QStringList{} : shared(devices_[i]);
+}
+
+void DeviceMeshModel::setLocalBroadcasts(const QStringList& broadcasts) {
+    if (broadcasts == localBroadcasts_) return;
+    localBroadcasts_ = broadcasts;
+    if (!devices_.isEmpty())
+        emit dataChanged(index(0), index(static_cast<int>(devices_.size()) - 1), {WakeHintRole});
+}
+
+bool DeviceMeshModel::currentRelayOnline() const {
+    for (const Device& d : devices_)
+        if (d.current) return d.relayOnline;
+    return false;
+}
+
+void DeviceMeshModel::setWaking(const QString& deviceId, bool waking) {
+    if (waking == waking_.contains(deviceId)) return;
+    if (waking) waking_.insert(deviceId); else waking_.remove(deviceId);
+    const int i = indexOfId(deviceId);
+    if (i >= 0) emit dataChanged(index(i), index(i), {WakingRole});
 }
 
 } // namespace vivora::gui

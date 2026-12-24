@@ -55,12 +55,19 @@ enum class MouseButton : uint8_t {
 //              presses anything, so a stale State can only release.
 //              buttons: bit (MouseButton - 1).  key_id: see input_key_id().
 // Text:        type(1) | len(2 uint16 LE) | UTF-8 bytes (len <= MAX_TEXT)
+//              [ | lang_len(1) | lang ASCII (lang_len <= MAX_TEXT_LANG) ]
 //              Characters from an IME or a phone's on-screen keyboard (VIV-161).
 //              The host types them as characters, whatever its keyboard layout,
 //              where a KeyDown would mean "this physical key" and come out as
 //              whatever that key produces on the host's layout.  Only sent to
 //              hosts that advertise HOST_FEATURE_TEXT_INPUT; an older host's
 //              deserialize() rejects the unknown type and drops it.
+//              The optional trailer is the language of the keyboard that
+//              typed it, a BCP 47 tag such as "ru-RU" (VIV-202).  A host
+//              that must pick a keyboard layout to type with (Linux) uses it
+//              where the characters alone can't tell: "привет" fits a
+//              Russian and a Ukrainian layout alike.  Hosts that predate it
+//              read len and ignore what follows.
 
 // Bits of the host-features byte that follows the codec byte in HELLO_ACK.
 constexpr uint8_t HOST_FEATURE_TEXT_INPUT = 0x01;
@@ -100,6 +107,20 @@ struct InputEvent {
     // boundaries (split_text below), so one fits a datagram comfortably.
     static constexpr size_t MAX_TEXT = 512;
     std::string text;
+    // The typing keyboard's language, BCP 47 ("ru-RU", "uk", "en-US"); may
+    // be empty.  Letters, digits, '-' and '_' only; anything else is dropped.
+    static constexpr size_t MAX_TEXT_LANG = 35;
+    std::string text_lang;
+
+    static bool valid_text_lang(const std::string& s) {
+        if (s.empty() || s.size() > MAX_TEXT_LANG) return false;
+        for (char c : s) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                         || (c >= '0' && c <= '9') || c == '-' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
 
     // Serialize to bytes (compact wire format)
     std::vector<uint8_t> serialize() const {
@@ -152,6 +173,10 @@ struct InputEvent {
             buf[1] = static_cast<uint8_t>(n & 0xFF);
             buf[2] = static_cast<uint8_t>((n >> 8) & 0xFF);
             std::memcpy(buf.data() + 3, text.data(), n);
+            if (valid_text_lang(text_lang)) {
+                buf.push_back(static_cast<uint8_t>(text_lang.size()));
+                buf.insert(buf.end(), text_lang.begin(), text_lang.end());
+            }
             break;
         }
         }
@@ -205,6 +230,16 @@ struct InputEvent {
             const size_t n = static_cast<size_t>(data[1] | (data[2] << 8));
             if (n == 0 || n > MAX_TEXT || len < 3 + n) return false;
             out.text.assign(reinterpret_cast<const char*>(data + 3), n);
+            out.text_lang.clear();
+            // The language trailer is a hint: a bad one is ignored, never a
+            // reason to drop the text.
+            if (len > 3 + n) {
+                const size_t ln = data[3 + n];
+                if (len >= 3 + n + 1 + ln) {
+                    std::string lang(reinterpret_cast<const char*>(data + 4 + n), ln);
+                    if (valid_text_lang(lang)) out.text_lang = std::move(lang);
+                }
+            }
             return true;
         }
         }

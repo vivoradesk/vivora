@@ -19,6 +19,12 @@ struct SessionUser {
 // token can't be had.  Needs SeTcbPrivilege, i.e. runs as SYSTEM.
 bool session_user(unsigned long session, SessionUser& out);
 
+// True when `session` is locked.  Windows shows the lock screen's curtain
+// on the "Default" desktop and only moves to Winlogon for the password
+// box, so the input desktop's name alone misses the first seconds of a
+// lock.  False when the state can't be had: the desktop check still holds.
+bool session_locked(unsigned long session);
+
 } // namespace vivora::win
 
 #endif // VIVORA_WINDOWS

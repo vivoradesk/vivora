@@ -86,11 +86,12 @@ struct HostLoopConfig {
     // loop asks the session to re-read it.  Cleared by the loop.
     std::atomic<bool>* access_password_reload_flag = nullptr;
 
-    // VIV-22 clipboard sync (GUI mode only).  When set, each loop tick
-    // drains the bridge's outbound slot into session.send_clipboard() and
-    // pushes any reassembled viewer clipboard into the inbound slot for
-    // the GUI-thread ClipboardSync to apply.  CLI mode leaves this null
-    // (no QClipboard without a GUI event loop) → feature off.
+    // VIV-22 clipboard sync.  When set, each loop tick drains the bridge's
+    // outbound slot into session.send_clipboard() and pushes any reassembled
+    // viewer clipboard into the inbound slot for the other side to apply:
+    // the GUI thread's ClipboardSync, or in the Windows service agent its
+    // ServiceClipboard (VIV-201).  Plain CLI mode leaves this null (no
+    // clipboard owner without a GUI event loop) → feature off.
     std::shared_ptr<ClipboardBridge> clipboard;
 
     // Host key file.  Empty = the per-user default.  The Windows service

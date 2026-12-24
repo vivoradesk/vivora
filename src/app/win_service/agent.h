@@ -7,6 +7,7 @@
 
 #include "app/win_service/agent_link.h"
 #include "app/win_service/desktop_follower.h"
+#include "app/win_service/service_clipboard.h"
 #include "host/session/host_approval_gate.h"
 
 #include <atomic>
@@ -69,6 +70,16 @@ private:
     std::wstring                user_sid_;
     bool                        user_known_ = false;
     uint64_t                    last_user_check_ms_ = 0;
+
+    // VIV-201: the clipboard, served from the Win32 clipboard of our own
+    // window station (see service_clipboard.h for why not over link_).
+    // Shared only while someone is signed in and the Default desktop has
+    // input; the reason it is not is logged once per change.
+    void follow_clipboard_policy();
+    std::shared_ptr<ClipboardBridge>  clipboard_;
+    std::unique_ptr<ServiceClipboard> clipboard_sync_;
+    const char*                       clipboard_refusal_ = nullptr;
+    bool                              clipboard_state_known_ = false;
 };
 
 } // namespace vivora::win

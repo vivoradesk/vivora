@@ -31,6 +31,7 @@ struct OutputAcc {
     int32_t x = 0, y = 0;
     int32_t width = 0, height = 0;
     std::string name;
+    int32_t refresh_mhz = 0;
     bool got_geometry = false;
 };
 
@@ -54,11 +55,12 @@ void output_geometry(void* data, wl_output*, int32_t x, int32_t y,
 }
 
 void output_mode(void* data, wl_output*, uint32_t flags,
-                 int32_t width, int32_t height, int32_t /*refresh*/) {
+                 int32_t width, int32_t height, int32_t refresh) {
     if (!(flags & WL_OUTPUT_MODE_CURRENT)) return;
     auto* acc = static_cast<OutputAcc*>(data);
     acc->width = width;
     acc->height = height;
+    acc->refresh_mhz = refresh;
 }
 
 void output_done(void*, wl_output*) {}
@@ -130,6 +132,7 @@ std::vector<WaylandOutput> enumerate_wayland_outputs() {
         wo.width = acc.width;
         wo.height = acc.height;
         wo.name = acc.name;
+        wo.refresh_mhz = acc.refresh_mhz;
         wo.primary = (acc.x == 0 && acc.y == 0);  // origin output — best-effort
         result.push_back(std::move(wo));
         wl_output_destroy(out);

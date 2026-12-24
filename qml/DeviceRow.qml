@@ -28,6 +28,9 @@ Item {
     property string seen: ""
     property string peerCode: ""
     property bool   wakeable: false   // VIV-153
+    property string wakeHint: ""      // VIV-208: whether/how it can be woken now
+    property bool   waking: false     // VIV-204: a wake is in progress
+    property bool   relayOnly: false  // VIV-203: headless wake relay, nothing to connect to
 
     signal connectRequested(string devId, string devName)
     signal renameCommitted(string devId, string newName)
@@ -35,6 +38,7 @@ Item {
     signal removeRequested(string devId, string devName)
     signal verifyRequested(string devId, string devName)
     signal wakeRequested(string devId, string devName)   // VIV-153
+    signal wakeConnectRequested(string devId, string devName)   // VIV-205
 
     // VIV-115: `os` now holds the real OS pretty-name; show it as-is.  Legacy
     // rows stored as the bare tag get a plain platform name (no fake version)
@@ -205,7 +209,7 @@ Item {
                     // Meta line
                     Label {
                         Layout.fillWidth: true
-                        text: root.osLabel(root.os) + "  ·  "
+                        text: (root.relayOnly ? "Wakes your computers on its network" : root.osLabel(root.os)) + "  ·  "
                               + (root.current ? "This device"
                                  : root.online ? "Online now"
                                  : "Last seen " + root.seen)
@@ -223,7 +227,7 @@ Item {
 
                     // Connect button (online, non-current)
                     Rectangle {
-                        visible: root.online && !root.current && !root.editing
+                        visible: root.online && !root.current && !root.editing && !root.relayOnly
                         Layout.preferredHeight: 28
                         Layout.preferredWidth: connRow.implicitWidth + 22
                         radius: 7
@@ -255,10 +259,46 @@ Item {
                         }
                     }
 
+                    // Wake and connect (offline, wakeable) -- VIV-205
+                    Rectangle {
+                        visible: !root.online && !root.current && root.wakeable
+                                 && !root.waking && !root.editing
+                        Layout.preferredHeight: 28
+                        Layout.preferredWidth: wakeRow.implicitWidth + 22
+                        radius: 7
+                        color: wakeHover.containsMouse ? root.pal.ink : root.pal.paper
+                        border.width: 1
+                        border.color: wakeHover.containsMouse ? root.pal.ink : root.pal.hairStrong
+                        Row {
+                            id: wakeRow
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Glyph { name: "spark"; size: 13
+                                    color: wakeHover.containsMouse ? root.pal.paper : root.pal.ink
+                                    anchors.verticalCenter: parent.verticalCenter }
+                            Label {
+                                text: "Wake & connect"
+                                color: wakeHover.containsMouse ? root.pal.paper : root.pal.ink
+                                font.family: root.pal.sans
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                        MouseArea {
+                            id: wakeHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.wakeConnectRequested(root.devId, root.devName)
+                        }
+                    }
+
                     // Offline tag
                     Label {
-                        visible: !root.online && !root.current
-                        text: "OFFLINE"
+                        // Next to "Wake & connect" the tag only crowds the row.
+                        visible: !root.online && !root.current && (!root.wakeable || root.waking)
+                        text: root.waking ? "WAKING…" : "OFFLINE"
                         color: root.pal.inkFaint
                         font.family: root.pal.mono
                         font.pixelSize: 10
@@ -335,7 +375,9 @@ Item {
             Layout.fillWidth: true
             Layout.leftMargin: 46
             Layout.bottomMargin: 4
-            text: "Device is offline. It will appear available next time it connects."
+            text: root.waking ? "Waiting for it to come online…"
+                  : root.wakeable && root.wakeHint !== "" ? "Device is offline. " + root.wakeHint
+                  : "Device is offline. It will appear available next time it connects."
             color: root.pal.inkFaint
             font.family: root.pal.mono
             font.pixelSize: 11

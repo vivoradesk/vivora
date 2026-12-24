@@ -149,6 +149,7 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         gui/address_book.cpp
         gui/cloud_client.cpp
         gui/wake_on_lan.cpp
+        gui/wake_readiness.cpp
         gui/device_mesh_model.cpp
         gui/update_checker.cpp
         gui/announcements_client.cpp
@@ -174,6 +175,13 @@ if(WIN32 OR APPLE OR (UNIX AND NOT APPLE))
         target_sources(vivora PRIVATE gui/autostart_win.cpp)
     elseif(UNIX AND NOT APPLE)
         target_sources(vivora PRIVATE gui/autostart_linux.cpp)
+    endif()
+    # Wake-on-LAN readiness check (VIV-207): PowerShell on Windows, ethtool /
+    # pmset elsewhere.
+    if(WIN32)
+        target_sources(vivora PRIVATE gui/wake_readiness_win.cpp)
+    else()
+        target_sources(vivora PRIVATE gui/wake_readiness_posix.cpp)
     endif()
     if(APPLE)
         # Raising an LSUIElement app that something else launched.
@@ -445,6 +453,9 @@ if(UNIX AND NOT APPLE)
     # expose displays programmatically).  Optional: on a non-Wayland/X11 host
     # the helper simply returns an empty list and we advertise one display.
     pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+    # Compiles the host's keyboard layouts so text from a phone can be typed
+    # with the right keys (VIV-202).  Qt's xcb platform needs it anyway.
+    pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
 
     target_sources(vivora PRIVATE
         linux_view_platform.cpp
@@ -469,6 +480,10 @@ if(UNIX AND NOT APPLE)
         ${CMAKE_SOURCE_DIR}/src/host/encode/linux_encoder.cpp
         ${CMAKE_SOURCE_DIR}/src/host/encode/nvenc_linux_encoder.cpp
         ${CMAKE_SOURCE_DIR}/src/host/input/input_injector_linux.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/input/linux_text_typer.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/input/xkb_text_map.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/input/gnome_layout_indicator.cpp
+        ${CMAKE_SOURCE_DIR}/src/host/input/text_layouts.cpp
     )
     target_include_directories(vivora PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/nvenc
@@ -480,6 +495,7 @@ if(UNIX AND NOT APPLE)
         PkgConfig::LIBAV
         PkgConfig::LIBVA
         PkgConfig::DBUS
+        PkgConfig::XKBCOMMON
         ${CMAKE_DL_LIBS}
     )
     if(WAYLAND_CLIENT_FOUND)
@@ -500,6 +516,7 @@ if(WIN32)
         win_service/machine_store.cpp
         win_service/provisioning.cpp
         win_service/service.cpp
+        win_service/service_clipboard.cpp
         win_service/user_session.cpp
     )
     # Host-side sources (Windows DXGI/AMF/NVENC/QSV + SendInput)
