@@ -253,6 +253,14 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
     int shape_sends_remaining = 0;
     auto last_shape_send = Clock::now() - std::chrono::seconds(1);
     static constexpr int64_t SHAPE_RETRY_MS = 100;
+    // VIV-216: the cursor position goes out when it changes, and again at
+    // this interval so a lost packet heals.  Sending it every loop pass
+    // flooded viewers with thousands of packets a second, because the loop
+    // spins between frames.
+    static constexpr int64_t CURSOR_KEEPALIVE_MS = 250;
+    protocol::CursorPositionMessage last_cursor_sent{};
+    bool cursor_sent_once = false;
+    Clock::time_point last_cursor_send{};
 
     // Retx-rate tracking: fed into bitrate controller as a congestion
     // signal in addition to client-reported FEC loss.
@@ -1244,7 +1252,19 @@ int run_host_loop(HostPlatform& platform, const HostLoopConfig& cfg) {
                 pos.y_norm   = cstate.y_norm;
                 pos.visible  = cstate.visible;
                 pos.shape_id = cstate.shape_id;
-                session.send_cursor_position(pos);
+                const auto tnow = Clock::now();
+                const bool changed = !cursor_sent_once
+                    || pos.x_norm != last_cursor_sent.x_norm
+                    || pos.y_norm != last_cursor_sent.y_norm
+                    || pos.visible != last_cursor_sent.visible
+                    || pos.shape_id != last_cursor_sent.shape_id;
+                if (changed || std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   tnow - last_cursor_send).count() >= CURSOR_KEEPALIVE_MS) {
+                    session.send_cursor_position(pos);
+                    last_cursor_sent  = pos;
+                    cursor_sent_once  = true;
+                    last_cursor_send  = tnow;
+                }
             }
         }
 
