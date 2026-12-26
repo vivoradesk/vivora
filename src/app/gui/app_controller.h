@@ -453,6 +453,9 @@ private:
     // Shared with the HostWorker thread.  Holds per-client approval
     // state and the callback we wire to bounce notifications back into
     // the GUI thread (where QML can show the approval dialog).
+    // The approval policy and prompt for a waiting viewer (VIV-53, VIV-186).
+    void handleIncomingViewer(const QString& k, const QString& code, const QString& pubkey,
+                              const QString& ip, const QString& name, bool view_only);
     std::shared_ptr<vivora::host::HostApprovalGate> approvalGate_;
     // VIV-151: live password logins, by approval-gate key.
     struct PasswordSession {

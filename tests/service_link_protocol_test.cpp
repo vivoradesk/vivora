@@ -98,6 +98,30 @@ int main() {
         CHECK(!dd.next(m) && dd.bad());
     }
 
+    // VIV-186: the approval question and its answer survive the trip.
+    {
+        Msg q;
+        q.type = MsgType::ApprovalAsk;
+        q.client_key = 0xC0A80127ULL << 16 | 50000;
+        q.name = "brave-otter-1234"; q.path = std::string(64, 'a');
+        q.text = "192.168.1.39:50000"; q.from = "iPhone"; q.incoming = 1;
+        Msg r;
+        r.type = MsgType::ApprovalReply; r.client_key = q.client_key; r.incoming = 1;
+        r.count = kGrantInput | kGrantFiles;
+        std::vector<uint8_t> w = encode(q);
+        const auto wr = encode(r);
+        w.insert(w.end(), wr.begin(), wr.end());
+        Decoder dd;
+        dd.feed(w.data(), w.size());
+        Msg m1, m2;
+        CHECK(dd.next(m1) && dd.next(m2));
+        CHECK(m1.type == MsgType::ApprovalAsk && m1.client_key == q.client_key);
+        CHECK(m1.name == q.name && m1.path == q.path && m1.text == q.text);
+        CHECK(m1.from == "iPhone" && m1.incoming == 1);
+        CHECK(m2.type == MsgType::ApprovalReply && m2.incoming == 1);
+        CHECK(m2.count == (kGrantInput | kGrantFiles));
+    }
+
     if (g_fail) { std::printf("%d check(s) failed\n", g_fail); return 1; }
     std::printf("service_link_protocol_test: all passed\n");
     return 0;

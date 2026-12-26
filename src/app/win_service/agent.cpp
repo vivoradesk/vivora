@@ -75,6 +75,7 @@ bool AgentContext::begin() {
         id.wipe();
     }
     psk_stamp_ = file_stamp(psk_path_);
+    has_psk_.store(psk_stamp_ != 0);
     publish_access_password_state(psk_stamp_ != 0);
 
     follower_.sync();
@@ -100,6 +101,35 @@ bool AgentContext::begin() {
     chat_  = std::make_shared<ChatBridge>();
     files_ = std::make_shared<FileBridge>();
     link_  = std::make_unique<AgentLink>(chat_, files_, &viewers_);
+    // VIV-186: the person at the machine answers for viewers we don't know.
+    link_->on_approval_reply = [this](uint64_t key, bool accept, uint32_t g) {
+        {
+            std::lock_guard<std::mutex> lock(asked_mu_);
+            if (!asked_.erase(key)) return;   // answered already, or gone
+        }
+        if (accept) {
+            gate_->set_grant(key, host::CapabilityGrant{
+                (g & svclink::kGrantInput) != 0, (g & svclink::kGrantClipboard) != 0,
+                (g & svclink::kGrantAudio) != 0, (g & svclink::kGrantFiles) != 0});
+            gate_->set_state(key, host::ApprovalState::Approved);
+            log::info(TAG, "Viewer at key=%llu accepted at the machine (grants %u)",
+                      static_cast<unsigned long long>(key), g);
+        } else {
+            gate_->set_state(key, host::ApprovalState::Rejected);
+            log::info(TAG, "Viewer at key=%llu declined at the machine",
+                      static_cast<unsigned long long>(key));
+        }
+    };
+    link_->on_window_lost = [this] {
+        std::unordered_set<uint64_t> lost;
+        {
+            std::lock_guard<std::mutex> lock(asked_mu_);
+            lost.swap(asked_);
+        }
+        for (uint64_t key : lost) refuse(key);
+        if (!lost.empty())
+            log::info(TAG, "Window closed with %zu viewer(s) unanswered; refused", lost.size());
+    };
     DWORD session = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &session);
     follow_user();
@@ -112,10 +142,21 @@ bool AgentContext::begin() {
     clipboard_sync_->start();
 
     gate_ = std::make_shared<host::HostApprovalGate>();
-    gate_->set_callback([this](uint64_t key, const std::string&, const std::string& pubkey_hex,
-                               const std::string& ip_port, const std::string&,
-                               bool /*view_only*/) {
-        decide(key, pubkey_hex, ip_port);
+    gate_->set_callback([this](uint64_t key, const std::string& peer_code,
+                               const std::string& pubkey_hex, const std::string& ip_port,
+                               const std::string& device_name, bool view_only) {
+        decide(key, peer_code, pubkey_hex, ip_port, device_name, view_only);
+    });
+    // A viewer we asked about left before an answer: take the question down.
+    gate_->set_ended_callback([this](uint64_t key) {
+        {
+            std::lock_guard<std::mutex> lock(asked_mu_);
+            if (!asked_.erase(key)) return;
+        }
+        svclink::Msg m;
+        m.type       = svclink::MsgType::ApprovalWithdrawn;
+        m.client_key = key;
+        link_->post(std::move(m));
     });
     // A viewer that got in with the access password skips it next time, as
     // with the GUI host's "Remember password devices" (on by default there
@@ -134,8 +175,16 @@ bool AgentContext::begin() {
     return true;
 }
 
-void AgentContext::decide(uint64_t key, const std::string& pubkey_hex,
-                          const std::string& ip_port) {
+void AgentContext::refuse(uint64_t key) {
+    // Told to bring the access password when there is one (VIV-196), so
+    // its window can ask for it.
+    gate_->set_state(key, has_psk_.load() ? host::ApprovalState::PasswordRequired
+                                          : host::ApprovalState::Rejected);
+}
+
+void AgentContext::decide(uint64_t key, const std::string& peer_code,
+                          const std::string& pubkey_hex, const std::string& ip_port,
+                          const std::string& device_name, bool view_only) {
     // Re-read every time: an admin editing the file takes effect on the next
     // connection, and a removed key is out at once.
     const bool trusted = load_trusted_peers().count(pubkey_hex) != 0;
@@ -147,13 +196,31 @@ void AgentContext::decide(uint64_t key, const std::string& pubkey_hex,
         gate_->set_state(key, host::ApprovalState::Approved);
         log::info(TAG, "%s viewer %.16s… from %s let in",
                   trusted ? "Trusted" : "Remembered", pubkey_hex.c_str(), ip_port.c_str());
+    } else if (link_ && link_->window_connected() && !user_sid_.empty()
+               && follower_.current() == L"Default") {
+        // VIV-186: someone is signed in, at their own desktop, with Vivora
+        // open: ask them, as the app does when it hosts.  The viewer waits
+        // in Pending until the answer, or until it or the window goes.
+        {
+            std::lock_guard<std::mutex> lock(asked_mu_);
+            asked_.insert(key);
+        }
+        svclink::Msg m;
+        m.type       = svclink::MsgType::ApprovalAsk;
+        m.client_key = key;
+        m.name       = peer_code;
+        m.path       = pubkey_hex;
+        m.text       = ip_port;
+        m.from       = device_name;
+        m.incoming   = view_only ? 1 : 0;
+        link_->post(std::move(m));
+        log::info(TAG, "Unknown viewer %.16s… from %s: asking the signed-in user",
+                  pubkey_hex.c_str(), ip_port.c_str());
     } else {
-        // Nobody is guaranteed to be at the machine to approve, so an unknown
-        // viewer is refused outright -- told to bring the access password
-        // when there is one (VIV-196), so its window can ask for it.
-        gate_->set_state(key, psk_stamp_ != 0 ? host::ApprovalState::PasswordRequired
-                                              : host::ApprovalState::Rejected);
-        log::warn(TAG, "Unknown viewer %s from %s refused (not in trusted_peers.txt)",
+        // Nobody can answer: no window, nobody signed in, or the lock screen
+        // (or a UAC prompt) has the input desktop.  Refuse outright.
+        refuse(key);
+        log::warn(TAG, "Unknown viewer %s from %s refused (nobody to ask, not in trusted_peers.txt)",
                   pubkey_hex.c_str(), ip_port.c_str());
     }
 }
@@ -228,6 +295,7 @@ void AgentContext::apply(HostLoopConfig& cfg) {
             const uint64_t stamp = file_stamp(psk_path_);
             if (stamp != psk_stamp_) {
                 psk_stamp_ = stamp;
+                has_psk_.store(stamp != 0);
                 psk_reload_.store(true);
                 // Devices remembered under the old password must ask again.
                 forget_remembered_peers();
