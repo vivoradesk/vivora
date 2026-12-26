@@ -359,6 +359,20 @@ bool ClientSession::establish(bool is_reconnect) {
                     (lookup_lan_[i].ip >> 16) & 0xff, (lookup_lan_[i].ip >> 24) & 0xff,
                     lookup_lan_[i].port);
             }
+        } else if (host_addr_.ip == 0) {
+            // No explicit address to fall back on (the GUI and the phones
+            // always dial by code): say why instead of trying 0.0.0.0 and
+            // reporting "Invalid host IP" (VIV-187).
+            if (lookup_outcome_ == LookupOutcome::NotRegistered) {
+                log::warn("ClientSession", "Peer is offline (not registered at rendezvous)");
+                last_error_ = "That computer is offline. Make sure it's on, Vivora is "
+                              "running there, and it's connected to the internet.";
+            } else {
+                log::warn("ClientSession", "Rendezvous server did not answer");
+                last_error_ = "Couldn't reach the Vivora server. Check this device's "
+                              "internet connection.";
+            }
+            return false;
         } else {
             log::warn("ClientSession",
                 "Rendezvous lookup failed — falling back to --view target");
@@ -2218,6 +2232,7 @@ bool ClientSession::lookup_via_rendezvous(net::SocketAddr& out, uint8_t out_pk[3
     }
     if (txlen == 0) return false;
 
+    lookup_outcome_ = LookupOutcome::NoAnswer;
     // Retry every 200 ms for up to 3 s.  Drains the main socket's recv
     // queue between attempts so we catch the answer the moment it lands.
     const auto start = std::chrono::steady_clock::now();
@@ -2282,8 +2297,10 @@ bool ClientSession::lookup_via_rendezvous(net::SocketAddr& out, uint8_t out_pk[3
                             log::info("ClientSession",
                                 "Using rendezvous-minted relay session_id");
                         }
+                        lookup_outcome_ = LookupOutcome::Found;
                         return true;
                     } else {
+                        lookup_outcome_ = LookupOutcome::NotRegistered;
                         log::warn("ClientSession",
                             "Peer not registered at rendezvous (yet?)");
                         // Keep retrying — host might come online in-window.

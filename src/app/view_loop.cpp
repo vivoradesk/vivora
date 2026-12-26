@@ -1151,7 +1151,19 @@ bool ViewLoopState::init(ViewPlatform& platform, const ViewLoopConfig& cfg) {
                 // does not know.  Both mean "we never found anything to talk
                 // to", which no relay can help with.
                 init_error_ = session_.last_error();
-                connect_failure_ = ConnectFailure::PeerNotFound;
+                using LO = client::ClientSession::LookupOutcome;
+                const LO lo = session_.lookup_outcome();
+                if (lo == LO::NotRegistered) {
+                    connect_failure_ = ConnectFailure::PeerOffline;
+                    // Name the computer when we know it (VIV-187).
+                    if (!peer_label_.empty())
+                        init_error_ = peer_label_ + " is offline. Make sure it's on, "
+                            "Vivora is running there, and it's connected to the internet.";
+                } else if (lo == LO::NoAnswer) {
+                    connect_failure_ = ConnectFailure::RendezvousUnreachable;
+                } else {
+                    connect_failure_ = ConnectFailure::PeerNotFound;
+                }
             } else if (!init_error_.empty()) {
                 // Something earlier already explained itself (rendezvous DNS).
             } else {
