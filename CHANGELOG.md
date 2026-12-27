@@ -63,6 +63,14 @@ chat and view-only sessions. Also lower latency on every host.
   refuse; it now uses the system's.
 - Linux host: sharing restarts on its own when the screencast stops (after
   suspend, or when it is stopped from the GNOME indicator).
+- Windows service without an access password: a viewer it doesn't know is
+  now asked about on the signed-in user's screen, instead of never getting in.
+- A host no longer floods its viewers with cursor-position packets (about
+  7000 a second, 3.5 Mbps); it sends the position only when it moves.
+- Connecting to a computer that is offline says so, instead of
+  "Invalid host IP: 0.0.0.0".
+- macOS viewer: the stream window closes on the first click of its close
+  button.
 - A host that failed to start can be started again without restarting the app.
 - A held key or mouse button can no longer stay stuck when its release is lost.
 - LAN connections reach the host's real address, and a reconnect no longer
