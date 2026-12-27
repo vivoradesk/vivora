@@ -1612,7 +1612,9 @@ void HostSession::send_cursor_position(const protocol::CursorPositionMessage& ms
     pkt.header.payload_len = static_cast<uint16_t>(pkt.payload.size());
     auto wire = pkt.serialize();
     for (auto& [addr, client] : clients_) {
-        if (!client.handshake_complete) continue;
+        // Not before approval: where the mouse is says what the person at
+        // the machine is doing (VIV-216).
+        if (!client.handshake_complete || !client.approved) continue;
         send_sealed(client, wire);
     }
 }

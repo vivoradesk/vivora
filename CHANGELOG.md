@@ -28,7 +28,18 @@ chat and view-only sessions. Also lower latency on every host.
 - **View-only sessions.** The viewer can ask for one (▾ next to Connect), and
   the host shows that the viewer can only watch.
 - **Wake-on-LAN** for devices on your account, sent by another of your devices
-  on the same network.
+  on the same network. With Pro, also over the internet: any of your devices
+  that is online on the sleeping computer's network sends it, and **Wake and
+  connect** connects as soon as the computer is up. Settings shows whether a
+  computer is ready to be woken.
+- **Phone apps** for Android and iOS (separate downloads), with touch and
+  trackpad modes, a special-keys bar, chat and the access password. This
+  computer's code shows as a QR code for the phone to scan.
+- **Type in any language from a phone or an input method.** Text arrives as
+  typed, whatever keyboard layout the host has, and the host switches to the
+  phone keyboard's language where it can.
+- **Crash reports**, off by default. When turned on in Settings, a crash sends
+  a report so the bug can be fixed.
 - **One Connect button.** The password prompt opens on its own when the host
   asks for one.
 
@@ -57,6 +68,10 @@ chat and view-only sessions. Also lower latency on every host.
 - LAN connections reach the host's real address, and a reconnect no longer
   counts as a second viewer.
 - The bandwidth probe is smaller and accounts for loss.
+- Networks that drop full-size packets (some VPNs and mobile links) get
+  smaller video packets instead of a frozen picture.
+- Windows service: the clipboard works with viewers, and stays closed while
+  the computer is locked.
 - Renaming a device sticks and reaches the hosts it connects to.
 - Signing out removes this device from your account.
 - A portable copy no longer takes over start at login.

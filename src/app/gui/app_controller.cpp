@@ -145,6 +145,10 @@ vivora::EncoderKind encoder_kind_for_index(int idx) {
 } // namespace
 
 
+// VIV-186: approval keys the Vivora service asked about, as opposed to our
+// own host's gate keys (plain numbers).
+static constexpr const char* kServiceKeyPrefix = "svc:";
+
 AppController::AppController(QObject* parent) : QObject(parent) {
     settings_   = std::make_unique<Settings>(this);
     peers_      = std::make_unique<AddressBook>(this);
@@ -168,8 +172,29 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         serviceLink_->onFileEvent = [this](const vivora::host::HostFileEvent& he) {
             deliverHostFileEvent(he);
         };
+        // VIV-186: the service puts viewers it doesn't know to the person here.
+        serviceLink_->onApprovalAsk = [this](const vivora::svclink::Msg& m) {
+            handleIncomingViewer(QString(kServiceKeyPrefix) + QString::number(m.client_key),
+                                 QString::fromStdString(m.name), QString::fromStdString(m.path),
+                                 QString::fromStdString(m.text), QString::fromStdString(m.from),
+                                 m.incoming != 0);
+        };
+        serviceLink_->onApprovalWithdrawn = [this](uint64_t key) {
+            const QString k = QString(kServiceKeyPrefix) + QString::number(key);
+            if (pendingApprovals_.remove(k)) emit connectionApprovalWithdrawn(k);
+        };
         connect(serviceLink_.get(), &ServiceLink::connectedChanged,
                 this, &AppController::serviceLinkedChanged);
+        // The service refuses whatever it asked once the link drops; take
+        // those prompts down here too.
+        connect(serviceLink_.get(), &ServiceLink::connectedChanged, this, [this] {
+            if (serviceLink_->connected()) return;
+            for (const QString& k : pendingApprovals_.keys()) {
+                if (!k.startsWith(kServiceKeyPrefix)) continue;
+                pendingApprovals_.remove(k);
+                emit connectionApprovalWithdrawn(k);
+            }
+        });
         connect(serviceLink_.get(), &ServiceLink::viewersChanged, this, [this] {
             clientCount_ = serviceLink_->viewers();
             emit clientCountChanged();
@@ -211,67 +236,7 @@ AppController::AppController(QObject* parent) : QObject(parent) {
         QString ip       = QString::fromStdString(ip_port);
         QString name     = QString::fromStdString(device_name);
         QMetaObject::invokeMethod(this, [this, k, code, pubkey, ip, name, view_only] {
-            // Apply the approval policy here (GUI thread) so HostSession
-            // stays dumb — it just reports Pending, we decide.
-            //   0 = always_prompt        → show dialog
-            //   1 = prompt_unknown_only  → auto-accept recognised pubkeys
-            //
-            // There used to be a third, "auto-accept", and it was the same
-            // branch: it also prompted for an unknown key, because a leaked
-            // peer code must never grant silent access.  So it promised
-            // something the product would not do, on a security setting.
-            // Removed; a stored 2 now reads as 1.
-            // A per-peer "trusted" flag (don't-ask-again) auto-accepts in
-            // any mode.  recognised/seen drive the dialog's trust card.
-            const auto* peer = (!pubkey.isEmpty() && peers_)
-                               ? peers_->findByPubkey(pubkey) : nullptr;
-            const bool recognized = peer != nullptr;
-            const int  seenCount  = peer ? peer->seen : 0;
-            const bool trusted    = peer && peer->trusted;
-            const int  mode       = settings_ ? settings_->approvalMode() : 0;
-
-            // VIV-52: the viewer's pubkey is a current member of THIS
-            // account's device list (and not key_changed).  Own devices
-            // skip the prompt in EVERY mode — account membership overrides
-            // approvalMode.  Empty pubkey / signed-out / empty mesh → false,
-            // so this never widens today's behaviour for non-account peers.
-            const bool accountDevice = myDevices_ && !pubkey.isEmpty()
-                                       && myDevices_->containsActivePubkey(pubkey);
-
-            // Stash the identity so approve/reject can record + optionally
-            // pin the viewer once the user (or the auto path) decides.
-            pendingApprovals_.insert(k, qMakePair(pubkey, code));
-
-            const bool autoAccept = accountDevice
-                || trusted
-                || (mode == 1 && recognized);
-            if (autoAccept) {
-                // An account device with no address-book row gets FULL
-                // control (input, clipboard, audio and files) — the fixed
-                // product decision for own-device auto-accept.  If a peer row
-                // already exists, keep reusing its stored grant (VIV-60) so a
-                // view-only trusted peer stays view-only.
-                // VIV-39: a stored grantFile=false predates file transfer (the
-                // toggle could not be switched on), so it is no real choice;
-                // follow the input grant there instead.
-                const bool gi = peer ? peer->grantInput     : true;
-                const bool gc = peer ? peer->grantClipboard : true;
-                const bool ga = peer ? peer->grantAudio     : true;
-                const bool gf = peer ? (peer->grantFile || peer->grantInput) : true;
-                if (accountDevice && !peer)
-                    approveConnection(k, false, true, true, true, true);
-                else
-                    approveConnection(k, false, gi, gc, ga, gf);
-                return;
-            }
-            // System notification so the user notices the prompt when the
-            // main window is hidden / in the background (VIV-55).  The OS
-            // notification carries the default alert sound.
-            if (tray_) tray_->notify("Vivora — incoming connection",
-                QString("A peer (%1) wants to view your desktop.").arg(ip));
-            emit connectionApprovalRequested(k, code, pubkey, ip,
-                                             recognized, seenCount, name,
-                                             view_only);
+            handleIncomingViewer(k, code, pubkey, ip, name, view_only);
         }, Qt::QueuedConnection);
     });
     // VIV-151: a viewer got in with the unattended-access password.  Nobody
@@ -1406,18 +1371,102 @@ void AppController::showMainWindow() {
     emit showWindowRequested();
 }
 
+// A viewer is waiting to be let in: from our own host's approval gate, or
+// (key "svc:<n>") from the Vivora service, which has no window to ask in
+// (VIV-186).  Either way the same policy and the same dialog.
+void AppController::handleIncomingViewer(const QString& k, const QString& code,
+                                         const QString& pubkey, const QString& ip,
+                                         const QString& name, bool view_only) {
+    // Apply the approval policy here (GUI thread) so HostSession
+    // stays dumb — it just reports Pending, we decide.
+    //   0 = always_prompt        → show dialog
+    //   1 = prompt_unknown_only  → auto-accept recognised pubkeys
+    //
+    // There used to be a third, "auto-accept", and it was the same
+    // branch: it also prompted for an unknown key, because a leaked
+    // peer code must never grant silent access.  So it promised
+    // something the product would not do, on a security setting.
+    // Removed; a stored 2 now reads as 1.
+    // A per-peer "trusted" flag (don't-ask-again) auto-accepts in
+    // any mode.  recognised/seen drive the dialog's trust card.
+    const auto* peer = (!pubkey.isEmpty() && peers_)
+                       ? peers_->findByPubkey(pubkey) : nullptr;
+    const bool recognized = peer != nullptr;
+    const int  seenCount  = peer ? peer->seen : 0;
+    const bool trusted    = peer && peer->trusted;
+    const int  mode       = settings_ ? settings_->approvalMode() : 0;
+
+    // VIV-52: the viewer's pubkey is a current member of THIS
+    // account's device list (and not key_changed).  Own devices
+    // skip the prompt in EVERY mode — account membership overrides
+    // approvalMode.  Empty pubkey / signed-out / empty mesh → false,
+    // so this never widens today's behaviour for non-account peers.
+    const bool accountDevice = myDevices_ && !pubkey.isEmpty()
+                               && myDevices_->containsActivePubkey(pubkey);
+
+    // Stash the identity so approve/reject can record + optionally
+    // pin the viewer once the user (or the auto path) decides.
+    pendingApprovals_.insert(k, qMakePair(pubkey, code));
+
+    const bool autoAccept = accountDevice
+        || trusted
+        || (mode == 1 && recognized);
+    if (autoAccept) {
+        // An account device with no address-book row gets FULL
+        // control (input, clipboard, audio and files) — the fixed
+        // product decision for own-device auto-accept.  If a peer row
+        // already exists, keep reusing its stored grant (VIV-60) so a
+        // view-only trusted peer stays view-only.
+        // VIV-39: a stored grantFile=false predates file transfer (the
+        // toggle could not be switched on), so it is no real choice;
+        // follow the input grant there instead.
+        const bool gi = peer ? peer->grantInput     : true;
+        const bool gc = peer ? peer->grantClipboard : true;
+        const bool ga = peer ? peer->grantAudio     : true;
+        const bool gf = peer ? (peer->grantFile || peer->grantInput) : true;
+        if (accountDevice && !peer)
+            approveConnection(k, false, true, true, true, true);
+        else
+            approveConnection(k, false, gi, gc, ga, gf);
+        return;
+    }
+    // System notification so the user notices the prompt when the
+    // main window is hidden / in the background (VIV-55).  The OS
+    // notification carries the default alert sound.
+    if (tray_) tray_->notify("Vivora — incoming connection",
+        QString("A peer (%1) wants to view your desktop.").arg(ip));
+    emit connectionApprovalRequested(k, code, pubkey, ip,
+                                     recognized, seenCount, name,
+                                     view_only);
+}
+
 void AppController::approveConnection(const QString& key, bool remember,
                                       bool input, bool clipboard,
                                       bool audio, bool fileTransfer) {
-    if (!approvalGate_) return;
     bool ok = false;
-    uint64_t k = key.toULongLong(&ok);
-    if (!ok) return;
-    // Record the capability grant before flipping to Approved so HostSession
-    // reads the right grant on the transition (VIV-60/VIV-65).
-    approvalGate_->set_grant(k, vivora::host::CapabilityGrant{
-        input, clipboard, audio, fileTransfer});
-    approvalGate_->set_state(k, vivora::host::ApprovalState::Approved);
+    uint64_t k = 0;
+    if (key.startsWith(kServiceKeyPrefix)) {
+        // VIV-186: the service asked; it holds the viewer and applies the grant.
+        k = key.mid(int(std::strlen(kServiceKeyPrefix))).toULongLong(&ok);
+        if (!ok || !serviceLink_) return;
+        uint32_t g = 0;
+        if (input)        g |= vivora::svclink::kGrantInput;
+        if (clipboard)    g |= vivora::svclink::kGrantClipboard;
+        if (audio)        g |= vivora::svclink::kGrantAudio;
+        if (fileTransfer) g |= vivora::svclink::kGrantFiles;
+        if (!serviceLink_->sendApprovalReply(k, true, g))
+            log::warn("AppController", "Service link gone; the accept for key=%llu was lost",
+                      static_cast<unsigned long long>(k));
+    } else {
+        if (!approvalGate_) return;
+        k = key.toULongLong(&ok);
+        if (!ok) return;
+        // Record the capability grant before flipping to Approved so HostSession
+        // reads the right grant on the transition (VIV-60/VIV-65).
+        approvalGate_->set_grant(k, vivora::host::CapabilityGrant{
+            input, clipboard, audio, fileTransfer});
+        approvalGate_->set_state(k, vivora::host::ApprovalState::Approved);
+    }
 
     // Record the viewer in the address book (seen++, surfaces under Recent
     // as an incoming ↓ peer) and, if the user ticked "don't ask again", pin
@@ -1441,11 +1490,18 @@ void AppController::approveConnection(const QString& key, bool remember,
 }
 
 void AppController::rejectConnection(const QString& key) {
-    if (!approvalGate_) return;
     bool ok = false;
-    uint64_t k = key.toULongLong(&ok);
-    if (!ok) return;
-    approvalGate_->set_state(k, vivora::host::ApprovalState::Rejected);
+    uint64_t k = 0;
+    if (key.startsWith(kServiceKeyPrefix)) {
+        k = key.mid(int(std::strlen(kServiceKeyPrefix))).toULongLong(&ok);
+        if (!ok || !serviceLink_) return;
+        serviceLink_->sendApprovalReply(k, false, 0);   // VIV-186
+    } else {
+        if (!approvalGate_) return;
+        k = key.toULongLong(&ok);
+        if (!ok) return;
+        approvalGate_->set_state(k, vivora::host::ApprovalState::Rejected);
+    }
     pendingApprovals_.remove(key);
     log::info("AppController", "Rejected connection key=%llu",
               static_cast<unsigned long long>(k));

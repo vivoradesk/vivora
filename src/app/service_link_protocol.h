@@ -27,10 +27,19 @@ enum class MsgType : uint8_t {
     ChatIn     = 1,    // from, text
     FileEvent  = 2,    // a host::HostFileEvent, flattened
     Viewers    = 3,    // count: approved viewers attached right now
+    // VIV-186: a viewer with no password and no trust wants in.  The person
+    // at the machine answers in the window, as for the app's own host.
+    //   client_key = the approval-gate key, name = peer code, path = pubkey
+    //   hex, text = ip:port, from = device name, incoming = view-only asked
+    ApprovalAsk       = 4,
+    ApprovalWithdrawn = 5,  // client_key: that viewer left; drop the prompt
     // window -> agent
     ChatOut    = 10,   // text
     FileSend   = 11,   // path: offer this file to every viewer
     FileCancel = 12,   // client_key, id, incoming
+    // VIV-186: the answer to ApprovalAsk.  client_key; incoming = 1 accept,
+    // 0 decline; count = the grant, kGrant* bits.
+    ApprovalReply = 13,
 };
 
 struct Msg {
@@ -44,6 +53,12 @@ struct Msg {
     uint8_t     ev_type = 0;     // FileTransferEngine::Event::Type
     std::string from, text, name, path, error;
 };
+
+// ApprovalReply grant bits (host::CapabilityGrant).
+constexpr uint32_t kGrantInput     = 1u << 0;
+constexpr uint32_t kGrantClipboard = 1u << 1;
+constexpr uint32_t kGrantAudio     = 1u << 2;
+constexpr uint32_t kGrantFiles     = 1u << 3;
 
 constexpr size_t kMaxFrame  = 64 * 1024;
 constexpr size_t kMaxString = 16 * 1024;

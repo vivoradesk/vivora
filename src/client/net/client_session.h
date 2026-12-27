@@ -246,6 +246,11 @@ public:
     // Every connect failure used to collapse into one tray balloon that said
     // "Could not connect" and nothing else.
     const std::string& last_error() const { return last_error_; }
+    // How the last rendezvous lookup ended, so the caller can say why a
+    // connect by code failed: the host is offline, or the server itself
+    // never answered (VIV-187).
+    enum class LookupOutcome { NotTried, Found, NotRegistered, NoAnswer };
+    LookupOutcome lookup_outcome() const { return lookup_outcome_; }
     // The relay answered our BIND with a refusal (VIV-143): the license we
     // attached is missing, expired or not Pro, or the session is already
     // taken.  The GUI says so instead of reporting a blocked network.
@@ -446,6 +451,7 @@ private:
     // caller (VIV-54).  Everything else the reconnect needs (host key, peer
     // code, rendezvous/relay endpoints) is already held in the setters below.
     std::string last_error_;   // user-facing reason start() failed
+    LookupOutcome lookup_outcome_ = LookupOutcome::NotTried;
     std::string host_ip_;
     std::string device_name_;  // VIV-178; empty = gethostname()
     uint16_t    port_ = 0;

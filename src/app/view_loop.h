@@ -151,6 +151,7 @@ public:
         PasswordLocked,         // ...and is refusing more attempts for now
         NoPassword,             // the host has no access password set
         PasswordRequired,       // nobody can accept there; its password would (VIV-196)
+        PeerOffline,            // the code is known, but that host isn't online now (VIV-187)
     };
     ConnectFailure connect_failure() const { return connect_failure_; }
 
