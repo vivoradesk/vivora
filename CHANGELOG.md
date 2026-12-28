@@ -32,9 +32,9 @@ chat and view-only sessions. Also lower latency on every host.
   that is online on the sleeping computer's network sends it, and **Wake and
   connect** connects as soon as the computer is up. Settings shows whether a
   computer is ready to be woken.
-- **Phone apps** for Android and iOS (separate downloads), with touch and
-  trackpad modes, a special-keys bar, chat and the access password. This
-  computer's code shows as a QR code for the phone to scan.
+- **Ready for the phone apps**, coming soon to Google Play and the App Store:
+  touch and trackpad modes, a special-keys bar, chat and the access password.
+  This computer's code shows as a QR code for the phone to scan.
 - **Type in any language from a phone or an input method.** Text arrives as
   typed, whatever keyboard layout the host has, and the host switches to the
   phone keyboard's language where it can.
