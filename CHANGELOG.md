@@ -4,7 +4,7 @@ Notable changes per release. Dates are the release date, not the merge date.
 This project follows [semantic versioning](https://semver.org/) loosely: until
 1.0, minor versions may change the wire protocol.
 
-## Unreleased
+## 0.2.0 — 2026-12-28
 
 Tools for looking after other people's computers: unattended access with a
 password, a Windows service that runs before anyone signs in, file transfer,
@@ -32,9 +32,9 @@ chat and view-only sessions. Also lower latency on every host.
   that is online on the sleeping computer's network sends it, and **Wake and
   connect** connects as soon as the computer is up. Settings shows whether a
   computer is ready to be woken.
-- **Phone apps** for Android and iOS (separate downloads), with touch and
-  trackpad modes, a special-keys bar, chat and the access password. This
-  computer's code shows as a QR code for the phone to scan.
+- **Ready for the phone apps**, coming soon to Google Play and the App Store:
+  touch and trackpad modes, a special-keys bar, chat and the access password.
+  This computer's code shows as a QR code for the phone to scan.
 - **Type in any language from a phone or an input method.** Text arrives as
   typed, whatever keyboard layout the host has, and the host switches to the
   phone keyboard's language where it can.

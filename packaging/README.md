@@ -50,15 +50,20 @@ official universal Qt with [aqt](https://github.com/miurahr/aqtinstall):
 
 ```bash
 python3 -m venv ~/aqtvenv && ~/aqtvenv/bin/pip install aqtinstall
-~/aqtvenv/bin/aqt install-qt mac desktop 6.8.3 clang_64 --outputdir ~/Qt
+~/aqtvenv/bin/aqt install-qt mac desktop 6.9.3 clang_64 --outputdir ~/Qt
 ```
+
+Qt 6.8 no longer links with the macOS 26 SDK: its OpenGL wrapper still
+asks for the AGL framework, which the SDK dropped (`ld: framework 'AGL' not
+found`). 6.9.3 links, and Qt 6.9 supports macOS 13 and newer, so the floor
+stays at 14.
 
 Configure for both architectures (the macOS floor, 14, is set in
 `CMakeLists.txt`) and build:
 
 ```bash
 cmake -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH=$HOME/Qt/6.8.3/macos \
+    -DCMAKE_PREFIX_PATH=$HOME/Qt/6.9.3/macos \
     "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
 cmake --build build-rel
 ```

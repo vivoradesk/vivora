@@ -52,6 +52,14 @@
          Discover show no changelog at all.  The date is the publication
          date, not the date the branch was cut. -->
     <releases>
+        <release version="0.2.0" date="2026-12-28">
+            <url type="details">https://github.com/vivoradesk/vivora/releases/tag/v0.2.0</url>
+            <description>
+                <p>Unattended access with a password, file transfer, chat,
+                view-only sessions and Wake-on-LAN, plus lower latency on
+                every host.</p>
+            </description>
+        </release>
         <release version="0.1.1" date="2026-11-13">
             <url type="details">https://github.com/vivoradesk/vivora/releases/tag/v0.1.1</url>
             <description>

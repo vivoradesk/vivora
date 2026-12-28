@@ -32,7 +32,7 @@ service", and is still a full viewer for connecting to other computers.
 ## Silent install
 
 ```bat
-msiexec /i Vivora-0.1.2-windows-x64-machine.msi /qn ^
+msiexec /i Vivora-0.2.0-windows-x64-machine.msi /qn ^
     RENDEZVOUS=rdv.example.com:7000 RELAY=relay.example.com:7100 ^
     ACCESSPASSWORD="correct horse battery staple" LOCKSETTINGS=1 UPDATECHECK=0
 ```
@@ -162,7 +162,7 @@ installs keep them in the same per-user location.
 ## Uninstall
 
 ```bat
-msiexec /x Vivora-0.1.2-windows-x64-machine.msi /qn
+msiexec /x Vivora-0.2.0-windows-x64-machine.msi /qn
 ```
 
 Or use Apps & features. Uninstalling stops and removes the service and

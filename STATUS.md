@@ -1,6 +1,6 @@
 # Vivora — Project Status
 
-Last updated: 2026-11-13 (0.1.1)
+Last updated: 2026-12-28 (0.2.0)
 
 A snapshot of what works, what's planned, and the open questions.
 For the architectural overview see `docs/ARCHITECTURE.md`.
@@ -142,6 +142,8 @@ time. Worth fixing before quoting a Linux number.
   server tarball.
 - **0.1.1**: adds a signed and notarised universal macOS `.dmg`, and signs the
   Windows exe and MSI.
+- **0.2.0** (2026-12-28): adds the machine-wide MSI with the Windows host
+  service, unattended access, file transfer, chat, view-only and Wake-on-LAN.
 - **CI.** Linux and Windows build and test on every push. The Linux AppImage
   and the server tarball are built on tag. The Windows zip and MSI (signing
   needs a SimplySign session) and the macOS `.dmg` (signing and notarisation
