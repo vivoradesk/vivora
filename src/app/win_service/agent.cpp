@@ -191,13 +191,18 @@ void AgentContext::decide(uint64_t key, const std::string& peer_code,
     const bool remembered = !trusted
         && policy::get_bool(policy::kRememberPasswordDevices, true)
         && load_remembered_peers(psk_stamp_).count(pubkey_hex) != 0;
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
     if (trusted || remembered) {
         gate_->set_grant(key, host::CapabilityGrant{true, true, true, false});
         gate_->set_state(key, host::ApprovalState::Approved);
         log::info(TAG, "%s viewer %.16s… from %s let in",
                   trusted ? "Trusted" : "Remembered", pubkey_hex.c_str(), ip_port.c_str());
     } else if (link_ && link_->window_connected() && !user_sid_.empty()
-               && follower_.current() == L"Default") {
+               && follower_.current() == L"Default" && !session_locked(session)) {
+        // The desktop name alone is not enough: Win+L shows the lock screen
+        // on "Default" and only visits Winlogon for half a second, so the
+        // question would sit unseen behind the lock screen until it timed out.
         // VIV-186: someone is signed in, at their own desktop, with Vivora
         // open: ask them, as the app does when it hosts.  The viewer waits
         // in Pending until the answer, or until it or the window goes.
