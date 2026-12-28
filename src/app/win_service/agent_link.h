@@ -8,11 +8,15 @@
 #include "app/chat_bridge.h"
 #include "app/file_bridge.h"
 
+#include "app/service_link_protocol.h"
+
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace vivora::win {
 
@@ -40,6 +44,17 @@ public:
     // The user signed in on our session; empty = nobody.  Thread-safe.
     void set_user(const std::wstring& sid);
 
+    // VIV-186: whether the signed-in user's window is on the pipe now, so a
+    // viewer can be put to them instead of refused.  Thread-safe.
+    bool window_connected() const { return window_.load(); }
+    // Queue a message for the window (ApprovalAsk / ApprovalWithdrawn).
+    // Dropped if the window is gone before it is sent; on_window_lost then
+    // tells the owner.  Thread-safe.
+    void post(svclink::Msg m);
+    // Set before start().  Called on the link's thread.
+    std::function<void(uint64_t key, bool accept, uint32_t grants)> on_approval_reply;
+    std::function<void()> on_window_lost;
+
 private:
     void run();
     bool serve(void* pipe, const std::wstring& sid);
@@ -52,6 +67,9 @@ private:
     std::mutex                  mu_;
     std::wstring                sid_;
     std::atomic<bool>           stop_{false};
+    std::atomic<bool>           window_{false};
+    std::mutex                  out_mu_;
+    std::vector<svclink::Msg>   out_;
     std::thread                 thread_;
 };
 

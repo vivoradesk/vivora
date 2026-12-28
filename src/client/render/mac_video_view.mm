@@ -1016,6 +1016,15 @@ void MacVideoView::update_cursor_position(const protocol::CursorPositionMessage&
 
 void MacVideoView::pump_events() {
     @autoreleasepool {
+        // VIV-185: in the app this runs from a Qt timer, and Qt timers also
+        // fire while AppKit runs its own tracking loop -- the click on the
+        // window's close button, a resize drag, a menu.  Pulling events off
+        // the queue then steals the mouse-up that loop is waiting for: the
+        // close button never sees its click, and the first click does
+        // nothing.  AppKit delivers everything itself in those loops, so
+        // only pump from the default mode.
+        NSString* mode = [[NSRunLoop currentRunLoop] currentMode];
+        if (mode && ![mode isEqualToString:NSDefaultRunLoopMode]) return;
         while (true) {
             NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                                  untilDate:[NSDate distantPast]

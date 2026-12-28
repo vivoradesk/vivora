@@ -109,6 +109,11 @@ void AgentLink::start(unsigned long session) {
     thread_ = std::thread([this] { run(); });
 }
 
+void AgentLink::post(svclink::Msg m) {
+    std::lock_guard<std::mutex> lock(out_mu_);
+    out_.push_back(std::move(m));
+}
+
 void AgentLink::set_user(const std::wstring& sid) {
     std::lock_guard<std::mutex> lock(mu_);
     sid_ = sid;
@@ -188,8 +193,17 @@ void AgentLink::run() {
         if (connected) {
             if (client_sid(pipe) == sid) {
                 log::info(TAG, "Vivora window of the signed-in user connected");
+                {
+                    // Anything queued while no window was there is stale.
+                    std::lock_guard<std::mutex> lock(out_mu_);
+                    out_.clear();
+                }
+                window_.store(true);
                 serve(pipe, sid);
+                window_.store(false);
                 log::info(TAG, "Vivora window disconnected");
+                // Whatever it was asked is now unanswerable (VIV-186).
+                if (on_window_lost) on_window_lost();
             } else {
                 log::warn(TAG, "Pipe client is not the signed-in user; dropped");
             }
@@ -243,6 +257,10 @@ bool AgentLink::serve(void* pipe_v, const std::wstring& sid) {
                         log::warn(TAG, "Refused to send a file the user can't read");
                     }
                     break;
+                case svclink::MsgType::ApprovalReply:
+                    if (on_approval_reply)
+                        on_approval_reply(m.client_key, m.incoming != 0, m.count);
+                    break;
                 case svclink::MsgType::FileCancel:
                     if (files_) {
                         FileBridge::Command c;
@@ -263,7 +281,15 @@ bool AgentLink::serve(void* pipe_v, const std::wstring& sid) {
             }
         }
 
-        // Out: viewer count, chat, file events.
+        // Out: approval questions, viewer count, chat, file events.
+        {
+            std::vector<svclink::Msg> out;
+            {
+                std::lock_guard<std::mutex> lock(out_mu_);
+                out.swap(out_);
+            }
+            for (const auto& m : out) send(m);
+        }
         const int v = viewers_ ? viewers_->load() : 0;
         if (v != last_viewers) {
             last_viewers = v;

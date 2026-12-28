@@ -129,6 +129,12 @@ void ServiceLink::onReadyRead() {
             onFileEvent(he);
             break;
         }
+        case svclink::MsgType::ApprovalAsk:
+            if (onApprovalAsk) onApprovalAsk(m);
+            break;
+        case svclink::MsgType::ApprovalWithdrawn:
+            if (onApprovalWithdrawn) onApprovalWithdrawn(m.client_key);
+            break;
         case svclink::MsgType::Viewers:
             if (static_cast<int>(m.count) != viewers_) {
                 viewers_ = static_cast<int>(m.count);
@@ -163,6 +169,15 @@ bool ServiceLink::sendFile(const QString& path) {
     svclink::Msg m;
     m.type = svclink::MsgType::FileSend;
     m.path = QDir::toNativeSeparators(path).toStdString();
+    return send(m);
+}
+
+bool ServiceLink::sendApprovalReply(uint64_t client_key, bool accept, uint32_t grants) {
+    svclink::Msg m;
+    m.type       = svclink::MsgType::ApprovalReply;
+    m.client_key = client_key;
+    m.incoming   = accept ? 1 : 0;
+    m.count      = grants;
     return send(m);
 }
 

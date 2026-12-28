@@ -35,9 +35,14 @@ public:
     bool sendChat(const QString& text);
     bool sendFile(const QString& path);
     bool cancelFile(uint64_t client_key, uint32_t id, bool incoming);
+    // VIV-186: the answer to an approval question; grants are svclink::kGrant*.
+    bool sendApprovalReply(uint64_t client_key, bool accept, uint32_t grants);
 
     std::function<void(const QString& from, const QString& text)> onChat;
     std::function<void(const host::HostFileEvent&)>                onFileEvent;
+    // VIV-186: the service asks whether to let a viewer in, or withdraws it.
+    std::function<void(const svclink::Msg&)>                       onApprovalAsk;
+    std::function<void(uint64_t client_key)>                       onApprovalWithdrawn;
 
 signals:
     void connectedChanged();

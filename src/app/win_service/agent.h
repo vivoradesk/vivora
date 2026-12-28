@@ -12,8 +12,10 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 
 namespace vivora { struct HostLoopConfig; }
 
@@ -39,7 +41,14 @@ public:
     void apply(HostLoopConfig& cfg);
 
 private:
-    void decide(uint64_t key, const std::string& pubkey_hex, const std::string& ip_port);
+    void decide(uint64_t key, const std::string& peer_code, const std::string& pubkey_hex,
+                const std::string& ip_port, const std::string& device_name, bool view_only);
+    // VIV-186: the refusal when nobody can be asked.
+    void refuse(uint64_t key);
+    // Viewers put to the window and not answered yet.  Touched from the host
+    // thread (ask, viewer gone) and the link thread (answer, window gone).
+    std::mutex                   asked_mu_;
+    std::unordered_set<uint64_t> asked_;
 
     DesktopFollower follower_;
     std::atomic<bool> stop_{false};
@@ -55,6 +64,7 @@ private:
     std::string relay_;
     std::string psk_path_;
     uint64_t psk_stamp_ = 0;
+    std::atomic<bool> has_psk_{false};   // psk_stamp_ != 0, for the link thread
     uint64_t last_psk_check_ms_ = 0;
     std::atomic<bool> psk_reload_{false};
 
