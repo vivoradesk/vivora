@@ -4,7 +4,7 @@ Notable changes per release. Dates are the release date, not the merge date.
 This project follows [semantic versioning](https://semver.org/) loosely: until
 1.0, minor versions may change the wire protocol.
 
-## Unreleased
+## 0.2.0 — 2026-12-28
 
 Tools for looking after other people's computers: unattended access with a
 password, a Windows service that runs before anyone signs in, file transfer,
