@@ -98,6 +98,13 @@ In the registry, `CrashReports` is a `REG_DWORD` and `CrashReportsDsn` a
 
 ## Release steps
 
+The release endpoint is not in the repository, so builds from source send
+nothing to us. A release build passes it in at configure time:
+`-DVIVORA_CRASH_DSN=<dsn>` for the Windows and macOS build directories, and
+the `VIVORA_CRASH_DSN` environment variable for
+`scripts/package-linux-appimage.sh`, which configures its own build and warns
+when the variable is missing.
+
 Each packaging script leaves the symbols for that build in `dist/symbols/`,
 outside the artefacts:
 

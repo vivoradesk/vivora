@@ -58,11 +58,22 @@ LD="$TOOLS/linuxdeploy --appimage-extract-and-run"
 AT="$TOOLS/appimagetool --appimage-extract-and-run"
 
 # ---------------------------------------------------------------- build -----
+# The crash-report endpoint a release ships with (docs/crash-reports.md).  It
+# stays out of the repository, so builds from source send nothing to us; the
+# release build passes it in through the environment.
+crash_dsn=()
+if [[ -n "${VIVORA_CRASH_DSN:-}" ]]; then
+    crash_dsn=(-DVIVORA_CRASH_DSN="$VIVORA_CRASH_DSN")
+else
+    echo "WARNING: VIVORA_CRASH_DSN is not set; this build cannot send crash reports" >&2
+fi
+
 echo "==> configuring"
 cmake -S . -B "$BUILD" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$QT_PREFIX" \
-    -DVIVORA_BUILD_TESTS=OFF
+    -DVIVORA_BUILD_TESTS=OFF \
+    "${crash_dsn[@]}"
 cmake --build "$BUILD"
 
 # shellcheck disable=SC1090
