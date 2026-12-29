@@ -381,6 +381,9 @@ signals:
     void clientCountChanged();
     // VIV-153: a viewer sent a chat message.  `from` is its device name.
     void hostChatReceived(const QString& from, const QString& text);
+    // The person clicked the "Message from" notification: show and focus
+    // the chat window.
+    void hostChatOpenRequested();
     // VIV-39: one transfer changed.  `t` has key (client key), id, incoming,
     // from, name, size, done, state ("offered"|"started"|"progress"|
     // "completed"|"failed"|"cancelled"), path, error.
