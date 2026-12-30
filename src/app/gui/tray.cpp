@@ -48,6 +48,10 @@ Tray::Tray(QObject* parent) : QObject(parent) {
         }
     });
     connect(settingsAct_,    &QAction::triggered, this, &Tray::settingsRequested);
+    connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] {
+        if (onMessageClick_) onMessageClick_();
+        else emit showRequested();
+    });
     connect(quitAct_,        &QAction::triggered, this, &Tray::quitRequested);
 }
 
@@ -96,8 +100,9 @@ void Tray::setSharing(bool sharing, int clientCount) {
                    : make_tray_idle_icon());
 }
 
-void Tray::notify(const QString& title, const QString& body) {
+void Tray::notify(const QString& title, const QString& body, std::function<void()> onClick) {
     if (!tray_->supportsMessages()) return;
+    onMessageClick_ = std::move(onClick);
     tray_->showMessage(title, body, QSystemTrayIcon::Information, 5000);
 }
 

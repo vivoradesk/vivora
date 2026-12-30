@@ -161,6 +161,9 @@ ApplicationWindow {
                                   time: Qt.formatTime(new Date(), "HH:mm") })
             hostChat.open(false)
         }
+        function onHostChatOpenRequested() {
+            hostChat.open(true)
+        }
         function onSettingsRequested() {
             settingsLoader.section = -1
             settingsLoader.active = true

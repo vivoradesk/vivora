@@ -6,6 +6,8 @@
 #include <QObject>
 #include <QSystemTrayIcon>
 
+#include <functional>
+
 class QMenu;
 class QAction;
 
@@ -33,8 +35,12 @@ public:
     void setMachineMode();
 
     // Toast-style notification (Windows balloon / macOS Notification
-    // Center / Linux libnotify, all driven by the same Qt API).
-    void notify(const QString& title, const QString& body);
+    // Center / Linux libnotify, all driven by the same Qt API).  A click on
+    // it runs onClick, or shows the main window when there is none.  Only
+    // the latest notification is clickable: Qt does not say which one was
+    // clicked, and a newer one replaces the older on screen anyway.
+    void notify(const QString& title, const QString& body,
+                std::function<void()> onClick = {});
 
 signals:
     void showRequested();        // double-click on icon, or "Show" menu entry
@@ -50,6 +56,7 @@ private:
     QAction*         pauseResumeAct_  = nullptr;
     QAction*         settingsAct_     = nullptr;
     QAction*         quitAct_         = nullptr;
+    std::function<void()> onMessageClick_;   // for the latest notify()
 
     // Cached state so setPro() / setSharing() can rebuild the tooltip
     // without the caller re-supplying everything.

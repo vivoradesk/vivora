@@ -1180,7 +1180,11 @@ void AppController::onResumedFromSleep() {
 
 void AppController::deliverHostChat(const QString& from, const QString& text) {
     emit hostChatReceived(from, text);
-    if (tray_) tray_->notify(QStringLiteral("Message from %1").arg(from), text);
+    // A click on the notification opens the chat to answer: the window that
+    // came up with the message is not focused, so on Windows it usually
+    // sits behind whatever the person was working in.
+    if (tray_) tray_->notify(QStringLiteral("Message from %1").arg(from), text,
+                             [this] { emit hostChatOpenRequested(); });
     play_chat_sound(/*with_tray_balloon=*/tray_ != nullptr);
 }
 
