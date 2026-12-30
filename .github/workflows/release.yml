@@ -136,6 +136,13 @@ jobs:
       # AppImage, with the server tarball's line silently gone. A checksum file
       # that covers part of the release is worse than none: it looks
       # authoritative. Regenerate it over everything actually being uploaded.
+      # The AppImage job leaves its split-off debug info in dist/symbols, for
+      # Sentry (scripts/upload-symbols.sh).  It stays in the appimage artefact
+      # but is not a release download -- and as a directory it broke both
+      # sha256sum and the upload below (v0.2.0's run).
+      - name: Keep the debug symbols out of the release
+        run: rm -rf dist/symbols
+
       - name: Checksums over every artefact
         working-directory: dist
         run: |
@@ -151,6 +158,13 @@ jobs:
           if [ ! -f "$notes" ]; then
             echo "::error::$notes is missing - write the release notes before tagging"
             exit 1
+          fi
+          # A release made by hand for this tag (v0.2.0 was published through
+          # the API as the tag went up) is left alone: never change one
+          # somebody already put together.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::notice::A release for $GITHUB_REF_NAME already exists - not touching it"
+            exit 0
           fi
           gh release create "$GITHUB_REF_NAME" \
             --draft \

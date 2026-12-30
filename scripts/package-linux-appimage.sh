@@ -204,6 +204,15 @@ for must in libavcodec libavutil libswscale; do
 done
 
 # ---------------------------------------------------------------- pack ------
+# appimagetool makes .DirIcon from <Icon=>.png at the top of the AppDir and
+# only warns when neither is there -- "a future release will refuse to build".
+# It is fetched from "continuous", so that future arrives unannounced: put a
+# real copy of the icon there instead of trusting linuxdeploy's symlinks.
+ICON="$APPDIR/usr/share/icons/hicolor/256x256/apps/dev.vivora.app.png"
+rm -f "$APPDIR/dev.vivora.app.png" "$APPDIR/.DirIcon"
+cp "$ICON" "$APPDIR/dev.vivora.app.png"
+cp "$ICON" "$APPDIR/.DirIcon"
+
 mkdir -p "$DIST"
 out="$DIST/$name.AppImage"
 rm -f "$out"
